@@ -87,9 +87,10 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 			s.sqlRoutingLatest = make(map[*sqlHealthTarget]SQLHealthResultsSnapshot)
 		}
 		// Flag evaluation can let a tick probe after a later-scheduled tick.
-		if previous := s.sqlRoutingLatest[target]; !outcome.StartedAt.Before(previous.StartedAt) {
+		if previous := s.sqlRoutingLatest[target]; previous.routingGeneration != outcome.routingGeneration || !outcome.StartedAt.Before(previous.StartedAt) {
 			s.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{
-				StartedAt: outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
+				routingGeneration: outcome.routingGeneration,
+				StartedAt:         outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
 				CandidateIPs: retainedCandidates,
 				BannedIPs:    slices.Clone(bannedIPs), Tags: slices.Clone(target.tags),
 				Results: results,
