@@ -161,6 +161,8 @@ type Session struct {
 	replyBufferPool              bool      // replies that outgrow clientReplyBuf use replyBufPool; see Config.ReplyBufferPool
 	passthroughUser              bool
 	priority                     Priority
+	queryLoadShedding            bool
+	querySheddingEnforced        bool
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
 	pStmtState                   prepared.PreparedStatementState
 	AutoPreparedStmtsEnabled     bool
@@ -346,6 +348,10 @@ type Config struct {
 	// reply larger than maxRetainedReplyBufCap grows its own buffer.
 	ReplyBufferPool bool
 	PassthroughUser bool
+	// QueryLoadShedding declares client support for query-level 53000 recovery.
+	// False bypasses query admission only. True still requires the backend's
+	// enforcement policy to reject work; connection admission is independent.
+	QueryLoadShedding bool
 	// Priority is the query-level workload priority for backend load shedding.
 	Priority                     Priority
 	AutoPreparedStmtsEnabled     bool
@@ -414,6 +420,7 @@ func New(cfg Config) *Session {
 		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, replyBufferPool: cfg.ReplyBufferPool,
 		passthroughUser:              cfg.PassthroughUser,
 		priority:                     cfg.Priority,
+		queryLoadShedding:            cfg.QueryLoadShedding,
 		discardUntilSync:             cfg.InitialDiscardUntilSync,
 		pStmtState:                   preparedStatements,
 		AutoPreparedStmtsEnabled:     cfg.AutoPreparedStmtsEnabled,
@@ -829,6 +836,10 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 func (s *Session) rejectWithLoadShedding(msg pgproto3.FrontendMessage) error {
 	pgproxy.Logger().Debug("query rejected by load shedding", "session_id", s.pid)
 	s.recordLoadSheddingRejected()
+	if !s.querySheddingEnforced {
+		s.querySheddingEnforced = true
+		s.metrics.Count(MetricQuerySheddingEnforcedSessions, 1, newMetricTags(nil))
+	}
 	s.clientConn.Send(&pgproto3.ErrorResponse{
 		Severity: "ERROR",
 		Code:     pgerrcode.InsufficientResources,
@@ -920,6 +931,10 @@ func (s *Session) receiveAndHandleMessage() error {
 		}()
 	}
 
+	if !s.queryLoadShedding {
+		return s.handleTransaction(msg)
+	}
+
 	loadShedder := s.queryLoadShedder()
 	fnErr, lsErr := loadShedder.Run(s.ctx, func() error {
 		return s.handleTransaction(msg)
@@ -936,6 +951,9 @@ func (s *Session) receiveAndHandleMessage() error {
 // (e.g. for statement caching). The event loop is entirely driven by the client. We only receive messages
 // from postgres on client-triggered flush events.
 func (s *Session) Run() error {
+	s.metrics.Count(MetricQuerySheddingSessions, 1, newMetricTags([]string{
+		fmt.Sprintf("capable:%t", s.queryLoadShedding),
+	}))
 	for {
 		select {
 		case <-s.ctx.Done(): // This is the shutdown signal for the session

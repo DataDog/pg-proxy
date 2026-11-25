@@ -190,6 +190,7 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		ReplyBufferPool:          r.cfg.Settings.ReplyBufferPool,
 		PassthroughUser:          cfg.Request.Options.PassthroughUser,
 		Priority:                 cfg.Request.Options.Priority,
+		QueryLoadShedding:        cfg.Request.Options.QueryLoadShedding,
 		ReadStates:               readStates,
 		RandomInt:                r.cfg.RandomInt,
 		AutoPreparedStmtsEnabled: cfg.Request.Options.AutoCachedPreparedStatements,
