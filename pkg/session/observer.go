@@ -19,6 +19,8 @@ const observerPanicMetric = "pg_proxy.session.observer_panic"
 
 // CheckoutMeta describes the backend connection acquired for one checkout.
 // Passed by value to observers; it never exposes the link or raw connection.
+// EffectiveRole is the role the checkout's queries run as: the passthrough role
+// when a RoleSession sets it, otherwise the user the connection logged in as.
 type CheckoutMeta struct {
 	ClusterName   string
 	Pool          pool.Pool
