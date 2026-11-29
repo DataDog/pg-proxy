@@ -1080,7 +1080,12 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 		// cleanup without committing an implicit transaction or discarding an
 		// explicit transaction's savepoints. Naming it preserves the client's
 		// unnamed statement; invalid syntax cannot create a cached statement.
-		s.link.Send(&pgproto3.Parse{Name: "pg_proxy_transaction_error", Query: "!"}, query.ParseReply)
+		failure := &pgproto3.Parse{Name: "pg_proxy_transaction_error", Query: "!"}
+		if mirrored, ok := s.link.(mirror.TransactionErrorSender); ok {
+			mirrored.SendTransactionError(failure)
+		} else {
+			s.link.Send(failure, query.ParseReply)
+		}
 		s.link.Send(&pgproto3.Flush{}, query.NoReply)
 		_, err := s.flushPostgresWithError(response)
 		return err

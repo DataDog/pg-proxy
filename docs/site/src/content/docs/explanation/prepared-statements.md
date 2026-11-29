@@ -53,7 +53,7 @@ The session runtime supplies a retention threshold of `100` statements per backe
 
 A `Bind` or statement `Describe` for an unknown client statement returns SQLSTATE `26000`. Reusing an existing client statement name in `Parse` returns `42P05`. Even when PG Proxy detects these errors locally, they fail the backend transaction: earlier writes in the same implicit transaction roll back at `Sync`, and an explicit transaction remains failed until recovery. `Sync` alone does not recover an explicit transaction. Use `ROLLBACK`, or `ROLLBACK TO SAVEPOINT` when a suitable savepoint exists, before continuing work.
 
-As with backend errors in the extended query protocol, messages after the error are ignored until `Sync`. The client connection remains usable after the required recovery.
+As with backend errors in the extended query protocol, messages after the error are ignored until `Sync`. The client connection remains usable after the required recovery. During traffic-mirroring replay, the internal failure retains the shadow transaction's savepoints, so `ROLLBACK TO SAVEPOINT` can preserve pre-savepoint work there too.
 
 ## Boundaries
 

@@ -147,6 +147,38 @@ func TestMirroringLink_MirrorParseEnqueuesWithParseReply(t *testing.T) {
 	assert.IsType(t, &pgproto3.Parse{}, it.msg)
 }
 
+func TestMirroringLink_TransactionError(t *testing.T) {
+	q := newMirrorQueue(queueCapRoomy, nil)
+	source := &fakeShadowLink{}
+	l := newMirroringLink(source, q, nil)
+	var sender TransactionErrorSender = l
+	failure := &pgproto3.Parse{Name: "internal_error", Query: "!"}
+	sender.SendTransactionError(failure)
+	require.NoError(t, l.Flush())
+	require.NoError(t, l.Release())
+	require.Equal(t, []mirrorItemType{mirrorTransactionError, mirrorFlush, mirrorRelease}, queuedTypes(q))
+	require.Equal(t, []pgproto3.FrontendMessage{failure}, source.sent)
+	require.Equal(t, []query.ReplyExpectation{query.ParseReply}, source.expectations)
+	item, ok := q.dequeue()
+	require.True(t, ok)
+	assert.Equal(t, failure, item.msg)
+	assert.NotSame(t, failure, item.msg, "replay owns a clone, as for client messages")
+	assert.Equal(t, query.ParseReply, item.expectation)
+	assert.Equal(t, sizeOfFrontendMessage(failure), item.size)
+}
+
+func TestMirroringLink_TransactionErrorDropPoisonsBatch(t *testing.T) {
+	message := &pgproto3.Query{String: "BEGIN"}
+	q := newMirrorQueue(sizeOfFrontendMessage(message)+mirrorItemStructOverhead, nil)
+	l := mirrorLinkOver(q)
+	l.Send(message, query.QueryReply)
+	l.SendTransactionError(&pgproto3.Parse{Name: "internal_error", Query: "!"})
+	require.NoError(t, l.Release())
+	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorPoison, mirrorRelease}, queuedTypes(q))
+	_, dropped := q.stats()
+	assert.EqualValues(t, 1, dropped, "internal failures obey ordinary queue admission")
+}
+
 // TestMirroringLink_ReleaseCarriesSessionMarks: marks reach the source link and ride
 // the release sentinel, so the worker can mark the shadow link that replayed them.
 func TestMirroringLink_ReleaseCarriesSessionMarks(t *testing.T) {
