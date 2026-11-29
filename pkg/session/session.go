@@ -37,8 +37,8 @@ const (
 	// connections this is the per-connection idle-memory ceiling for the forwarding path.
 	maxRetainedReplyBufCap = 1024 // 1 KiB
 
-	// pooledReplyBufCap is the capacity of a new replyBufPool buffer: twice the default
-	// PostgresMessageBufferSize, so that a reply reaches the flush threshold without growing it.
+	// pooledReplyBufCap is the initial capacity of a new replyBufPool buffer,
+	// independent of the flush threshold. Encoding a complete message can grow it.
 	pooledReplyBufCap = 20 << 10 // 20 KiB
 	// maxPooledReplyBufCap bounds the buffers that return to replyBufPool. A buffer that grew
 	// past it for a very large message is dropped, so the pool does not keep it.
