@@ -17,12 +17,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/pg-proxy/internal/itest"
+	"github.com/DataDog/pg-proxy/pkg/topology"
 )
 
 // bufferSizes are the proxy message buffer sizes TestBufferBoundaries and
 // TestPreparedIsolation use: a tiny one that most messages overflow, and a
-// typical one.
-var bufferSizes = []int{64, 4096}
+// typical small one, and the default threshold.
+var bufferSizes = []int{64, 4096, topology.DefaultPostgresMessageBufferSize}
 
 // startProxyWithBuffer starts a proxy like startProxy with a message buffer of size bytes.
 func startProxyWithBuffer(t *testing.T, size int) *itest.Proxy {

@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -228,7 +229,30 @@ func TestConfigRequiredAndDefaults(t *testing.T) {
 	cfg, err := (config{}).withSharedConfig(shared)
 	require.NoError(t, err)
 	require.Equal(t, "127.0.0.1:5432", cfg.listenAddress)
-	require.Equal(t, 10240, cfg.messageBufferSize)
+	require.Equal(t, 20480, cfg.messageBufferSize)
+}
+
+func TestReplyFlushThresholdConfig(t *testing.T) {
+	for _, pool := range []bool{false, true} {
+		for _, test := range []struct {
+			name string
+			size int32
+			want int
+		}{
+			{name: "default", want: 20480},
+			{name: "previous default override", size: 10240, want: 10240},
+			{name: "small override", size: 4096, want: 4096},
+		} {
+			t.Run(fmt.Sprintf("%s/pool=%t", test.name, pool), func(t *testing.T) {
+				shared := ossConfig()
+				shared.Proxy.PostgresMsgBufferSize = test.size
+				shared.Proxy.ReplyBufferPool = pool
+				cfg, err := (config{}).withSharedConfig(shared)
+				require.NoError(t, err)
+				require.Equal(t, test.want, cfg.messageBufferSize)
+			})
+		}
+	}
 }
 
 func TestMultiplePrimaryBackends(t *testing.T) {

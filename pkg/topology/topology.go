@@ -9,9 +9,9 @@ const (
 	// DefaultReadClusterWeight is used when a read cluster weight is unset.
 	DefaultReadClusterWeight uint8 = 1
 
-	// DefaultPostgresMessageBufferSize is the default frontend/backend message
-	// buffer size used by a session.
-	DefaultPostgresMessageBufferSize = 10_240
+	// DefaultPostgresMessageBufferSize is the reply flush threshold used by the
+	// binary and available to library callers. It is not a buffer capacity limit.
+	DefaultPostgresMessageBufferSize = 20_480
 )
 
 // ReadCluster is the normalized runtime routing configuration for a read
