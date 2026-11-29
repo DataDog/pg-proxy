@@ -21,15 +21,24 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
-// recordingMetrics is a minimal pgproxy.MetricsClient that records Count calls.
+// recordingMetrics is a minimal pgproxy.MetricsClient that records Count and
+// Distribution calls.
 type recordingMetrics struct {
 	pgproxy.NoopMetrics
-	mu     sync.Mutex
-	counts map[string]map[string][]int64 // metric -> tagsKey -> values
+	mu            sync.Mutex
+	counts        map[string]map[string][]int64 // metric -> tagsKey -> values
+	distributions map[string]int                // metric -> number of values
 }
 
 func newRecordingMetrics() *recordingMetrics {
-	return &recordingMetrics{counts: make(map[string]map[string][]int64)}
+	return &recordingMetrics{counts: make(map[string]map[string][]int64), distributions: make(map[string]int)}
+}
+
+func (m *recordingMetrics) Distribution(name string, _ float64, _ []string, _ float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.distributions[name]++
+	return nil
 }
 
 func tagsKey(tags []string) string {
@@ -251,6 +260,11 @@ func (noopRoleSession) Reset(context.Context, *pgxpool.Conn, string, []string) e
 // RoleSession, a client's SET ROLE or SET SESSION AUTHORIZATION must not reach the
 // next client, and RESET ALL does not cover either. With one, the RoleSession owns
 // the role, so only GUCs are reset.
+//
+// It also pins the cost: releasing a link with no excess prepared statements to
+// deallocate sends one reset query and nothing else, so a client statement costs
+// at most one reset round trip. The session package's
+// TestProtocolCycleRoundTripBudgets counts one release per protocol cycle.
 func TestReleaseResetSQL(t *testing.T) {
 	tests := []struct {
 		name string
@@ -263,35 +277,45 @@ func TestReleaseResetSQL(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			received := make(chan pgproto3.FrontendMessage, 1)
-			conn := newSessionLinkTestPoolConnServing(t, func(backend *pgproto3.Backend) {
-				msg, err := backend.Receive()
-				if err != nil {
-					return
+			var sent []pgproto3.FrontendMessage
+			conn, closeAndWait := newSessionLinkTestPoolServing(t, func(backend *pgproto3.Backend) {
+				// Answer every Query and Sync until the pool closes the connection, so a
+				// second query, or one sent with the extended protocol, is recorded
+				// instead of holding Release until its reset times out.
+				for {
+					msg, err := backend.Receive()
+					if err != nil {
+						return
+					}
+					switch msg := msg.(type) {
+					case *pgproto3.Terminate:
+						return
+					case *pgproto3.Query:
+						copied := *msg // Receive reuses message values.
+						sent = append(sent, &copied)
+						// pgx reads results until ReadyForQuery, so one CommandComplete suffices.
+						backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("RESET")})
+						backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+						_ = backend.Flush()
+					case *pgproto3.Sync:
+						sent = append(sent, msg)
+						backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+						_ = backend.Flush()
+					default:
+						sent = append(sent, msg)
+					}
 				}
-				received <- msg
-				if _, ok := msg.(*pgproto3.Query); ok {
-					// pgx reads results until ReadyForQuery, so one CommandComplete suffices.
-					backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("RESET")})
-					backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-					_ = backend.Flush()
-				}
-				// Read the Terminate sent when the pool closes the connection.
-				_, _ = backend.Receive()
 			})
 			link, err := New(conn, Options{Role: test.role})
 			require.NoError(t, err)
 
-			require.NoError(t, link.Release())
-
-			// One simple query: the whole reset costs a single round trip. The backend
-			// buffers the query before replying, so a successful reset has already sent it.
-			select {
-			case msg := <-received:
-				require.Equal(t, &pgproto3.Query{String: test.want}, msg)
-			default:
-				t.Fatal("Release sent no reset query")
-			}
+			releaseErr := link.Release()
+			// Once the backend has seen the connection close, sent also holds any
+			// message Release did not wait on.
+			closeAndWait()
+			require.Equal(t, []pgproto3.FrontendMessage{&pgproto3.Query{String: test.want}}, sent,
+				"Release must reset the connection with exactly one simple query")
+			require.NoError(t, releaseErr)
 		})
 	}
 }
@@ -336,6 +360,25 @@ func newSessionLinkTestPoolConn(t *testing.T) *pgxpool.Conn {
 // the startup handshake and then hands the connection to serve.
 func newSessionLinkTestPoolConnServing(t *testing.T, serve func(*pgproto3.Backend)) *pgxpool.Conn {
 	t.Helper()
+	conn, _ := newSessionLinkTestPoolServing(t, serve)
+	return conn
+}
+
+// testServerVersion is the server_version the test backend reports by default:
+// a release that keeps the connection's role (see resetDropsRole).
+const testServerVersion = "17.6"
+
+// newSessionLinkTestPoolServing is newSessionLinkTestPoolConnServing that also
+// returns closeAndWait, which closes the pool and returns once serve has.
+func newSessionLinkTestPoolServing(t *testing.T, serve func(*pgproto3.Backend)) (conn *pgxpool.Conn, closeAndWait func()) {
+	t.Helper()
+	return newSessionLinkTestPoolServingVersion(t, testServerVersion, serve)
+}
+
+// newSessionLinkTestPoolServingVersion is newSessionLinkTestPoolServing with a
+// backend that reports serverVersion.
+func newSessionLinkTestPoolServingVersion(t *testing.T, serverVersion string, serve func(*pgproto3.Backend)) (conn *pgxpool.Conn, closeAndWait func()) {
+	t.Helper()
 
 	clientConn, serverConn := net.Pipe()
 	t.Cleanup(func() {
@@ -344,7 +387,9 @@ func newSessionLinkTestPoolConnServing(t *testing.T, serve func(*pgproto3.Backen
 	})
 
 	handshakeResult := make(chan error, 1)
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		backend := pgproto3.NewBackend(serverConn, serverConn)
 		if _, err := backend.ReceiveStartupMessage(); err != nil {
 			handshakeResult <- err
@@ -352,6 +397,7 @@ func newSessionLinkTestPoolConnServing(t *testing.T, serve func(*pgproto3.Backen
 		}
 
 		backend.Send(&pgproto3.AuthenticationOk{})
+		backend.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: serverVersion})
 		backend.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 2}})
 		backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		if err := backend.Flush(); err != nil {
@@ -373,11 +419,14 @@ func newSessionLinkTestPoolConnServing(t *testing.T, serve func(*pgproto3.Backen
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 
-	conn, err := pool.Acquire(context.Background())
+	conn, err = pool.Acquire(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, <-handshakeResult)
 	setUpConnMetaData(conn)
-	return conn
+	return conn, func() {
+		pool.Close()
+		<-served
+	}
 }
 
 func TestSendSimple(t *testing.T) {

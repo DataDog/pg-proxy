@@ -37,7 +37,24 @@ const (
 	// connections this is the per-connection idle-memory ceiling for the forwarding path.
 	maxRetainedReplyBufCap = 1024 // 1 KiB
 
+	// pooledReplyBufCap is the capacity of a new replyBufPool buffer: twice the default
+	// PostgresMessageBufferSize, so that a reply reaches the flush threshold without growing it.
+	pooledReplyBufCap = 20 << 10 // 20 KiB
+	// maxPooledReplyBufCap bounds the buffers that return to replyBufPool. A buffer that grew
+	// past it for a very large message is dropped, so the pool does not keep it.
+	maxPooledReplyBufCap = 256 << 10 // 256 KiB
 )
+
+// replyBufPool lends buffers to replies that outgrow the session's retained buffer, when
+// Config.ReplyBufferPool is set. A reply takes a buffer when it reaches maxRetainedReplyBufCap/2
+// bytes, or when one message makes it larger than maxRetainedReplyBufCap, and returns the buffer
+// after its last write to the client.
+// Thus a reply of many rows does not grow a new buffer each time, and the memory follows the
+// large replies in progress, not the number of sessions.
+var replyBufPool = sync.Pool{New: func() any {
+	buf := make([]byte, 0, pooledReplyBufCap)
+	return &buf
+}}
 
 // drainReadPollInterval is the client read deadline re-armed while a session is
 // being gracefully drained but is not yet idle, so a blocked Receive() wakes
@@ -126,9 +143,10 @@ type Session struct {
 	// production profile showed that churn in DataRow.Encode dominated the proxy's allocations.
 	clientNetConn net.Conn
 	// clientReplyBuf is the reusable PG->client forwarding buffer. It is reused across the flushes
-	// of a reply AND retained across replies on this connection so small replies don't re-allocate,
-	// but flushPostgres releases it whenever it has grown past maxRetainedReplyBufCap so an idle
-	// connection never pins a large buffer.
+	// of a reply AND retained across replies on this connection so small replies don't re-allocate.
+	// It stays within maxRetainedReplyBufCap so an idle connection never pins a large buffer: a
+	// reply that outgrows it grows its own buffer, or, with Config.ReplyBufferPool, continues in
+	// a buffer from replyBufPool.
 	clientReplyBuf []byte
 	linkMu         sync.Mutex // protects link from concurrent access by the client monitor goroutine
 	link           link.Link  // non-nil when this session is linked to a postgres connection
@@ -140,6 +158,7 @@ type Session struct {
 	dynamicRoutingEnabled        bool
 	lastWrite                    time.Time // If dynamic routing is enabled, denotes when this session last received a write query
 	postgresMsgBufferSize        int       // The number of bytes the proxy buffers from PG before flushing to the client
+	replyBufferPool              bool      // replies that outgrow clientReplyBuf use replyBufPool; see Config.ReplyBufferPool
 	passthroughUser              bool
 	priority                     Priority
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
@@ -177,7 +196,10 @@ type Session struct {
 	paramTypes            *bindParamTypes // allocated on the first statement Describe
 
 	clientDisconnected                 *atomic.Bool    // set when a client disconnect is detected
-	acquireCtx                         context.Context // context for connection acquisition, set by client monitor
+	acquireCtx                         context.Context // context for connection acquisition, set by client monitor; in timer mode it lasts for the session, not one checkout
+	clientDisconnectTimer              bool            // check for disconnects with timerMonitor; see Config.ClientDisconnectTimer
+	timerMonitor                       *timerMonitor   // created at the first checkout when clientDisconnectTimer is set
+	livenessProbeChanged               bool            // set by SetLivenessProbe so the next checkout rebuilds timerMonitor
 	backendDestroyedOnClientDisconnect atomic.Bool     // true after recording that this session destroyed its backend because the client disconnected
 
 	mirroring Mirroring
@@ -317,7 +339,12 @@ type Config struct {
 	RandomInt             func(int) int
 	DynamicRoutingEnabled bool
 	PostgresMsgBufferSize int
-	PassthroughUser       bool
+	// ReplyBufferPool makes a reply that reaches half of the session's retained
+	// reply buffer, or whose message outgrows it, continue in a buffer from
+	// replyBufPool. The pool is shared by all sessions. Off by default: then each
+	// reply larger than maxRetainedReplyBufCap grows its own buffer.
+	ReplyBufferPool bool
+	PassthroughUser bool
 	// Priority is the query-level workload priority for backend load shedding.
 	Priority                     Priority
 	AutoPreparedStmtsEnabled     bool
@@ -332,6 +359,11 @@ type Config struct {
 	MetricTags            []string
 	Metrics               Metrics
 	ClientDisconnected    *atomic.Bool
+	// ClientDisconnectTimer selects how the session checks LivenessProbe during a
+	// checkout. False, the default, starts a goroutine and a ticker for each
+	// checkout. True keeps one timer and one acquire context for the session and
+	// arms the timer for each checkout.
+	ClientDisconnectTimer bool
 	Hooks                 Hooks
 	// DecorateLink requests decoration when the session checks out a routed link.
 	// The listener sets this explicitly; installing hooks does not enable it.
@@ -377,7 +409,8 @@ func New(cfg Config) *Session {
 		clientReplyBuf: append([]byte(nil), cfg.InitialClientReplyBuffer...),
 		backend:        cfg.Backend, readStates: readStates,
 		readStatesFunc: cfg.ReadStatesFunc, randomInt: randomInt, dynamicRoutingEnabled: cfg.DynamicRoutingEnabled,
-		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, passthroughUser: cfg.PassthroughUser,
+		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, replyBufferPool: cfg.ReplyBufferPool,
+		passthroughUser:              cfg.PassthroughUser,
 		priority:                     cfg.Priority,
 		discardUntilSync:             cfg.InitialDiscardUntilSync,
 		pStmtState:                   preparedStatements,
@@ -388,6 +421,7 @@ func New(cfg Config) *Session {
 		mirroring:                    cfg.Mirroring, mirrorBudget: cfg.MirrorBudget,
 		clientDisconnected: disconnected, hooks: cfg.Hooks, decorateLink: cfg.DecorateLink,
 		enableTraceParameters: cfg.EnableTraceParameters,
+		clientDisconnectTimer: cfg.ClientDisconnectTimer,
 	}
 	if cfg.TraceState != nil {
 		s.obsVals.traceState = cfg.TraceState
@@ -547,14 +581,19 @@ func (s *Session) CurrentLink() link.Link { return s.link }
 func (s *Session) ClientDisconnected() bool {
 	return s.clientDisconnected.Load()
 }
+func (s *Session) ClientDisconnectTimer() bool { return s.clientDisconnectTimer }
 func (s *Session) PreparedStatements() prepared.PreparedStatementState {
 	return s.pStmtState
 }
 func (s *Session) DiscardUntilSync() bool  { return s.discardUntilSync }
 func (s *Session) Backend() Backend        { return s.backend }
 func (s *Session) PendingBackend() Backend { return s.pendingRemaps().backend }
+
+// SetLivenessProbe replaces the client liveness probe. The next checkout uses
+// it. Call it from the goroutine that runs the session.
 func (s *Session) SetLivenessProbe(probe ClientLivenessProbe) {
 	s.livenessProbe = probe
+	s.livenessProbeChanged = true
 }
 func (s *Session) SetAutoPreparedStatementsEnabled(enabled bool) {
 	s.AutoPreparedStmtsEnabled = enabled
@@ -573,6 +612,9 @@ func (s *Session) FlushPostgres() (bool, error)   { return s.flushPostgres() }
 func (s *Session) HandleAction(action actions.ClientMessageAction) error {
 	return s.handleAction(action)
 }
+
+// Close tears the session down. Call it from the goroutine that runs the
+// session, not from a link or a hook that may run on another goroutine.
 func (s *Session) Close(err error)               { s.close(err) }
 func (s *Session) QueryLoadShedder() LoadShedder { return s.queryLoadShedder() }
 func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping() }
@@ -1226,6 +1268,11 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	}
 	s.handleEnsureUnnamedPreparedStmt(action)
 
+	if s.link.UsesSessionMarks() {
+		if marks := action.SessionMarks(s.pStmtState, s.unnamedStmt); marks != 0 {
+			s.link.MarkSession(marks)
+		}
+	}
 	s.link.Send(action.ProxyMsgToPg, action.AddReplyExpectation)
 
 	if s.dynamicRoutingEnabled && !action.HandleReadQuery {
@@ -1324,9 +1371,10 @@ func (s *Session) handleCheckExistingPreparedStmt(action ClientMessageAction) er
 // handleEnsureUnnamedPreparedStmt re-creates the client's unnamed prepared statement
 // on the link's connection before a Bind or Describe that refers to it. The client
 // may have parsed it on a link that has since been released (for example psql's
-// \gdesc sends Parse+Sync, then Describe+Sync). Releasing a link runs RESET ALL as a
-// simple Query, and any simple Query discards the unnamed statement. The
-// ParseComplete is not forwarded to the client.
+// \gdesc sends Parse+Sync, then Describe+Sync). The release reset is a simple Query,
+// and any simple Query discards the unnamed statement; a release that skips it
+// leaves the next link to close the statement first. The ParseComplete is not
+// forwarded to the client.
 func (s *Session) handleEnsureUnnamedPreparedStmt(action ClientMessageAction) {
 	if !action.EnsureUnnamedPreparedStmt || s.unnamedStmt == nil || s.unnamedStmtOnLink {
 		return
@@ -1350,9 +1398,9 @@ func (s *Session) invalidateUnnamedStmt() {
 }
 
 // confirmUnnamedStmt records the unnamed statement a ParseComplete confirms, if
-// no later message replaced or destroyed it. It stores a plain copy: the
-// confirmed value wraps the statement for the pending queue, and re-creating it
-// would otherwise nest another wrapper on each reuse.
+// no later message replaced or destroyed it. It stores the plain statement: the
+// confirmed value wraps it for the pending queue, and keeping the wrapper would
+// nest another one on each reuse. The plain statement keeps any cached verdict.
 func (s *Session) confirmUnnamedStmt(confirmed prepared.PreparedStatement) {
 	if len(s.unnamedPendingGens) == 0 {
 		return
@@ -1362,14 +1410,18 @@ func (s *Session) confirmUnnamedStmt(confirmed prepared.PreparedStatement) {
 	if generation != s.unnamedGen {
 		return
 	}
-	s.unnamedStmt = prepared.CreatePreparedStatement("", "", confirmed.GetSQLQuery(), confirmed.GetParamOIDs())
+	s.unnamedStmt = prepared.Unwrap(confirmed)
 	s.unnamedStmtOnLink = true
 }
 
 // invalidatePendingStmts drops the pending statement queue and the unnamed
-// generations recorded alongside it.
+// generations recorded alongside it. An unnamed Parse still pending did not
+// create the statement, so the next Bind or Describe of it re-creates it.
 func (s *Session) invalidatePendingStmts(fromError bool) {
 	s.pStmtState.InvalidatePendingStmts(fromError)
+	if len(s.unnamedPendingGens) > 0 {
+		s.unnamedStmtOnLink = false
+	}
 	s.unnamedPendingGens = nil
 }
 
@@ -1420,10 +1472,27 @@ func (s *Session) flushPostgresWithError(localError *pgproto3.ErrorResponse) (bo
 	// connection's retained buffer (so small replies don't re-allocate) and reused across the
 	// flushes of this reply (reset to [:0], capacity kept) — avoiding
 	// pgproto3.Backend.Flush's discard-and-regrow of any buffer over 1KB on every flush, the churn
-	// a production profile attributed to DataRow.Encode. The defer below retains it for the next
-	// reply unless it grew past maxRetainedReplyBufCap, in which case it is released so an idle
-	// connection never pins a large buffer.
+	// a production profile attributed to DataRow.Encode. With Config.ReplyBufferPool, a reply that
+	// outgrows the retained buffer continues in pooledBuf, a buffer from replyBufPool, so it does
+	// not grow a new buffer either. The defer below returns pooledBuf to the pool and keeps the
+	// retained buffer for the next reply, unless that buffer is larger than maxRetainedReplyBufCap,
+	// in which case it is released so an idle connection never pins a large buffer.
 	replyBuf := s.clientReplyBuf[:0]
+	// pooledBuf is set when the reply outgrows the retained buffer. It holds the buffer that
+	// replyBufPool lent, or nil when the reply continues in a buffer that Encode grew.
+	var pooledBuf *[]byte
+	// keepRetained keeps buf for the next reply if it is small enough, so that the next reply
+	// does not grow the retained buffer again.
+	keepRetained := func(buf []byte) {
+		if cap(buf) <= maxRetainedReplyBufCap {
+			s.clientReplyBuf = buf[:0]
+		}
+	}
+	usePooledBuf := func() {
+		keepRetained(replyBuf)
+		pooledBuf = replyBufPool.Get().(*[]byte)
+		replyBuf = append((*pooledBuf)[:0], replyBuf...)
+	}
 	defer func() {
 		// Deliver any messages staged since the last flush before unwinding. When an error
 		// aborts the loop (e.g. rows/notices arrived before a FATAL or a protocol violation),
@@ -1432,6 +1501,18 @@ func (s *Session) flushPostgresWithError(localError *pgproto3.ErrorResponse) (bo
 		// it either) or when the reply drained cleanly (replyBuf was reset by the last flush).
 		if len(replyBuf) > 0 && !s.clientDisconnected.Load() {
 			_, _ = s.clientNetConn.Write(replyBuf)
+		}
+		if pooledBuf != nil {
+			// The last write to the client is done, so no write still reads these buffers.
+			// A buffer that grew past maxPooledReplyBufCap is dropped; the pool then gets back
+			// the buffer it lent, if any.
+			if cap(replyBuf) <= maxPooledReplyBufCap {
+				*pooledBuf = replyBuf[:0]
+			}
+			if cap(*pooledBuf) > 0 {
+				replyBufPool.Put(pooledBuf)
+			}
+			replyBuf = s.clientReplyBuf
 		}
 		if cap(replyBuf) <= maxRetainedReplyBufCap {
 			s.clientReplyBuf = replyBuf[:0]
@@ -1503,12 +1584,32 @@ func (s *Session) flushPostgresWithError(localError *pgproto3.ErrorResponse) (bo
 		}
 
 		if action.ProxyMsgToClient != nil {
+			if s.replyBufferPool && pooledBuf == nil && len(replyBuf) >= maxRetainedReplyBufCap/2 {
+				// The reply is about to outgrow the retained buffer. Continue it in a pooled
+				// buffer before the next message makes Encode grow the retained one.
+				usePooledBuf()
+			}
 			encoded, encErr := action.ProxyMsgToClient.Encode(replyBuf)
 			if encErr != nil {
 				return discardedUntilSync, fmt.Errorf("error encoding message to forward to client: %w", encErr)
 			}
 			s.obsVals.traceState.AddForwarded(action.ProxyMsgToClient, len(encoded)-len(replyBuf))
-			replyBuf = encoded
+			if s.replyBufferPool && pooledBuf == nil && cap(encoded) > maxRetainedReplyBufCap {
+				// The reply's buffer is now larger than maxRetainedReplyBufCap: Encode grew a new
+				// one for a message that did not fit, or the session started with a larger buffer.
+				// replyBuf is still the buffer from before Encode, so keep it for the next reply.
+				keepRetained(replyBuf)
+				replyBuf = encoded
+				if cap(replyBuf) >= pooledReplyBufCap {
+					// The buffer is at least as large as a pooled one. Continue in it, and give
+					// it to the pool when the reply ends, so the message is not copied again.
+					pooledBuf = new([]byte)
+				} else {
+					usePooledBuf()
+				}
+			} else {
+				replyBuf = encoded
+			}
 			if len(replyBuf) >= s.postgresMsgBufferSize {
 				timesFlushed++
 				err = flushToClient()
@@ -1664,7 +1765,7 @@ func (s *Session) close(err error) {
 
 	s.linkMu.Lock()
 	if s.link != nil {
-		// A client EOF or Terminate received between messages bypasses the per-message
+		// A client EOF or Terminate received between checkouts bypasses the client
 		// monitor. Release closes the link when that disconnect leaves it non-idle.
 		destroyedByReleaseOnClientDisconnect := clientDisconnected && !s.link.Idle()
 		releaseErr := s.link.Release()
@@ -1677,6 +1778,9 @@ func (s *Session) close(err error) {
 		s.setLink(nil)
 	}
 	s.linkMu.Unlock()
+	if s.timerMonitor != nil {
+		s.timerMonitor.close()
+	}
 	if s.mirror != nil {
 		s.mirror.Close() // wakes the worker so it drops the tail and exits
 	}

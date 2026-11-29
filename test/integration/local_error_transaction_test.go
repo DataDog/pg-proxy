@@ -23,7 +23,7 @@ func TestLocalErrorTransaction(t *testing.T) {
 		for _, mode := range []string{"implicit", "explicit", "savepoint", "flush", "pipeline"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				var observed int
-				observe := func(t *testing.T) {
+				observe := func(t testing.TB) {
 					conn, err := backend.Connect(t.Context(), "postgres")
 					require.NoError(t, err)
 					defer conn.Close(t.Context())
@@ -97,7 +97,7 @@ func TestLocalErrorTransaction(t *testing.T) {
 				runProtocolCases(t, proxy, []protocolCase{{
 					name: "rollback", setup: []string{"DROP TABLE IF EXISTS local_error_events", "CREATE TABLE local_error_events (id int)"},
 					steps: steps,
-					check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+					check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 						count := 0
 						if mode == "savepoint" {
 							count = 1
@@ -120,7 +120,7 @@ func TestLocalErrorOrdering(t *testing.T) {
 				&pgproto3.Bind{PreparedStatement: "missing"}, &pgproto3.Sync{}),
 			simpleQuery("SELECT 1"),
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				[]string{"ParseComplete", "ErrorResponse 22012", "ReadyForQuery I"},
 				[]string{"RowDescription", "DataRow 1", "CommandComplete SELECT 1", "ReadyForQuery I"})
@@ -132,7 +132,7 @@ func TestLocalErrorOrdering(t *testing.T) {
 				&pgproto3.Parse{Name: "existing", Query: "SELECT 12"}, &pgproto3.Sync{}),
 			ready(&pgproto3.Bind{PreparedStatement: "existing"}, &pgproto3.Execute{}, &pgproto3.Sync{}),
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				[]string{"ParseComplete", "ErrorResponse 42P05", "ReadyForQuery I"},
 				[]string{"BindComplete", "DataRow 11", "CommandComplete SELECT 1", "ReadyForQuery I"})
@@ -154,7 +154,7 @@ func TestLocalErrorPreservesUnnamedStatement(t *testing.T) {
 			ready(&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{}),
 			simpleQuery("COMMIT"),
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				[]string{"CommandComplete BEGIN", "ReadyForQuery T"},
 				[]string{"CommandComplete SAVEPOINT", "ReadyForQuery T"},
