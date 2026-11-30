@@ -11,9 +11,8 @@ import "sync"
 // session's data-plane Link. Once MarkReleased runs, Cancel and ForceClose
 // become no-ops so they can never touch a connection returned to the pool.
 type AbortHandle struct {
-	mu       sync.Mutex
-	released bool
-	target   abortTarget
+	mu     sync.Mutex
+	target abortTarget // nil once released
 }
 
 // abortTarget runs Cancel and ForceClose while the AbortHandle's lock is held.
@@ -53,16 +52,12 @@ func (h *AbortHandle) Cancel() error {
 	if h == nil {
 		return nil
 	}
-	return h.cancel(h.target)
-}
-
-func (h *AbortHandle) cancel(target abortTarget) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.released || target == nil {
+	if h.target == nil {
 		return nil
 	}
-	return target.cancelLocked()
+	return h.target.cancelLocked()
 }
 
 // ForceClose force-closes the underlying backend connection to unblock a
@@ -72,16 +67,12 @@ func (h *AbortHandle) ForceClose() bool {
 	if h == nil {
 		return false
 	}
-	return h.forceClose(h.target)
-}
-
-func (h *AbortHandle) forceClose(target abortTarget) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.released || target == nil {
+	if h.target == nil {
 		return false
 	}
-	return target.forceCloseLocked()
+	return h.target.forceCloseLocked()
 }
 
 // MarkReleased prevents future Cancel and ForceClose calls from acting on the
@@ -92,6 +83,6 @@ func (h *AbortHandle) MarkReleased() {
 		return
 	}
 	h.mu.Lock()
-	h.released = true
+	h.target = nil
 	h.mu.Unlock()
 }

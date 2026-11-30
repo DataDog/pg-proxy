@@ -263,7 +263,7 @@ func TestMirroredCheckoutSendsReachTheShadow(t *testing.T) {
 	acquireShadow := func(context.Context, string, LinkRequest) (link.Link, error) { return shadow, nil }
 	s, _ := mirrorTestSession(t, mirror.NewBudget(1<<20), acquireShadow)
 	source := &testLink{}
-	s.backend = &checkoutTestBackend{acquire: func(context.Context, LinkRequest) (link.Link, error) { return source, nil }}
+	s.backend = &checkoutTestBackend{namedBackend: &namedBackend{name: "source", acquire: func(context.Context, LinkRequest) (link.Link, error) { return source, nil }}}
 
 	require.NoError(t, s.handleClientMessage(&pgproto3.Query{String: "select 1"}))
 

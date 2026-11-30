@@ -191,7 +191,7 @@ type Session struct {
 	obsVals               *SessionObservabilityValues
 	metrics               Metrics
 	hooks                 Hooks
-	observers             []observerSlot
+	observers             []Observer // an entry is nil once that observer is disabled
 	decorateLink          bool
 	enableTraceParameters bool
 	paramTypes            *bindParamTypes // allocated on the first statement Describe
@@ -421,7 +421,7 @@ func New(cfg Config) *Session {
 		obsVals:                      createSessionObservabilityValues(cfg.User, cfg.Database, cfg.Service, cfg.PassthroughUser),
 		metrics:                      resolveMetrics(cfg.Metrics),
 		mirroring:                    cfg.Mirroring, mirrorBudget: cfg.MirrorBudget,
-		clientDisconnected: disconnected, hooks: cfg.Hooks, observers: initObserverSlots(cfg.Observers),
+		clientDisconnected: disconnected, hooks: cfg.Hooks, observers: initObservers(cfg.Observers),
 		decorateLink:          cfg.DecorateLink,
 		enableTraceParameters: cfg.EnableTraceParameters,
 		clientDisconnectTimer: cfg.ClientDisconnectTimer,
@@ -433,7 +433,7 @@ func New(cfg Config) *Session {
 		s.obsVals.setMetricTags(cfg.MetricTags)
 	}
 	if cfg.InitialLink != nil {
-		s.attachCheckout(AcquiredLink{Link: cfg.InitialLink, Meta: cfg.InitialCheckoutMeta})
+		s.attachCheckout(AcquiredLink{Link: cfg.InitialLink, Meta: cfg.InitialCheckoutMeta}, nil)
 	}
 	return s
 }
@@ -640,7 +640,7 @@ func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
 	if backendLink == nil || backendLink != s.link.bare() {
 		return
 	}
-	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+	s.forceCloseOnClientDisconnect()
 }
 
 // setLink publishes backendLink, or clears the held link when it is nil. A
@@ -657,9 +657,10 @@ func (s *Session) setLink(backendLink link.Link, tap *mirror.Tap) {
 	}
 }
 
-// attachCheckout publishes a checked-out link and notifies observers.
-func (s *Session) attachCheckout(acquired AcquiredLink) {
-	s.setLink(acquired.Link, nil)
+// attachCheckout publishes a checked-out link and notifies observers. A
+// non-nil tap mirrors the checkout's sends.
+func (s *Session) attachCheckout(acquired AcquiredLink, tap *mirror.Tap) {
+	s.setLink(acquired.Link, tap)
 	s.notifyCheckout(acquired.Meta)
 }
 
@@ -669,9 +670,9 @@ func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
 	}
 	destroyedByRelease := recordClientDisconnect && !s.link.Idle()
 	// Fence out-of-band Cancel and ForceClose before the connection goes back to
-	// the pool. MarkReleased is idempotent, so a link that also fences itself in
-	// Release is unaffected.
-	s.abortHandle.Swap(nil).MarkReleased()
+	// the pool; setLink below unpublishes the handle. MarkReleased is idempotent,
+	// so a link that also fences itself in Release is unaffected.
+	s.abortHandle.Load().MarkReleased()
 	releaseErr := s.link.Release() // a mirroring checkout's tap queues the shadow's release first
 	if destroyedByRelease {
 		s.recordBackendDestroyedOnClientDisconnect("release")
@@ -1279,17 +1280,16 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 			}
 			return fmt.Errorf("error linking session to a postgres conn: %w", err)
 		}
-		s.setLink(acquired.Link, s.startMirrorTap(acquired.Link))
+		s.attachCheckout(acquired, s.startMirrorTap(acquired.Link))
 		if s.hooks.RoutedLinkChanged != nil {
 			s.hooks.RoutedLinkChanged(acquired.Link)
 		}
-		s.notifyCheckout(acquired.Meta)
 
 		// The monitor may have fired between checkoutBackend returning and
 		// setLink publishing abortHandle, seen no handle, skipped ForceClose, and
 		// exited. Re-check so we don't block on Receive() with a dead client.
 		if s.clientDisconnected.Load() {
-			s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+			s.forceCloseOnClientDisconnect()
 			return &clientDisconnectedError{cause: context.Canceled}
 		}
 	}
@@ -1815,8 +1815,8 @@ func (s *Session) close(err error) {
 	}
 }
 
-func (s *Session) forceCloseHandleOnClientDisconnect(handle *link.AbortHandle) {
-	if handle.ForceClose() {
+func (s *Session) forceCloseOnClientDisconnect() {
+	if s.abortHandle.Load().ForceClose() {
 		s.recordBackendDestroyedOnClientDisconnect("force_close")
 	}
 }

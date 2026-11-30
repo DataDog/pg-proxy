@@ -87,32 +87,25 @@ func (o *panickingObserver) OnClosed() {
 	}
 }
 
+// checkoutTestBackend adds Checkout, with fixed metadata, to a namedBackend.
 type checkoutTestBackend struct {
-	meta    CheckoutMeta
-	acquire func(context.Context, LinkRequest) (link.Link, error)
-}
-
-func (b *checkoutTestBackend) Acquire(ctx context.Context, req LinkRequest) (link.Link, error) {
-	return b.acquire(ctx, req)
+	*namedBackend
+	meta CheckoutMeta
 }
 
 func (b *checkoutTestBackend) Checkout(ctx context.Context, req LinkRequest) (AcquiredLink, error) {
-	l, err := b.acquire(ctx, req)
+	l, err := b.Acquire(ctx, req)
 	if err != nil {
 		return AcquiredLink{}, err
 	}
 	return AcquiredLink{Link: l, Meta: b.meta}, nil
 }
 
-var sharedPassthroughLoadShedder LoadShedder = &passthroughLoadShedder{}
-
-func (b *checkoutTestBackend) LoadShedder() LoadShedder { return sharedPassthroughLoadShedder }
-
 func hasObserverPanicMetric(m *recordingMetrics, hook string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, call := range m.counts {
-		if call.name == pgproxy.DefaultMetricNamespace+observerPanicMetric && slices.Contains(call.tags, "hook:"+hook) {
+		if call.name == pgproxy.MetricName(MetricObserverPanic) && slices.Contains(call.tags, "hook:"+hook) {
 			return true
 		}
 	}
@@ -131,9 +124,7 @@ func TestObserverPanicDisablesOnlyPanickingObserver(t *testing.T) {
 
 	for _, hookName := range hooks {
 		t.Run(hookName, func(t *testing.T) {
-			metrics := &recordingMetrics{}
-			restore := pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics})
-			defer restore()
+			metrics := newLifecycleRecordingMetrics(t)
 
 			h := newCycleHarness(t, false)
 			panicker := &panickingObserver{panicOn: hookName}
@@ -179,11 +170,7 @@ func TestObserverLifecycleOrderingWithMirroring(t *testing.T) {
 		ForReadQuery:  true,
 		Annotation:    "route-token",
 	}
-	origAcquire := h.backend.acquire
-	wrappedBackend := &checkoutTestBackend{
-		meta:    meta,
-		acquire: origAcquire,
-	}
+	wrappedBackend := &checkoutTestBackend{namedBackend: h.backend, meta: meta}
 
 	obs := &recordingObserver{}
 	budget := mirror.NewBudget(1 << 20)
