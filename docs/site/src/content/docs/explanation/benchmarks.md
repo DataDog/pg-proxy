@@ -13,12 +13,6 @@ This page reports PG Proxy's throughput and latency for two pgbench workloads. M
 All runs used one AWS EC2 `c8a.4xlarge` instance. Hardware has a large effect on throughput and latency, so expect different absolute numbers on your hardware. We have measured only this host.
 :::
 
-## What PG Proxy is built for
-
-PG Proxy is useful when an application needs to compose PostgreSQL pooling with its own authentication, routing configuration, admission policy, and telemetry. [Compare poolers](../pooler-comparison/) describes how this differs from standalone poolers.
-
-See [Transaction-pooling compatibility](../../reference/compatibility/) and [Settings](#settings).
-
 ## Method
 
 <div class="bench-table">
