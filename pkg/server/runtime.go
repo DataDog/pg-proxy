@@ -44,6 +44,8 @@ type SessionInfo struct {
 type SessionObserverFactory func(SessionInfo) session.Observer
 
 // SessionExtensions configures optional hooks and link decoration independently.
+// Its zero value leaves the portable session path unchanged.
+//
 // Deprecated: use Observers on RuntimeConfig instead.
 type SessionExtensions struct {
 	Hooks        session.Hooks
@@ -51,6 +53,8 @@ type SessionExtensions struct {
 }
 
 // SessionExtensionsFactory configures extensions for one authenticated session.
+// A nil factory leaves the portable session path unchanged.
+//
 // Deprecated: use SessionObserverFactory instead.
 type SessionExtensionsFactory func(SessionInfo) SessionExtensions
 

@@ -57,7 +57,12 @@ type LinkFactory func(*pgxpool.Conn, link.Options) (link.Link, error)
 type CheckoutAnnotator func(session.CheckoutMeta) any
 
 // LinkDecorator wraps a link after checkout with the pool that supplied the
-// connection. Deprecated: use CheckoutAnnotator with session.Observer instead.
+// connection. Callers that later need another connection to the same backend
+// (for example DBM replay) use that pool instead of routing again.
+// Nil leaves the link unchanged. The backend calls this only when
+// request.DecorateLink is true, independently of session notification hooks.
+//
+// Deprecated: use CheckoutAnnotator with session.Observer instead.
 type LinkDecorator func(link.Link, pool.Pool, *pgxpool.Conn, session.LinkRequest) link.Link
 
 // Config configures one logical cluster backend.
@@ -180,6 +185,7 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 }
 
 // Acquire implements session.Backend by delegating to Checkout.
+//
 // Deprecated: use Checkout directly.
 func (r *Runtime) Acquire(ctx context.Context, request session.LinkRequest) (link.Link, error) {
 	acquired, err := r.Checkout(ctx, request)

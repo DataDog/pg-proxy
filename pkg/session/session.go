@@ -672,6 +672,8 @@ func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
 	s.notifyRelease()
 }
 
+// sendToLink forwards msg to the backend and mirrors it. The session never
+// calls s.link.Send directly; TestMirroredLinkCallsFeedTheTap enforces this.
 func (s *Session) sendToLink(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
 	s.link.Send(msg, expectation)
 	s.mirrorTap.OnSend(msg, expectation)
