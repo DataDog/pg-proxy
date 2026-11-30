@@ -437,9 +437,9 @@ var protocolCycles = []protocolCycle{
 }
 
 // prepare returns a client ready for the cycle, and the cycle's script.
-func (pc protocolCycle) prepare(tb testing.TB, h *cycleHarness) (*cycleClient, cycleScript) {
+func (pc protocolCycle) prepare(tb testing.TB, h *cycleHarness, configure ...func(*Config)) (*cycleClient, cycleScript) {
 	tb.Helper()
-	client := h.newClient()
+	client := h.newClient(configure...)
 	if pc.prepared {
 		require.NoError(tb, client.run(namedStatementScript(tb, h, true, true)))
 	}

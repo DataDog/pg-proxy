@@ -190,6 +190,7 @@ type Session struct {
 
 	obsVals               *SessionObservabilityValues
 	metrics               Metrics
+	messageMetricsBinder  MessageMetricsBinder
 	hooks                 Hooks
 	decorateLink          bool
 	enableTraceParameters bool
@@ -429,6 +430,7 @@ func New(cfg Config) *Session {
 	if cfg.MetricTags != nil {
 		s.obsVals.setMetricTags(cfg.MetricTags)
 	}
+	s.messageMetricsBinder, _ = s.metrics.(MessageMetricsBinder)
 	if cfg.Hooks.LinkChanged != nil && cfg.InitialLink != nil {
 		cfg.Hooks.LinkChanged(cfg.InitialLink)
 	}
@@ -465,6 +467,7 @@ type SessionObservabilityValues struct {
 	// Extended version of metricTags for message counters and latency distributions,
 	// keyed by message type. Each cached slice appends message:<type> to the baseline.
 	messageMetricTagCache map[string]MetricTags
+	messageMetricHandles  map[string]MessageMetricHandles
 
 	user                 string
 	database             string
@@ -686,7 +689,15 @@ func (s *Session) mirroringApplicable() bool {
 func (s *Session) handleOneMessage(msg pgproto3.FrontendMessage) error {
 	start := time.Now()
 	message := query.MessageToText(msg)
-	s.recordMessageStarted(message)
+	var handles MessageMetricHandles
+	if s.messageMetricsBinder != nil {
+		handles = s.boundMessageMetrics(message)
+	}
+	if handles.Increment != nil {
+		handles.Increment()
+	} else {
+		s.recordMessageStarted(message)
+	}
 
 	handleErr := s.handleClientMessage(msg)
 	if handleErr != nil {
@@ -701,7 +712,12 @@ func (s *Session) handleOneMessage(msg pgproto3.FrontendMessage) error {
 		s.obsVals.traceState.FinishRootTrace(handleErr)
 		return fmt.Errorf("error handling message %#v: %w", msg, handleErr)
 	}
-	s.recordMessageFinished(message, time.Since(start))
+	elapsed := time.Since(start)
+	if handles.ObserveLatency != nil {
+		handles.ObserveLatency(float64(elapsed.Microseconds()))
+	} else {
+		s.recordMessageFinished(message, elapsed)
+	}
 	return nil
 }
 

@@ -57,6 +57,37 @@ type Metrics interface {
 	Distribution(name string, value float64, tags MetricTags)
 }
 
+// MessageMetricHandles record a frontend message and its handling latency.
+type MessageMetricHandles struct {
+	// Increment counts one message before handling it.
+	Increment func()
+	// ObserveLatency records successful handling time in microseconds.
+	ObserveLatency func(float64)
+}
+
+// MessageMetricsBinder is an optional capability of Metrics. A session caches
+// the returned handles for each message tag set until its metric tags change.
+// Handles must stay valid while cached. If either callback is nil, the session
+// uses Metrics for both measurements.
+type MessageMetricsBinder interface {
+	BindMessageMetrics(MetricTags) MessageMetricHandles
+}
+
+func (s *Session) boundMessageMetrics(message string) MessageMetricHandles {
+	if handles, ok := s.obsVals.messageMetricHandles[message]; ok {
+		return handles
+	}
+	handles := s.messageMetricsBinder.BindMessageMetrics(s.obsVals.messageMetricTags(message))
+	if handles.Increment == nil || handles.ObserveLatency == nil {
+		handles = MessageMetricHandles{}
+	}
+	if s.obsVals.messageMetricHandles == nil {
+		s.obsVals.messageMetricHandles = make(map[string]MessageMetricHandles, 8)
+	}
+	s.obsVals.messageMetricHandles[message] = handles
+	return handles
+}
+
 type directMetrics struct{}
 
 func (directMetrics) Count(name string, value int64, tags MetricTags) {
@@ -82,6 +113,7 @@ func (v *SessionObservabilityValues) setMetricTags(tags []string) {
 	v.metricTags = append([]string(nil), tags...)
 	v.baseMetricTagsCache = newMetricTags(v.metricTags)
 	v.messageMetricTagCache = nil
+	v.messageMetricHandles = nil
 }
 
 func (v *SessionObservabilityValues) baseMetricTags() MetricTags {
