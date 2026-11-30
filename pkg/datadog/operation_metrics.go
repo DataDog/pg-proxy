@@ -6,9 +6,7 @@
 package datadog
 
 import (
-	"fmt"
-	"os"
-	"strings"
+	"errors"
 	"time"
 
 	pgproxy "github.com/DataDog/pg-proxy"
@@ -24,20 +22,13 @@ const (
 	ChildSpansSampled ChildSpanMode = "sampled"
 )
 
-// Validate checks the mode and its compatibility with single-span sampling.
+// Validate checks that the mode is supported.
 func (m ChildSpanMode) Validate() error {
 	switch m {
-	case "", ChildSpansFull, ChildSpansShadow:
-		return nil
-	case ChildSpansSampled:
-		for _, key := range []string{"DD_SPAN_SAMPLING_RULES", "DD_SPAN_SAMPLING_RULES_FILE"} {
-			if strings.TrimSpace(os.Getenv(key)) != "" {
-				return fmt.Errorf("sampled child spans cannot be combined with %s", key)
-			}
-		}
+	case "", ChildSpansFull, ChildSpansShadow, ChildSpansSampled:
 		return nil
 	default:
-		return fmt.Errorf("child span mode must be full, shadow, or sampled")
+		return errors.New("child span mode must be full, shadow, or sampled")
 	}
 }
 

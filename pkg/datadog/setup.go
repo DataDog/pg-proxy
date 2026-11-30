@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +29,11 @@ type Options struct {
 	// Set Tracer to Tracer{} when the application already owns the global tracer.
 	Dependencies  pgproxy.Dependencies
 	TracerOptions []tracer.StartOption
+	// SamplingRules passes rules to the owned tracer after TracerOptions. Set
+	// single-span rules here to enable the sampled-mode startup warning.
+	SamplingRules []tracer.SamplingRule
 	StatsdOptions []statsd.Option
-	// ChildSpanMode selects how query phases are observed. Sampled mode uses
-	// shadow behavior when callers supply TracerOptions.
+	// ChildSpanMode selects how query phases are observed.
 	ChildSpanMode ChildSpanMode
 	// LogWriter defaults to stderr. Ignored when Dependencies.LogHandler is set.
 	LogWriter io.Writer
@@ -48,11 +51,6 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 	deps := opts.Dependencies
 	if err := opts.ChildSpanMode.Validate(); err != nil {
 		return deps, nil, err
-	}
-	if opts.ChildSpanMode == ChildSpansSampled && len(opts.TracerOptions) > 0 {
-		// SDK options are opaque and may contain single-span sampling rules.
-		// Keep the spans so the SDK can apply those rules to rejected traces.
-		opts.ChildSpanMode = ChildSpansShadow
 	}
 	if opts.ChildSpanMode.enabled() && deps.Tracer != nil {
 		return deps, nil, errors.New("child span mode requires this helper to own the native tracer")
@@ -141,6 +139,9 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 			options = append(options, tracer.WithDogstatsdAddr(net.JoinHostPort(destination.Hostname(), port)))
 		}
 		options = append(options, opts.TracerOptions...)
+		if len(opts.SamplingRules) > 0 {
+			options = append(options, tracer.WithSamplingRules(opts.SamplingRules))
+		}
 		if err := tracer.Start(options...); err != nil {
 			// The SDK can fail after installing the tracer and starting workers.
 			tracer.Stop()
@@ -153,6 +154,9 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		if opts.ChildSpanMode.enabled() {
 			deps.Tracer = operationTracer{mode: opts.ChildSpanMode}
 		}
+		if opts.ChildSpanMode == ChildSpansSampled && hasSpanSamplingRules(opts.SamplingRules) {
+			slog.New(deps.LogHandler).Warn("single-span sampling rules cannot keep child spans skipped in sampled mode. Use full mode to apply the rules to every pg-proxy child span")
+		}
 	}
 	shutdown := sync.OnceValue(func() error {
 		if ownsTracer {
@@ -164,6 +168,14 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		return nil
 	})
 	return deps, shutdown, nil
+}
+
+func hasSpanSamplingRules(rules []tracer.SamplingRule) bool {
+	return strings.TrimSpace(os.Getenv("DD_SPAN_SAMPLING_RULES")) != "" ||
+		strings.TrimSpace(os.Getenv("DD_SPAN_SAMPLING_RULES_FILE")) != "" ||
+		slices.ContainsFunc(rules, func(rule tracer.SamplingRule) bool {
+			return rule.RuleType() == tracer.SamplingRuleSpan
+		})
 }
 
 // ValidateTracingEnvironment checks native tracing's exporter-selection

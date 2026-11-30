@@ -514,8 +514,9 @@ func TestDatadogChildSpanMode(t *testing.T) {
 			require.Empty(t, cfg.telemetry.ChildSpanMode)
 			_, err = parseConfig(append(args, "-child-span-mode", "shadow"))
 			require.NoError(t, err)
-			_, err = parseConfig(append(args, "-child-span-mode", "sampled"))
-			require.ErrorContains(t, err, "cannot be combined with "+key)
+			cfg, err = parseConfig(append(args, "-child-span-mode", "sampled"))
+			require.NoError(t, err)
+			require.Equal(t, "sampled", string(cfg.telemetry.ChildSpanMode))
 		})
 	}
 }

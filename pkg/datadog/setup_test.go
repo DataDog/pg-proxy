@@ -12,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,8 +147,16 @@ func TestFailedTracerStartStopsOwnedTracer(t *testing.T) {
 	require.False(t, metrics.closed)
 }
 
-func TestSampledModePreservesChildrenWithProgrammaticSpanRules(t *testing.T) {
-	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func TestSingleSpanSamplingWarning(t *testing.T) {
+	const childOperation = "Forwarding to postgres"
+	var sampledChildSent atomic.Bool
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0.4/traces" {
+			body, err := io.ReadAll(r.Body)
+			if err == nil && bytes.Contains(body, []byte(childOperation)) && bytes.Contains(body, []byte("_dd.span_sampling.mechanism")) {
+				sampledChildSent.Store(true)
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, "{}")
 	}))
@@ -155,24 +166,69 @@ func TestSampledModePreservesChildrenWithProgrammaticSpanRules(t *testing.T) {
 		"DD_TRACE_ENABLED": "true", "DD_TRACE_STARTUP_LOGS": "false",
 		"DD_REMOTE_CONFIGURATION_ENABLED": "false", "DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false",
 		"DD_APPSEC_ENABLED": "false", "DD_RUNTIME_METRICS_ENABLED": "false", "DD_RUNTIME_METRICS_V2_ENABLED": "false",
-		"DD_SPAN_SAMPLING_RULES": "", "DD_SPAN_SAMPLING_RULES_FILE": "", "OTEL_TRACES_EXPORTER": "",
+		"DD_TRACE_STATS_COMPUTATION_ENABLED": "false",
+		"DD_SPAN_SAMPLING_RULES":             "", "DD_SPAN_SAMPLING_RULES_FILE": "", "OTEL_TRACES_EXPORTER": "",
 	} {
 		t.Setenv(key, value)
 	}
-	rules := tracer.SpanSamplingRules(tracer.Rule{NameGlob: "Forwarding to postgres", Rate: 1})
-	deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
-		Dependencies:  pgproxy.Dependencies{Metrics: &ownedMetrics{}},
-		ChildSpanMode: proxydatadog.ChildSpansSampled,
-		TracerOptions: []tracer.StartOption{tracer.WithSamplingRules(rules)},
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, shutdown()) })
+	const ruleJSON = `[{"name":"Forwarding to postgres","sample_rate":1}]`
+	rulesFile := filepath.Join(t.TempDir(), "rules.json")
+	require.NoError(t, os.WriteFile(rulesFile, []byte(ruleJSON), 0o600))
+	spanRules := tracer.SpanSamplingRules(tracer.Rule{NameGlob: childOperation, Rate: 1})
+	traceRules := tracer.TraceSamplingRules(tracer.Rule{Rate: 1})
+	for _, tc := range []struct {
+		name  string
+		mode  proxydatadog.ChildSpanMode
+		env   map[string]string
+		rules []tracer.SamplingRule
+		warn  bool
+	}{
+		{name: "sampled with inline rule", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES": ruleJSON}, warn: true},
+		{name: "sampled with rule file", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES_FILE": rulesFile}, warn: true},
+		{name: "sampled with Go span rules", mode: proxydatadog.ChildSpansSampled, rules: spanRules, warn: true},
+		{name: "sampled with Go trace rules", mode: proxydatadog.ChildSpansSampled, rules: traceRules},
+		{name: "sampled with unrelated tracer options", mode: proxydatadog.ChildSpansSampled},
+		{name: "shadow with Go span rules", mode: proxydatadog.ChildSpansShadow, rules: spanRules},
+		{name: "full with Go span rules", mode: proxydatadog.ChildSpansFull, rules: spanRules},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			var logs bytes.Buffer
+			sampledChildSent.Store(false)
+			deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+				Dependencies:  pgproxy.Dependencies{Metrics: &ownedMetrics{}},
+				ChildSpanMode: tc.mode,
+				TracerOptions: []tracer.StartOption{tracer.WithService("app")},
+				SamplingRules: tc.rules,
+				LogWriter:     &logs,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, shutdown()) })
+			const warning = "single-span sampling rules cannot keep child spans skipped in sampled mode"
+			if tc.warn {
+				require.Equal(t, 1, strings.Count(logs.String(), warning))
+				require.Contains(t, logs.String(), `"status":"WARN"`)
+				require.Contains(t, logs.String(), "Use full mode")
+			} else {
+				require.NotContains(t, logs.String(), warning)
+			}
 
-	root, _ := deps.Tracer.StartRoot("query", "SELECT 1")
-	defer root.Finish(nil)
-	root.SetTag(ext.ManualDrop, true)
-	require.False(t, root.(pgproxy.SamplingReporter).Sampled())
-	require.True(t, root.(pgproxy.OperationMetricsReporter).KeepChildSpans())
+			root, _ := deps.Tracer.StartRoot("query", "SELECT 1")
+			root.SetTag(ext.ManualDrop, true)
+			require.False(t, root.(pgproxy.SamplingReporter).Sampled())
+			if reporter, ok := root.(pgproxy.OperationMetricsReporter); ok {
+				require.Equal(t, tc.mode == proxydatadog.ChildSpansShadow, reporter.KeepChildSpans())
+			}
+			if tc.mode == proxydatadog.ChildSpansFull {
+				root.StartChild(childOperation).Finish(nil)
+			}
+			root.Finish(nil)
+			require.NoError(t, shutdown())
+			require.Equal(t, tc.mode == proxydatadog.ChildSpansFull, sampledChildSent.Load())
+		})
+	}
 }
 
 func TestNativeMetricsAggregateDistributionSamples(t *testing.T) {
