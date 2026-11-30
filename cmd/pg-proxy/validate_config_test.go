@@ -39,6 +39,7 @@ func TestValidateConfigProcess(t *testing.T) {
 	}{
 		{"valid without network", string(data), "configuration valid", true},
 		{"invalid schema", `{"proxy":{"tlsRequred":true}}`, "proxy.tlsRequred", false},
+		{"duplicate JSON field", `{"proxy":{"tlsRequired":true,"tlsRequired":false}}`, "duplicate field", false},
 		{"invalid topology", `{"databases":[]}`, "must not be empty", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,6 +99,18 @@ func TestValidateConfigUsesStartupChecks(t *testing.T) {
 	shared.Proxy.TLSKeyFile = "does-not-exist.key"
 	_, err = (config{}).withSharedConfig(shared)
 	require.ErrorContains(t, err, "proxy.tls_cert_file")
+}
+
+func TestDuplicateJSONFieldsRejectedAtStartupAndValidation(t *testing.T) {
+	path := writeConfig(t, "json", `{"proxy":{"tlsRequired":true,"tlsRequired":false}}`)
+	for _, validateOnly := range []bool{false, true} {
+		args := []string{"-config", path, "-telemetry", "none"}
+		if validateOnly {
+			args = append(args, "-validate-config")
+		}
+		_, err := parseConfig(args)
+		require.ErrorContains(t, err, "duplicate field")
+	}
 }
 
 func TestValidateConfigReportsAllLocalIssues(t *testing.T) {
