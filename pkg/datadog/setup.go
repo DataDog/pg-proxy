@@ -12,8 +12,10 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -27,7 +29,13 @@ type Options struct {
 	// Set Tracer to Tracer{} when the application already owns the global tracer.
 	Dependencies  pgproxy.Dependencies
 	TracerOptions []tracer.StartOption
+	// SamplingRules passes rules to the owned tracer after TracerOptions. Set
+	// single-span rules here to enable the sampled-mode startup warning.
+	SamplingRules []tracer.SamplingRule
 	StatsdOptions []statsd.Option
+	// ChildSpanMode defaults to sampled when Start owns the tracer and metrics
+	// are enabled. Set ChildSpansFull to create every child span.
+	ChildSpanMode ChildSpanMode
 	// LogWriter defaults to stderr. Ignored when Dependencies.LogHandler is set.
 	LogWriter io.Writer
 	// LogLevel defaults to INFO. Ignored when Dependencies.LogHandler is set.
@@ -42,7 +50,24 @@ type Options struct {
 // require Agent log collection; this helper does not send logs over the network.
 func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 	deps := opts.Dependencies
-	if deps.Tracer == nil {
+	if err := opts.ChildSpanMode.Validate(); err != nil {
+		return deps, nil, err
+	}
+	ownsTracer := deps.Tracer == nil
+	metricsEnabled := true
+	switch deps.Metrics.(type) {
+	case pgproxy.NoopMetrics, *pgproxy.NoopMetrics:
+		metricsEnabled = false
+	}
+	sampled := opts.ChildSpanMode == ChildSpansSampled ||
+		(opts.ChildSpanMode == "" && ownsTracer && metricsEnabled)
+	if sampled && !ownsTracer {
+		return deps, nil, errors.New("sampled child spans require this helper to own the native tracer")
+	}
+	if sampled && !metricsEnabled {
+		return deps, nil, errors.New("sampled child spans require a metrics client")
+	}
+	if ownsTracer {
 		if err := ValidateTracingEnvironment(); err != nil {
 			return deps, nil, err
 		}
@@ -94,6 +119,10 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		}
 		// Needs Datadog Agent 7.25.0 or later. StatsdOptions can override it.
 		options := []statsd.Option{statsd.WithExtendedClientSideAggregation()}
+		if sampled {
+			// Frequent flushes limit bursts of work from phase distributions.
+			options = append(options, statsd.WithAggregationInterval(250*time.Millisecond))
+		}
 		if os.Getenv("DD_SERVICE") == "" {
 			options = append(options, statsd.WithTags([]string{"service:" + service}))
 		}
@@ -105,7 +134,6 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		}
 		deps.Metrics = client
 	}
-	ownsTracer := deps.Tracer == nil
 	if ownsTracer {
 		options := []tracer.StartOption{tracer.WithService(service)}
 		// dd-trace-go expects host:port here, while the public StatsD client
@@ -119,6 +147,9 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 			options = append(options, tracer.WithDogstatsdAddr(net.JoinHostPort(destination.Hostname(), port)))
 		}
 		options = append(options, opts.TracerOptions...)
+		if len(opts.SamplingRules) > 0 {
+			options = append(options, tracer.WithSamplingRules(opts.SamplingRules))
+		}
 		if err := tracer.Start(options...); err != nil {
 			// The SDK can fail after installing the tracer and starting workers.
 			tracer.Stop()
@@ -128,6 +159,12 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 			return deps, nil, errors.New("could not initialize Datadog tracer")
 		}
 		deps.Tracer = Tracer{}
+		if sampled {
+			deps.Tracer = operationTracer{}
+			if hasSpanSamplingRules(opts.SamplingRules) {
+				slog.New(deps.LogHandler).Warn("single-span sampling rules cannot keep child spans skipped in sampled mode. Use full mode to apply the rules to every pg-proxy child span")
+			}
+		}
 	}
 	shutdown := sync.OnceValue(func() error {
 		if ownsTracer {
@@ -139,6 +176,14 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		return nil
 	})
 	return deps, shutdown, nil
+}
+
+func hasSpanSamplingRules(rules []tracer.SamplingRule) bool {
+	return strings.TrimSpace(os.Getenv("DD_SPAN_SAMPLING_RULES")) != "" ||
+		strings.TrimSpace(os.Getenv("DD_SPAN_SAMPLING_RULES_FILE")) != "" ||
+		slices.ContainsFunc(rules, func(rule tracer.SamplingRule) bool {
+			return rule.RuleType() == tracer.SamplingRuleSpan
+		})
 }
 
 // ValidateTracingEnvironment checks native tracing's exporter-selection

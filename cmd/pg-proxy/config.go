@@ -63,6 +63,7 @@ type telemetryConfig struct {
 	Logs                  logOutput
 	LogLevel              slog.Level
 	CaptureBindParameters bool
+	ChildSpanMode         proxydatadog.ChildSpanMode
 }
 
 // validate checks only local choices; it never creates telemetry providers.
@@ -80,6 +81,13 @@ func (c telemetryConfig) validate() error {
 	}
 	if c.Traces == traceDatadog {
 		issues = append(issues, proxydatadog.ValidateTracingEnvironment())
+	}
+	if err := c.ChildSpanMode.Validate(); err != nil {
+		issues = append(issues, err)
+	}
+	if c.ChildSpanMode == proxydatadog.ChildSpansSampled &&
+		(c.Traces != traceDatadog || c.Metrics != metricDogStatsD) {
+		issues = append(issues, errors.New("-child-span-mode sampled requires -telemetry datadog"))
 	}
 	seen := make(map[string]bool)
 	for _, signal := range []struct {
@@ -101,12 +109,13 @@ func (c telemetryConfig) validate() error {
 
 func parseConfig(args []string) (config, error) {
 	var path string
-	var tracing, telemetry string
+	var tracing, telemetry, childSpanMode string
 	var traceParameters, validateOnly bool
 	var logLevel slog.Level
 	flags := flag.NewFlagSet("pg-proxy", flag.ContinueOnError)
 	flags.StringVar(&telemetry, "telemetry", "", "all-signal preset: datadog, otel, or none (default: OTEL_*_EXPORTER selection)")
 	flags.StringVar(&tracing, "tracing", "none", "query tracing backend: none or otel (overrides OTEL_TRACES_EXPORTER)")
+	flags.StringVar(&childSpanMode, "child-span-mode", "", "Datadog child spans: sampled (default with -telemetry datadog) or full")
 	flags.BoolVar(&traceParameters, "trace-parameters", false, "include raw bind parameter values in sampled query traces (default: disabled; SQL text is always recorded)")
 	flags.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum proxy log level for stderr and OTLP: DEBUG, INFO, WARN, or ERROR")
 	flags.StringVar(&path, "config", "", "JSON or YAML configuration file")
@@ -147,6 +156,7 @@ func parseConfig(args []string) (config, error) {
 	})
 	resolved, telemetryErr := resolveTelemetry(telemetry, tracing, tracingSet, traceParameters)
 	resolved.LogLevel = logLevel
+	resolved.ChildSpanMode = proxydatadog.ChildSpanMode(childSpanMode)
 	cfg, settingsErr := (config{validateOnly: validateOnly, telemetry: resolved, telemetryWarnings: telemetryPresetWarnings(telemetry)}).withSharedConfig(shared)
 	if err := errors.Join(fileErr, telemetryErr, resolved.validate(), settingsErr); err != nil {
 		return config{}, err

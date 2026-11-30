@@ -22,10 +22,52 @@ PG Proxy records query and protocol spans with either Datadog or OpenTelemetry. 
 
 The OpenTelemetry adapter marks the incoming request span as `SERVER` and its processing child spans as `INTERNAL`. The native Datadog adapter marks both root and child spans as `server`. Both adapters set the database system to `postgres`. The exact query `-- ping` does not start a root trace.
 
+## Child spans and operation metrics
+
+With `-telemetry datadog`, the pg-proxy binary defaults to `sampled`. To create
+every child span, pass `-child-span-mode full`.
+
+| Mode | Behavior |
+| --- | --- |
+| `sampled` (default) | Sends DogStatsD operation metrics and skips children on proxy-local roots with a rejected sampling decision. Roots with propagated context, kept roots and undecided roots retain their children. Requires `-telemetry datadog`. |
+| `full` | Creates every child span, including children of rejected traces that Datadog APM can use to compute statistics. |
+
+The direct metrics are `datadog.pg_proxy.trace_operations.hits`,
+`datadog.pg_proxy.trace_operations.errors`, and
+`datadog.pg_proxy.trace_operations.latency_us` (a distribution). They follow
+the child operation boundaries and use a bounded `operation` tag. Errors add
+`source:postgres` for PostgreSQL error responses or `source:proxy` for
+proxy-observed failures. The root span keeps its own errors and timing behavior.
+
+In `sampled` mode, the DogStatsD client created by PG Proxy
+flushes aggregated metrics every 250 ms to reduce the work per flush.
+Embedders can set a different interval through `StatsdOptions` or supply their
+own metrics client.
+
+Existing child-derived `trace.*` metrics lose coverage in `sampled` mode. The
+DogStatsD metrics use a separate namespace and bounded dimensions and may differ
+in timing and aggregation. Compare counts, error rates and latency distributions
+across `full` and `sampled` runs on the same workload before migrating monitoring.
+Use `full` when the trace may be promoted after phase recording begins.
+Throughput gains depend on the fraction of rejected local roots.
+
+PG Proxy logs a startup warning in `sampled` mode when
+`DD_SPAN_SAMPLING_RULES` or `DD_SPAN_SAMPLING_RULES_FILE` is set. Use `full`
+mode to apply single-span rules to every child span. In `sampled` mode, rules
+can apply only to spans that PG Proxy creates.
+
+For Go embedders, `datadog.Start` defaults to `sampled` when it owns the tracer
+and metrics are enabled. Set `datadog.Options.ChildSpanMode` to
+`datadog.ChildSpansFull` to create every child span.
+
+Go embedders can set `datadog.Options.SamplingRules` to the result of
+`tracer.SpanSamplingRules(...)` for the same startup warning. The SDK's raw
+`TracerOptions` are opaque to PG Proxy and can contain rules it cannot detect.
+
 ## Propagation
 
-Without incoming context, each query or protocol batch gets a proxy-local root
-span and child spans. For OpenTelemetry, leading or trailing sqlcommenter blocks
+Without incoming context, each traced query or protocol batch gets a
+proxy-local root span. For OpenTelemetry, leading or trailing sqlcommenter blocks
 can supply W3C `traceparent` and URL-encoded `tracestate`:
 
 ```sql
