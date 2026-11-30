@@ -13,15 +13,19 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
-// Tap observes messages forwarded by a session on one backend checkout and
-// queues clones for asynchronous shadow replay.
+// Tap stands in front of one checkout's source link and mirrors what the
+// session sends through it: Send, Flush, MarkSession and Release reach the
+// source first, then Tap queues a clone or a batch boundary for asynchronous
+// shadow replay.
 //
-// The session owns the queue — Tap only holds a reference to enqueue into.
-// One Tap per checkout (acquire to release), mutated only on the session
-// goroutine. A nil *Tap is a safe no-op.
+// The session puts a Tap in front of a checkout only when it mirrors, and calls
+// the source directly otherwise. The session owns the queue — Tap only holds a
+// reference to enqueue into. One Tap per checkout (acquire to release), used
+// only on the session goroutine.
 type Tap struct {
-	q    *mirrorQueue
-	tags []string
+	source link.Link
+	q      *mirrorQueue
+	tags   []string
 
 	batchHasData bool              // any data admitted since acquire; gates the release sentinel
 	flushHasData bool              // data admitted since the last flush; gates the flush sentinel
@@ -29,25 +33,21 @@ type Tap struct {
 	marks        link.SessionMarks // what the batch may have done to session state; rides the release sentinel
 }
 
-// NewTap creates a per-checkout mirroring tap backed by q.
-func NewTap(q *Queue, tags []string) *Tap {
-	return &Tap{q: q, tags: tags}
+// NewTap creates a mirroring tap in front of source, backed by q.
+func NewTap(source link.Link, q *Queue, tags []string) *Tap {
+	return &Tap{source: source, q: q, tags: tags}
 }
 
-// OnSend queues a clone of a message forwarded to the source backend. Never blocks.
-func (t *Tap) OnSend(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
-	if t == nil {
-		return
-	}
+// Send forwards msg to the source, then queues a clone for the shadow. The
+// clone never blocks.
+func (t *Tap) Send(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
+	t.source.Send(msg, expectation)
 	t.enqueue(msg, expectation)
 }
 
-// OnSuppressedParse queues a Parse the session satisfied locally without
-// forwarding to the source backend.
-func (t *Tap) OnSuppressedParse(msg *pgproto3.Parse) {
-	if t == nil {
-		return
-	}
+// MirrorParse queues a Parse the session answered itself without forwarding it
+// to the source.
+func (t *Tap) MirrorParse(msg *pgproto3.Parse) {
 	t.enqueue(msg, query.ParseReply) // Postgres replies ParseComplete; the drain must expect it
 }
 
@@ -101,39 +101,42 @@ func (t *Tap) dropTag(reason string) []string {
 	return append(append([]string(nil), t.tags...), reason)
 }
 
-// OnFlushSucceeded marks the flush boundary (via enqueueSentinel) after a
-// successful source flush, but only when data was buffered since the last one:
-// an empty flush is a no-op on the shadow, which also coalesces repeats.
-func (t *Tap) OnFlushSucceeded() {
-	if t == nil {
-		return
+// Flush flushes the source, then marks the flush boundary (via enqueueSentinel),
+// but only when data was buffered since the last one: an empty flush is a no-op
+// on the shadow, which also coalesces repeats. A failed source flush queues
+// nothing.
+func (t *Tap) Flush() error {
+	if err := t.source.Flush(); err != nil {
+		return err
 	}
 	if t.flushHasData {
 		t.q.enqueueSentinel(mirrorItem{typ: mirrorFlush, size: mirrorItemOverhead})
 		t.flushHasData = false
 	}
+	return nil
 }
 
-// OnMarkSession keeps the marks the session recorded on the source link for the
-// batch. The worker sends the shadow the same messages without deciding their
-// actions, so it would otherwise see no marks but the shadow's own
-// ParameterStatus.
-func (t *Tap) OnMarkSession(marks link.SessionMarks) {
-	if t == nil {
-		return
-	}
+// MarkSession forwards the marks to the source and keeps them for the batch.
+// The worker sends the shadow the same messages without deciding their actions,
+// so it would otherwise see no marks but the shadow's own ParameterStatus.
+func (t *Tap) MarkSession(marks link.SessionMarks) {
+	t.source.MarkSession(marks)
 	t.marks |= marks
 }
 
-// OnRelease marks the batch boundary so the worker returns its shadow link at
-// the same ready-for-query point, with the batch's session marks. Guaranteed
-// (enqueueSentinel) so a full queue can't strand the link or drop the marks, but
-// only for a batch that admitted data (no data means no link was acquired).
-func (t *Tap) OnRelease() {
-	if t == nil {
-		return
-	}
+// UsesSessionMarks reports true whatever the source needs: the shadow's release
+// reads the batch's marks, and its reset mode is not known until the worker
+// acquires it.
+func (t *Tap) UsesSessionMarks() bool { return true }
+
+// Release marks the batch boundary so the worker returns its shadow link at the
+// same ready-for-query point, with the batch's session marks, then releases the
+// source. Guaranteed (enqueueSentinel) so a full queue can't strand the link or
+// drop the marks, but only for a batch that admitted data (no data means no
+// link was acquired).
+func (t *Tap) Release() error {
 	if t.batchHasData {
 		t.q.enqueueSentinel(mirrorItem{typ: mirrorRelease, size: mirrorItemOverhead, marks: t.marks})
 	}
+	return t.source.Release()
 }

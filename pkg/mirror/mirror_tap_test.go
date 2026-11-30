@@ -6,6 +6,7 @@
 package mirror
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -32,15 +33,39 @@ func queuedTypes(q *mirrorQueue) []mirrorItemType {
 	return types
 }
 
+// newTestTap returns a Tap backed by q in front of a fake source link.
+func newTestTap(q *mirrorQueue) (*Tap, *fakeShadowLink) {
+	source := &fakeShadowLink{}
+	return NewTap(source, q, nil), source
+}
+
+// TestTap_ForwardsToSource: every call reaches the source link, so a mirroring
+// checkout behaves like the bare link for the client.
+func TestTap_ForwardsToSource(t *testing.T) {
+	q := newMirrorQueue(queueCapRoomy, nil)
+	tap, source := newTestTap(q)
+
+	msg := &pgproto3.Query{String: "x"}
+	tap.Send(msg, query.QueryReply)
+	tap.MarkSession(link.MarkClientSQL)
+	require.NoError(t, tap.Flush())
+	require.NoError(t, tap.Release())
+
+	assert.Equal(t, []pgproto3.FrontendMessage{msg}, source.sent)
+	assert.Equal(t, link.MarkClientSQL, source.marks)
+	assert.Equal(t, 1, source.flushes)
+	assert.Equal(t, 1, source.releases)
+}
+
 // TestTap_DataBatchEnqueuesBoundaries: a batch that admits data enqueues
 // its flush and release sentinels in order.
 func TestTap_DataBatchEnqueuesBoundaries(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply)
-	tap.OnFlushSucceeded()
-	tap.OnRelease()
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply)
+	require.NoError(t, tap.Flush())
+	require.NoError(t, tap.Release())
 
 	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorFlush, mirrorRelease}, queuedTypes(q))
 }
@@ -50,15 +75,28 @@ func TestTap_DataBatchEnqueuesBoundaries(t *testing.T) {
 // fresh data is enqueued again.
 func TestTap_CoalescesEmptyFlush(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply)
-	tap.OnFlushSucceeded() // has data -> enqueued
-	tap.OnFlushSucceeded() // no new data -> coalesced away
-	tap.OnSend(&pgproto3.Query{String: "y"}, query.QueryReply)
-	tap.OnFlushSucceeded() // fresh data -> enqueued again
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply)
+	require.NoError(t, tap.Flush()) // has data -> enqueued
+	require.NoError(t, tap.Flush()) // no new data -> coalesced away
+	tap.Send(&pgproto3.Query{String: "y"}, query.QueryReply)
+	require.NoError(t, tap.Flush()) // fresh data -> enqueued again
 
 	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorFlush, mirrorMsg, mirrorFlush}, queuedTypes(q))
+}
+
+// TestTap_FailedFlushQueuesNoBoundary: a source flush that fails returns its
+// error and queues no flush sentinel, since the source never sent the batch.
+func TestTap_FailedFlushQueuesNoBoundary(t *testing.T) {
+	q := newMirrorQueue(queueCapRoomy, nil)
+	tap, source := newTestTap(q)
+	source.flushErr = errors.New("source flush failed")
+
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply)
+	require.ErrorIs(t, tap.Flush(), source.flushErr)
+
+	assert.Equal(t, []mirrorItemType{mirrorMsg}, queuedTypes(q))
 }
 
 // TestTap_EmptyBatchEnqueuesNothing: a batch that sends no mirrorable data
@@ -66,10 +104,10 @@ func TestTap_CoalescesEmptyFlush(t *testing.T) {
 // its flush and release sentinels are skipped and nothing is queued.
 func TestTap_EmptyBatchEnqueuesNothing(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnFlushSucceeded() // no data buffered
-	tap.OnRelease()
+	require.NoError(t, tap.Flush()) // no data buffered
+	require.NoError(t, tap.Release())
 
 	assert.Empty(t, queuedTypes(q), "an empty, unpoisoned batch must not queue sentinels")
 }
@@ -80,10 +118,10 @@ func TestTap_EmptyBatchEnqueuesNothing(t *testing.T) {
 func TestTap_ReleaseGuaranteedWhenFull(t *testing.T) {
 	dataCost := sizeOfFrontendMessage(&pgproto3.Query{String: "x"}) + mirrorItemStructOverhead
 	q := newMirrorQueue(dataCost, nil) // room for the data message, none for the sentinel
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply)
-	tap.OnRelease()
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply)
+	require.NoError(t, tap.Release())
 
 	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorRelease}, queuedTypes(q))
 	bytes, dropped := q.stats()
@@ -97,12 +135,12 @@ func TestTap_ReleaseGuaranteedWhenFull(t *testing.T) {
 func TestTap_DropPoisonsBatch(t *testing.T) {
 	dataCost := sizeOfFrontendMessage(&pgproto3.Query{String: "x"}) + mirrorItemStructOverhead
 	q := newMirrorQueue(dataCost, nil) // room for one data message only
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply) // admitted
-	tap.OnSend(&pgproto3.Query{String: "y"}, query.QueryReply) // dropped -> poison
-	tap.OnSend(&pgproto3.Query{String: "z"}, query.QueryReply) // dropped -> already poisoned, no second poison
-	tap.OnRelease()
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply) // admitted
+	tap.Send(&pgproto3.Query{String: "y"}, query.QueryReply) // dropped -> poison
+	tap.Send(&pgproto3.Query{String: "z"}, query.QueryReply) // dropped -> already poisoned, no second poison
+	require.NoError(t, tap.Release())
 
 	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorPoison, mirrorRelease}, queuedTypes(q))
 }
@@ -113,25 +151,26 @@ func TestTap_DropPoisonsBatch(t *testing.T) {
 // byte cap even under a flood of dropped batches.
 func TestTap_DataLessPoisonedBatchEnqueuesNothing(t *testing.T) {
 	q := newMirrorQueue(1, nil) // smaller than any item, so every data message drops
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply) // dropped -> poisoned, nothing queued
-	tap.OnSend(&pgproto3.Query{String: "y"}, query.QueryReply) // poisoned -> not even cloned
-	tap.OnRelease()
+	tap.Send(&pgproto3.Query{String: "x"}, query.QueryReply) // dropped -> poisoned, nothing queued
+	tap.Send(&pgproto3.Query{String: "y"}, query.QueryReply) // poisoned -> not even cloned
+	require.NoError(t, tap.Release())
 
 	assert.Empty(t, queuedTypes(q), "a fully-dropped batch must not force control items past the cap")
 }
 
-// TestTap_SuppressedParseEnqueuesWithParseReply verifies that a Parse the
+// TestTap_MirrorParseEnqueuesWithParseReply verifies that a Parse the
 // session did not forward reaches the queue with the ParseReply expectation
-// the worker's drain needs.
-func TestTap_SuppressedParseEnqueuesWithParseReply(t *testing.T) {
+// the worker's drain needs, and never reaches the source.
+func TestTap_MirrorParseEnqueuesWithParseReply(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
-	tap := NewTap(q, nil)
+	tap, source := newTestTap(q)
 
-	tap.OnSuppressedParse(&pgproto3.Parse{Name: "s1", Query: "select 1"})
-	tap.OnFlushSucceeded()
+	tap.MirrorParse(&pgproto3.Parse{Name: "s1", Query: "select 1"})
+	require.NoError(t, tap.Flush())
 
+	assert.Empty(t, source.sent, "the session answered the Parse itself")
 	assert.Equal(t, []mirrorItemType{mirrorMsg, mirrorFlush}, queuedTypes(q))
 	it, ok := q.dequeue()
 	assert.True(t, ok)
@@ -139,27 +178,26 @@ func TestTap_SuppressedParseEnqueuesWithParseReply(t *testing.T) {
 	assert.IsType(t, &pgproto3.Parse{}, it.msg)
 }
 
-func TestTap_NilIsNoOp(t *testing.T) {
-	var tap *Tap
-	assert.NotPanics(t, func() {
-		tap.OnMarkSession(link.MarkClientSQL)
-		tap.OnSend(&pgproto3.Query{String: "x"}, query.QueryReply)
-		tap.OnSuppressedParse(&pgproto3.Parse{Name: "s1", Query: "select 1"})
-		tap.OnFlushSucceeded()
-		tap.OnRelease()
-	})
+// TestTap_UsesSessionMarksWhateverTheSource: the shadow's release reads the
+// marks, so a mirroring checkout needs them even when the source does not.
+func TestTap_UsesSessionMarksWhateverTheSource(t *testing.T) {
+	tap, source := newTestTap(newMirrorQueue(queueCapRoomy, nil))
+	source.ignoreMarks = true
+
+	require.False(t, source.UsesSessionMarks())
+	assert.True(t, tap.UsesSessionMarks())
 }
 
 // TestTap_ReleaseCarriesSessionMarks: marks ride the release sentinel, so the
 // worker can mark the shadow link that replayed them.
 func TestTap_ReleaseCarriesSessionMarks(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
-	tap := NewTap(q, nil)
+	tap, _ := newTestTap(q)
 
-	tap.OnMarkSession(link.MarkClientSQL)
-	tap.OnSend(&pgproto3.Query{String: "SET search_path = app"}, query.QueryReply)
-	tap.OnFlushSucceeded()
-	tap.OnRelease()
+	tap.MarkSession(link.MarkClientSQL)
+	tap.Send(&pgproto3.Query{String: "SET search_path = app"}, query.QueryReply)
+	require.NoError(t, tap.Flush())
+	require.NoError(t, tap.Release())
 
 	require.Equal(t, []mirrorItemType{mirrorMsg, mirrorFlush, mirrorRelease}, queuedTypes(q))
 	assert.Equal(t, link.MarkClientSQL, q.items[2].marks)
