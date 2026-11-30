@@ -9,7 +9,7 @@ If you use `-telemetry datadog`, the proxy already sends metrics through DogStat
 
 ## Prerequisites
 
-- `pg-proxy` on your PATH and a working [database configuration](../local-development/#2-run-against-a-development-database).
+- `pg-proxy` on your PATH and a working [database configuration](local-development.md#2-run-against-a-development-database).
 - [OpenTelemetry Collector Contrib 0.163.2](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.163.2), the version validated with this configuration.
 - A Datadog API key and your Datadog site.
 

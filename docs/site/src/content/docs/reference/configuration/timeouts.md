@@ -29,7 +29,7 @@ databases:
       statement_timeout: "5s"
 ```
 
-This is a database-section example; retain the file's `clusters`, `logical_databases`, and `proxy` settings. See [OSS binary settings](../../../how-to/local-development/#settings). The options are supplied when opening backend connections. A unitless statement timeout is measured in milliseconds; `0` disables it. Specify a unit to make the intended duration clear.
+This is a database-section example; retain the file's `clusters`, `logical_databases`, and `proxy` settings. See [OSS binary settings](../../how-to/local-development.md#settings). The options are supplied when opening backend connections. A unitless statement timeout is measured in milliseconds; `0` disables it. Specify a unit to make the intended duration clear.
 
 These backend options are separate from the `pg_proxy.*` options in a client's connection string. The portable server composition does not forward arbitrary client startup settings to the backend.
 

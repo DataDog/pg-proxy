@@ -47,7 +47,7 @@ All names below have the prefix `datadog.pg_proxy.`. This is a selected inventor
 
 Message measurements add a `message` tag to the session's base tags.
 
-The body-size metric can omit trailing padding accepted by the decoder and does not enforce a size limit. See [Client-message size limitations](../../limitations/#client-messages-have-no-configured-size-limit).
+The body-size metric can omit trailing padding accepted by the decoder and does not enforce a size limit. See [Client-message size limitations](../limitations.md#client-messages-have-no-configured-size-limit).
 
 ## Connection-pool gauges
 
@@ -92,7 +92,7 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 | `mirror.worker.stop_timeout` | Worker teardown exceeded its first waiting period and attempted to force-close its shadow link. |
 | `mirror.worker.stop_abandoned` | The worker still had not stopped after the second waiting period. |
 
-These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../../explanation/traffic-mirroring/).
+These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../explanation/traffic-mirroring.md).
 
 ## Local development
 
@@ -108,6 +108,6 @@ and look for `datadog.pg_proxy.messages.queries` and
 `datadog.pg_proxy.messages`.
 
 This exports existing measurements; it does not schedule pool-stat collection.
-See the [telemetry configuration](../) for endpoint settings.
+See the [telemetry configuration](index.md) for endpoint settings.
 Embedders supply a metric client through `pgproxy.Dependencies.Metrics`, described
-in [Go library configuration](../../configuration/library/).
+in [Go library configuration](../configuration/library.md).

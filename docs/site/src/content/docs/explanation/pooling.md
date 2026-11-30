@@ -29,11 +29,11 @@ An unfinished transaction also matters during shutdown because it can prevent a 
 
 ## Session state belongs to the backend
 
-A later transaction may acquire another connection. Use transaction-scoped settings such as `SET LOCAL`, and avoid relying on temporary tables or session-level locks across transactions. [Transaction-pooling compatibility](../../reference/compatibility/) describes these boundaries.
+A later transaction may acquire another connection. Use transaction-scoped settings such as `SET LOCAL`, and avoid relying on temporary tables or session-level locks across transactions. [Transaction-pooling compatibility](../reference/compatibility.md) describes these boundaries.
 
-[Prepared statements](../prepared-statements/) receive special handling: the proxy tracks client statement names and prepares statements on newly selected backend connections as needed.
+[Prepared statements](prepared-statements.md) receive special handling: the proxy tracks client statement names and prepares statements on newly selected backend connections as needed.
 
 ## Related documentation
 
-- [Set connection and session limits](../../how-to/set-pool-limits/) for the practical steps.
-- [Local development settings](../../how-to/local-development/#settings) for defaults and shutdown behavior.
+- [Set connection and session limits](../how-to/set-pool-limits.md) for the practical steps.
+- [Local development settings](../how-to/local-development.md#settings) for defaults and shutdown behavior.

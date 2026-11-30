@@ -60,7 +60,7 @@ psql 'postgres://postgres@127.0.0.1:15432/local_db?sslmode=disable' \
 
 The result should be `1`. The client username must match the backend username. Use a name from `logical_databases` for the client connection (`local_db` here), even if the backend `dbname` names a different physical database.
 
-See [Client connection options](../../reference/configuration/client-connections/) for the `pg_proxy.*` session options and connection examples.
+See [Client connection options](../reference/configuration/client-connections.md) for the `pg_proxy.*` session options and connection examples.
 
 ## 3. Format Go changes
 
@@ -86,9 +86,9 @@ go test -race -tags=integration -count=1 ./...
 
 Close test clients and press `Ctrl+C` in the proxy terminal. SIGINT and SIGTERM stop acceptance and allow up to five seconds for sessions and pools to close. An unfinished transaction can exhaust that deadline and cause a nonzero exit. Startup or runtime errors also cause a nonzero exit. Query cancellation is supported.
 
-For Datadog and OTel configuration, see [Telemetry configuration](../../reference/observability/).
+For Datadog and OTel configuration, see [Telemetry configuration](../reference/observability/index.md).
 
-For website changes, follow [Contribute to the documentation](../documentation-contributing/).
+For website changes, follow [Contribute to the documentation](documentation-contributing.md).
 
 ## Settings
 
@@ -100,7 +100,7 @@ The OSS binary requires `-config` pointing to a `.yaml`, `.yml`, or `.json` file
 | `proxy.postgres_msg_buffer_size` | `10240` | PostgreSQL message buffer size in bytes. |
 | `databases[].max_conns` | pgx default when zero or omitted | Maximum connections in a backend pool; distinct from the client-session cap. |
 | `logical_databases` | Required | Maps client database names to clusters; each cluster selects a primary database. |
-| `-telemetry` | Independent `OTEL_*_EXPORTER` selection | `datadog`, `otel`, or `none`; see [Telemetry configuration](../../reference/observability/). |
+| `-telemetry` | Independent `OTEL_*_EXPORTER` selection | `datadog`, `otel`, or `none`; see [Telemetry configuration](../reference/observability/index.md). |
 | `-tracing` | `OTEL_TRACES_EXPORTER` selection | `otel` or `none`; overrides the trace exporter selector and cannot be combined with `-telemetry`. |
 | `-trace-parameters` | `false` | Set to `true` to capture raw bind parameter values in traces. SQL text is recorded regardless. |
 | `-log-level` | `INFO` | Minimum severity for proxy logs on stderr and through OTLP. Use `DEBUG` for local diagnostics. |
@@ -109,7 +109,7 @@ The client-session cap is currently fixed at 100. There are no separate backend 
 
 ### Backend connection settings
 
-Use direct database settings and inline backend credentials in the file. `sslmode` configures backend TLS; pool sizing and lifetime fields configure pgx pools; `connection_options` sets backend startup parameters such as `statement_timeout`. The OSS binary rejects replicas, read clusters, credential references, discovery settings, JWT authentication, and mirroring with explicit startup errors. See [Go library configuration](../../reference/configuration/library/) for embedding capabilities beyond this command.
+Use direct database settings and inline backend credentials in the file. `sslmode` configures backend TLS; pool sizing and lifetime fields configure pgx pools; `connection_options` sets backend startup parameters such as `statement_timeout`. The OSS binary rejects replicas, read clusters, credential references, discovery settings, JWT authentication, and mirroring with explicit startup errors. See [Go library configuration](../reference/configuration/library.md) for embedding capabilities beyond this command.
 
 ### Client authentication
 

@@ -5,7 +5,7 @@ description: "Go types and callbacks for configuring PG Proxy in your applicatio
 
 When building your own Go application with the PG Proxy library, use the types and callbacks below to configure its listener, authentication, routing, and telemetry.
 
-If you are running the supplied executable, see [local development settings](../../../how-to/local-development/#settings) for the options it exposes.
+If you are running the supplied executable, see [local development settings](../../how-to/local-development.md#settings) for the options it exposes.
 
 ## Process dependencies
 
@@ -15,7 +15,7 @@ Call `pgproxy.Bootstrap(pgproxy.Dependencies{...})` early in application startup
 | --- | --- | --- |
 | `LogHandler` | `slog.Handler` | Library diagnostic records are discarded. |
 | `Metrics` | `pgproxy.MetricsClient` | Metrics sent through the global client are discarded. |
-| `MetricNamespace` | `string` | Metric names use `pgproxy.DefaultMetricNamespace`, `datadog.`. See [Metric names](../../observability/metrics/#metric-names). |
+| `MetricNamespace` | `string` | Metric names use `pgproxy.DefaultMetricNamespace`, `datadog.`. See [Metric names](../observability/metrics.md#metric-names). |
 | `Tracer` | `pgproxy.Tracer` | Query spans are not recorded. |
 
 These dependencies are process-wide. `Bootstrap` returns a restore function for tests; tests that replace these dependencies must not run in parallel with one another. Providers and exporters are owned by the application.
@@ -51,7 +51,7 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 
 `topology.DefaultPostgresMessageBufferSize` is `10_240`. The local executable supplies it explicitly.
 
-`PostgresMessageBufferSize` controls when buffered replies are flushed to the client. It does not cap incoming message sizes; see [Client-message size limitations](../../limitations/#client-messages-have-no-configured-size-limit).
+`PostgresMessageBufferSize` controls when buffered replies are flushed to the client. It does not cap incoming message sizes; see [Client-message size limitations](../limitations.md#client-messages-have-no-configured-size-limit).
 
 ## Logical databases
 
@@ -87,7 +87,7 @@ Call `pkg/datadog.Start(Options{})` to create integrations from `DD_*` settings.
 
 If your application already runs the global Datadog tracer, supply `Tracer: datadog.Tracer{}` in `Options.Dependencies` so the helper reuses it.
 
-See [Telemetry configuration](../../observability/) for backend settings, [Metrics](../../observability/metrics/) for measurements, and [Tracing](../../observability/tracing/) for propagation and recorded data.
+See [Telemetry configuration](../observability/index.md) for backend settings, [Metrics](../observability/metrics.md) for measurements, and [Tracing](../observability/tracing.md) for propagation and recorded data.
 
 ## Traffic mirroring
 
@@ -103,4 +103,4 @@ See [Telemetry configuration](../../observability/) for backend settings, [Metri
 
 The server runtime creates a shared byte budget for its sessions. Its default computation uses 5% of the container memory hard limit, with a minimum and fallback of 64 MiB. Small control messages can exceed the budget temporarily so flush and release boundaries are preserved.
 
-The local reference binary does not supply these callbacks. See [Traffic mirroring](../../../explanation/traffic-mirroring/) for replay semantics and failure behavior.
+The local reference binary does not supply these callbacks. See [Traffic mirroring](../../explanation/traffic-mirroring.md) for replay semantics and failure behavior.

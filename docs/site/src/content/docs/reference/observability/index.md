@@ -5,7 +5,7 @@ description: "Flags, environment variables, and examples for Datadog and OpenTel
 
 The OSS binary reads telemetry settings from command-line flags and environment variables. `proxy.yaml` contains database and listener settings; it has no telemetry fields.
 
-The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development/#2-run-against-a-development-database). For applications using the Go library, see [Go telemetry configuration](../configuration/library/#telemetry-settings).
+The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development.md#2-run-against-a-development-database). For applications using the Go library, see [Go telemetry configuration](../configuration/library.md#telemetry-settings).
 
 ## Backend selection
 
@@ -44,8 +44,8 @@ To choose signals independently, omit `-telemetry` and set the variables below. 
 
 | Variable | What `otlp` enables |
 | --- | --- |
-| `OTEL_TRACES_EXPORTER` | [Query spans](tracing/). |
-| `OTEL_METRICS_EXPORTER` | [Proxy metrics](metrics/). |
+| `OTEL_TRACES_EXPORTER` | [Query spans](tracing.md). |
+| `OTEL_METRICS_EXPORTER` | [Proxy metrics](metrics.md). |
 | `OTEL_LOGS_EXPORTER` | Diagnostic log export. Logs also remain on stderr. |
 
 For traces only:
@@ -85,9 +85,9 @@ An endpoint configures where data goes; it does not enable export.
 
 ### Export timing and sampling
 
-Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. Exporting metrics does not schedule [pool-stat collection](metrics/#connection-pool-gauges).
+Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. Exporting metrics does not schedule [pool-stat collection](metrics.md#connection-pool-gauges).
 
-The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing/#propagation).
+The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing.md#propagation).
 
 ### Advanced SDK settings
 
@@ -102,7 +102,7 @@ These variables are read by the OpenTelemetry Go SDK:
 
 ### OTel metrics sent to Datadog
 
-If your Collector exports to Datadog, use [Send OTel metrics to Datadog](../../how-to/otel-metrics-to-datadog/) to configure delta export and rate conversion. This keeps event counters in the rate format used by DogStatsD. It requires configuration in both the proxy and the Collector.
+If your Collector exports to Datadog, use [Send OTel metrics to Datadog](../../how-to/otel-metrics-to-datadog.md) to configure delta export and rate conversion. This keeps event counters in the rate format used by DogStatsD. It requires configuration in both the proxy and the Collector.
 
 ## Native Datadog
 
@@ -158,7 +158,7 @@ pg-proxy \
   -trace-parameters=true
 ```
 
-This flag does not enable tracing by itself or change the parameters sent to PostgreSQL. SQL text, including literal values, is still recorded as `db.statement`; error messages are also unaffected. Parameter capture does not obfuscate values. See [Recorded data](tracing/#recorded-data).
+This flag does not enable tracing by itself or change the parameters sent to PostgreSQL. SQL text, including literal values, is still recorded as `db.statement`; error messages are also unaffected. Parameter capture does not obfuscate values. See [Recorded data](tracing.md#recorded-data).
 
 For the Go library, the equivalent option is `EnableTraceParameters`, also `false` by default.
 

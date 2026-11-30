@@ -23,10 +23,10 @@ The client path does not wait for shadow execution or for queue capacity. Copyin
 
 Mirroring can expose workload and protocol problems on the shadow, but delivery is best effort. Dropped traffic, different starting data, and independent execution can make the databases diverge. Use separate validation when you need to compare results or verify an upgrade. Mirroring does not maintain a database replica.
 
-Monitor queued-message counts, drops, and replay errors through the [mirroring metrics](../../reference/observability/metrics/#traffic-mirroring). A count of replayed messages alone does not prove that the source and shadow produced equivalent results.
+Monitor queued-message counts, drops, and replay errors through the [mirroring metrics](../reference/observability/metrics.md#traffic-mirroring). A count of replayed messages alone does not prove that the source and shadow produced equivalent results.
 
 ## Application integration
 
 The application supplies the mirroring policy and a callback to acquire shadow connections through `server.RuntimeConfig.Mirroring`. The policy names the source and shadow databases, sets the per-session queue size, and requires a future expiry time. The local reference binary does not configure mirroring.
 
-See [Go library configuration](../../reference/configuration/library/#traffic-mirroring) for the fields and [Limitations](../../reference/limitations/) for deployment boundaries.
+See [Go library configuration](../reference/configuration/library.md#traffic-mirroring) for the fields and [Limitations](../reference/limitations.md) for deployment boundaries.

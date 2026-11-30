@@ -3,7 +3,7 @@ title: "Tracing"
 description: "Query spans, propagation, and trace metadata in the current library."
 ---
 
-PG Proxy records query and protocol spans with either Datadog or OpenTelemetry. See [Telemetry configuration](../) for enabling tracing, choosing an exporter, and setting sampling. For application-owned providers, see [Go telemetry configuration](../../configuration/library/#telemetry-settings).
+PG Proxy records query and protocol spans with either Datadog or OpenTelemetry. See [Telemetry configuration](index.md) for enabling tracing, choosing an exporter, and setting sampling. For application-owned providers, see [Go telemetry configuration](../configuration/library.md#telemetry-settings).
 
 ## Span operations
 
@@ -88,4 +88,4 @@ the values forwarded to PostgreSQL. SQL text in `db.statement`, including litera
 values, and error messages are unaffected. This option is not SQL obfuscation or
 a general telemetry redaction policy.
 
-See [Telemetry configuration](../) for exporter selection, destinations, and sampling options.
+See [Telemetry configuration](index.md) for exporter selection, destinations, and sampling options.

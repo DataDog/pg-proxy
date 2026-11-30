@@ -27,7 +27,7 @@ The backend check runs before new work starts. Once a session acquires a backend
 
 For example, if a client has already started a transaction when the policy begins rejecting work, its next statement and `COMMIT` can continue on the same connection. A different client starting new work can be rejected. This avoids abandoning an active transaction just because the proxy became busy.
 
-That also means load shedding does not reclaim connections held by long-running or idle transactions. [Timeouts](../../reference/configuration/timeouts/) and [transaction pooling](../pooling/) still matter.
+That also means load shedding does not reclaim connections held by long-running or idle transactions. [Timeouts](../reference/configuration/timeouts.md) and [transaction pooling](pooling.md) still matter.
 
 ## Workload priority
 
@@ -41,7 +41,7 @@ A policy could use this to reject background work before interactive requests. T
 
 A backend load-shedding rejection returns a PostgreSQL error with SQLSTATE `53000` (`insufficient_resources`). For a simple query, the proxy then reports that it is ready for another command. For the extended query protocol, it discards messages until the client sends `Sync`, then reports that it is ready again. The rejection itself does not require closing the client connection.
 
-Retrying immediately can keep the system overloaded. Applications should bound their retries, leave time between attempts, and respect the request's deadline. A load-shedding rejection happens before the rejected work runs; a connection failure during an active transaction has different retry implications. See [Graceful shutdown](../graceful-shutdown/) for that distinction.
+Retrying immediately can keep the system overloaded. Applications should bound their retries, leave time between attempts, and respect the request's deadline. A load-shedding rejection happens before the rejected work runs; a connection failure during an active transaction has different retry implications. See [Graceful shutdown](graceful-shutdown.md) for that distinction.
 
 ## Where the policy comes from
 
@@ -51,4 +51,4 @@ The library supplies the checks and protocol behavior. The embedding application
 
 Without a listener load shedder, the listener skips that check. The built-in backend runtime also defaults to accepting work when no load shedder is supplied. Setting a client priority does not enable an overload policy by itself.
 
-See [Go library configuration](../../reference/configuration/library/) for the application integration points and [Set connection and session limits](../../how-to/set-pool-limits/) for the separate capacity limits.
+See [Go library configuration](../reference/configuration/library.md) for the application integration points and [Set connection and session limits](../how-to/set-pool-limits.md) for the separate capacity limits.

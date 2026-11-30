@@ -3,7 +3,7 @@ title: "Set connection and session limits"
 description: "Set backend pool limits and understand the OSS binary's fixed client-session cap."
 ---
 
-Use this guide to change a backend pool limit in the OSS binary. It assumes you have a working `proxy.yaml` and can connect through the proxy using the [local development guide](../local-development/).
+Use this guide to change a backend pool limit in the OSS binary. It assumes you have a working `proxy.yaml` and can connect through the proxy using the [local development guide](local-development.md).
 
 ## 1. Stop the current proxy
 
@@ -47,6 +47,6 @@ The result should be `1`. Adapt the client username and logical database if you 
 
 ## Client-session limits
 
-The OSS binary currently fixes its client-session cap at 100. Changing `max_conns` does not change that cap, and there is no session-limit flag. Embedders can supply a configured admission limiter; see [Go library configuration](../../reference/configuration/library/).
+The OSS binary currently fixes its client-session cap at 100. Changing `max_conns` does not change that cap, and there is no session-limit flag. Embedders can supply a configured admission limiter; see [Go library configuration](../reference/configuration/library.md).
 
-See [Transaction pooling](../../explanation/pooling/) for why these limits are separate.
+See [Transaction pooling](../explanation/pooling.md) for why these limits are separate.

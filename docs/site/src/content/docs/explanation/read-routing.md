@@ -74,4 +74,4 @@ The 90/10 policy describes this second decision. It does not mean every configur
 
 Work requiring fresh reads should use a destination that routes to the primary. A recent write does not currently force subsequent transactions back to the primary: the backend's time-based read-after-write check is disabled.
 
-Use [pool and waiting metrics](../../reference/observability/metrics/) alongside query classification and routing measurements to distinguish a routing choice from an overloaded destination.
+Use [pool and waiting metrics](../reference/observability/metrics.md) alongside query classification and routing measurements to distinguish a routing choice from an overloaded destination.

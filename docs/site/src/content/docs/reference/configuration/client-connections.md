@@ -20,7 +20,7 @@ These values are read during connection startup. Reconnect to change them. The l
 
 The other fields are standard PostgreSQL connection parameters. Point `host` and `port` at the proxy and set `dbname` to a configured logical database. If the startup packet omits the database name, the listener uses `user`.
 
-These examples use the settings from [Local development](../../../how-to/local-development/). See [PostgreSQL connection parameters](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS) for standard fields and client-side behavior.
+These examples use the settings from [Local development](../../how-to/local-development.md). See [PostgreSQL connection parameters](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS) for standard fields and client-side behavior.
 
 ### Keyword form
 
@@ -54,6 +54,6 @@ The client connects to a logical database on the proxy. The OSS binary's configu
 
 The built-in server composition consumes the user, logical database, and recognized proxy session options. It does not forward every client startup parameter to the backend. For example, sending `application_name` or an arbitrary `-c` setting does not by itself configure the backend session through this composition.
 
-See [Prepared statements](../../../explanation/prepared-statements/) and [Read routing](../../../explanation/read-routing/) for how the corresponding session options affect queries.
+See [Prepared statements](../../explanation/prepared-statements.md) and [Read routing](../../explanation/read-routing.md) for how the corresponding session options affect queries.
 
-See [OSS binary settings](../../../how-to/local-development/#settings) for backend and routing settings, or [Go library configuration](../library/) when constructing the library directly.
+See [OSS binary settings](../../how-to/local-development.md#settings) for backend and routing settings, or [Go library configuration](library.md) when constructing the library directly.

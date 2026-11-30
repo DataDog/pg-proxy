@@ -30,4 +30,4 @@ PG Proxy's built-in SCRAM helper currently offers only `SCRAM-SHA-256`. A client
 
 Support varies across poolers. As checked in October 2026, [PgBouncer's SCRAM implementation](https://github.com/pgbouncer/pgbouncer/blob/master/src/scram.c) also rejects clients that require channel binding. This is not a constraint of pooling itself; check the implementation and version when comparing authentication support.
 
-See [Go library configuration](../../reference/configuration/library/) for listener integration and [Limitations](../../reference/limitations/) for other compatibility boundaries.
+See [Go library configuration](../reference/configuration/library.md) for listener integration and [Limitations](../reference/limitations.md) for other compatibility boundaries.
