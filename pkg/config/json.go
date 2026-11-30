@@ -17,9 +17,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ReadJSON reads one configuration document. Unknown fields are rejected, so
-// misspelled routing settings cannot silently select defaults. Inline passwords
-// and user verifiers are retained as Secret values, which redact log output.
+// ReadJSON reads one configuration document, rejecting unknown fields and
+// duplicate object keys. Inline passwords and user verifiers are retained as
+// Secret values, which redact log output.
 func ReadJSON(r io.Reader) (Config, error) {
 	return withValidCredentials(ReadJSONAs[Config](r))
 }
@@ -67,6 +67,11 @@ func readStrict[T any](r io.Reader, format string, newDecoder func(io.Reader) de
 	}
 	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return zero, errors.New("expected one configuration document")
+	}
+	if format == "json" {
+		if err := rejectDuplicateJSONFields(data); err != nil {
+			return zero, err
+		}
 	}
 	return cfg, nil
 }
