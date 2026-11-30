@@ -175,7 +175,7 @@ func TestClientMonitorStopWaitsForDisconnectHandling(t *testing.T) {
 			enter()
 			<-blocked
 			return true
-		}})
+		}}, nil)
 
 		monitor, _ := s.startClientMonitor()
 		probe.triggerDisconnect()

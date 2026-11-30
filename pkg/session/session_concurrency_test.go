@@ -24,11 +24,11 @@ func newConcurrencyTestSession() *Session {
 
 // checkOut and checkIn set and clear the session's link, as a checkout does.
 func checkOut(s *Session, backendLink link.Link) {
-	s.setLink(backendLink)
+	s.setLink(backendLink, nil)
 }
 
 func checkIn(s *Session) {
-	s.setLink(nil)
+	s.setLink(nil, nil)
 }
 
 // runConcurrently runs session and host on separate goroutines with no

@@ -416,6 +416,7 @@ func TestCheckoutPopulatesCheckoutMeta(t *testing.T) {
 				PrimaryDatabaseName: "primary-a",
 				Primary:             primary,
 				Replicas:            []pool.Pool{replica},
+				RoleSessionFactory:  func(string) link.RoleSession { return fakeRole{} },
 				LinkFactory: func(*pgxpool.Conn, link.Options) (link.Link, error) {
 					return nil, nil
 				},
@@ -498,11 +499,10 @@ func (*scriptedHandshakeConn) SetDeadline(time.Time) error      { return nil }
 func (*scriptedHandshakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (*scriptedHandshakeConn) SetWriteDeadline(time.Time) error { return nil }
 
-// TestCheckoutCachesConfiguredUserWithoutConfigCopy verifies that steady-state
-// Runtime.Checkout reads the pool's configured user without calling
-// pgx.Conn.Config() (which deep-copies ConnConfig, RuntimeParams, TLSConfig,
-// and Fallbacks on every call).
-func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
+// newScriptedLoginPool returns a one-connection pool whose connection logs in as
+// app_user through a scripted handshake.
+func newScriptedLoginPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	var handshake []byte
 	for _, msg := range []pgproto3.BackendMessage{
 		&pgproto3.AuthenticationOk{},
@@ -524,12 +524,21 @@ func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
 	pgxPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(pgxPool.Close)
+	return pgxPool
+}
 
+// TestCheckoutCachesConfiguredUserWithoutConfigCopy verifies that steady-state
+// Runtime.Checkout reads the pool's configured user without calling
+// pgx.Conn.Config() (which deep-copies ConnConfig, RuntimeParams, TLSConfig,
+// and Fallbacks on every call).
+func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
+	pgxPool := newScriptedLoginPool(t)
 	wrappedPool := pool.NewPGXPool(pgxPool, pool.PGXHooks{})
 	runtime := New(Config{
 		ClusterName:         "cluster-a",
 		PrimaryDatabaseName: "app_db",
 		Primary:             wrappedPool,
+		RoleSessionFactory:  func(string) link.RoleSession { return fakeRole{} },
 		LinkFactory: func(conn *pgxpool.Conn, _ link.Options) (link.Link, error) {
 			return &releaseOnlyLink{conn: conn}, nil
 		},
@@ -545,7 +554,7 @@ func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
 	conn, err := pgxPool.Acquire(context.Background())
 	require.NoError(t, err)
 	roleAllocs := testing.AllocsPerRun(50, func() {
-		if role := effectiveRoleForCheckout("", conn); role != "app_user" {
+		if role := effectiveRoleForCheckout("", nil, conn); role != "app_user" {
 			t.Fatalf("effectiveRole=%q, want app_user", role)
 		}
 	})
@@ -580,6 +589,38 @@ func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
 		assert.LessOrEqual(t, nonPassthrough, passthrough,
 			"non-passthrough Runtime.Checkout (%v allocs) must not allocate more than passthrough (%v allocs)",
 			nonPassthrough, passthrough)
+	}
+}
+
+// EffectiveRole names the passthrough role only when a RoleSession sets it.
+// Without one the checkout's queries run as the user the connection logged in as.
+func TestEffectiveRoleFollowsRoleSession(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		passthrough string
+		factory     RoleSessionFactory
+		want        string
+	}{
+		{"no passthrough role", "", func(string) link.RoleSession { return fakeRole{} }, "app_user"},
+		{"no role session factory", "role-a", nil, "app_user"},
+		{"factory disables role management", "role-a", func(string) link.RoleSession { return nil }, "app_user"},
+		{"role session sets the role", "role-a", func(string) link.RoleSession { return fakeRole{} }, "role-a"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := New(Config{
+				ClusterName:         "cluster-a",
+				PrimaryDatabaseName: "app_db",
+				Primary:             pool.NewPGXPool(newScriptedLoginPool(t), pool.PGXHooks{}),
+				RoleSessionFactory:  test.factory,
+				LinkFactory: func(conn *pgxpool.Conn, _ link.Options) (link.Link, error) {
+					return &releaseOnlyLink{conn: conn}, nil
+				},
+			})
+			acquired, err := runtime.Checkout(context.Background(), session.LinkRequest{PassthroughRoleName: test.passthrough})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = acquired.Link.Release() })
+			assert.Equal(t, test.want, acquired.Meta.EffectiveRole)
+		})
 	}
 }
 

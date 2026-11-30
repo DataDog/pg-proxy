@@ -223,7 +223,7 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 	meta := session.CheckoutMeta{
 		ClusterName:   r.clusterName,
 		Pool:          r.selector.pool(replica),
-		EffectiveRole: effectiveRoleForCheckout(request.PassthroughRoleName, conn),
+		EffectiveRole: effectiveRoleForCheckout(request.PassthroughRoleName, opts.Role, conn),
 		Rerouted:      rerouted,
 		ForReadQuery:  request.ForReadQuery,
 	}
@@ -235,8 +235,8 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 
 const customDataConnUserKey = "pgProxyConnUser"
 
-func effectiveRoleForCheckout(passthroughRole string, conn *pgxpool.Conn) string {
-	if passthroughRole != "" {
+func effectiveRoleForCheckout(passthroughRole string, role link.RoleSession, conn *pgxpool.Conn) string {
+	if role != nil {
 		return passthroughRole
 	}
 	if conn == nil {

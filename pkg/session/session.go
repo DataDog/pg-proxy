@@ -148,7 +148,7 @@ type Session struct {
 	// reply that outgrows it grows its own buffer, or, with Config.ReplyBufferPool, continues in
 	// a buffer from replyBufPool.
 	clientReplyBuf []byte
-	link           link.Link                        // non-nil when this session is linked to a postgres connection (session goroutine only)
+	link           checkout                         // held while this session is linked to a postgres connection (session goroutine only)
 	abortHandle    atomic.Pointer[link.AbortHandle] // out-of-band Cancel/ForceClose handle for the active link
 
 	backend                      Backend
@@ -204,7 +204,6 @@ type Session struct {
 	mirror       *mirror.Queue  // per-session mirror queue; nil until the first mirrored link
 	mirrorBudget *mirror.Budget // shared, process-wide byte budget for all mirror queues (set by the listener)
 	mirrorWorker *mirror.Worker // drains s.mirror onto the shadow DB; started with s.mirror
-	mirrorTap    *mirror.Tap    // per-checkout mirroring tap; nil when mirroring is off or no link is held
 }
 
 var _ SessionHandle = (*Session)(nil)
@@ -380,7 +379,7 @@ func New(cfg Config) *Session {
 		s.obsVals.setMetricTags(cfg.MetricTags)
 	}
 	if cfg.InitialLink != nil {
-		s.attachCheckout(AcquiredLink{Link: cfg.InitialLink, Meta: cfg.InitialCheckoutMeta})
+		s.attachCheckout(AcquiredLink{Link: cfg.InitialLink, Meta: cfg.InitialCheckoutMeta}, nil)
 	}
 	return s
 }
@@ -526,7 +525,7 @@ func (s *Session) TraceState() *query.TraceState {
 }
 
 // CurrentLink and Backend take no lock. Call them on the session goroutine.
-func (s *Session) CurrentLink() link.Link { return s.link }
+func (s *Session) CurrentLink() link.Link { return s.link.bare() }
 func (s *Session) ClientDisconnected() bool {
 	return s.clientDisconnected.Load()
 }
@@ -582,45 +581,39 @@ func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
 	s.forceCloseHandleOnClientDisconnect(link.AbortHandleFor(backendLink))
 }
 
-func (s *Session) setLink(backendLink link.Link) {
+// setLink publishes backendLink, or clears the held link when it is nil. A
+// non-nil tap mirrors the checkout's sends.
+func (s *Session) setLink(backendLink link.Link, tap *mirror.Tap) {
 	s.abortHandle.Store(link.AbortHandleFor(backendLink))
-	s.link = backendLink
+	s.link = newCheckout(backendLink, tap)
 	s.unnamedStmtOnLink = false
 }
 
-// attachCheckout publishes a checked-out link and notifies observers.
-func (s *Session) attachCheckout(acquired AcquiredLink) {
-	s.setLink(acquired.Link)
+// attachCheckout publishes a checked-out link and notifies observers. A
+// non-nil tap mirrors the checkout's sends.
+func (s *Session) attachCheckout(acquired AcquiredLink, tap *mirror.Tap) {
+	s.setLink(acquired.Link, tap)
 	s.notifyCheckout(acquired.Meta)
 }
 
 func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
-	if s.link == nil {
+	if !s.link.held() {
 		return
 	}
-	s.mirrorTap.OnRelease()
-	s.mirrorTap = nil
 	destroyedByRelease := recordClientDisconnect && !s.link.Idle()
 	// Fence out-of-band Cancel and ForceClose before the connection goes back to
 	// the pool. MarkReleased is idempotent, so a link that also fences itself in
 	// Release is unaffected.
 	s.abortHandle.Swap(nil).MarkReleased()
-	releaseErr := s.link.Release()
+	releaseErr := s.link.Release() // a mirroring checkout's tap queues the shadow's release first
 	if destroyedByRelease {
 		s.recordBackendDestroyedOnClientDisconnect("release")
 	}
 	if releaseErr != nil {
 		pgproxy.Logger().Warn("error releasing session link", "err", releaseErr)
 	}
-	s.setLink(nil)
+	s.setLink(nil, nil)
 	s.notifyRelease()
-}
-
-// sendToLink forwards msg to the backend and mirrors it. The session never
-// calls s.link.Send directly; TestMirroredLinkCallsFeedTheTap enforces this.
-func (s *Session) sendToLink(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
-	s.link.Send(msg, expectation)
-	s.mirrorTap.OnSend(msg, expectation)
 }
 
 func (s *Session) setDiscardUntilSync(discard bool) {
@@ -638,7 +631,7 @@ func (s *Session) Cancel() error {
 
 // Idle reports whether the session holds no busy link. Call on the session goroutine.
 func (s *Session) Idle() bool {
-	return s.link == nil || s.link.Idle()
+	return !s.link.held() || s.link.Idle()
 }
 
 // mirroringApplicable reports whether traffic mirroring should run for this session.
@@ -721,7 +714,7 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 	if err := s.handleOneMessage(initialMsg); err != nil {
 		return err
 	}
-	for s.link != nil {
+	for s.link.held() {
 		msg, err := s.receiveMessage()
 		if err != nil {
 			if s.clientDisconnected.Load() {
@@ -922,7 +915,7 @@ func (s *Session) handleStateRemapping() bool {
 		return false
 	}
 
-	if s.link == nil {
+	if !s.link.held() {
 		// if the link wasn't busy we can just pretend nothing happened and process the received message
 		return false
 	}
@@ -989,7 +982,7 @@ func (s *Session) RemapReadStates(readStates []ReadStateConfig) {
 }
 
 func (s *Session) handleClientMessage(msg pgproto3.FrontendMessage) error {
-	discardingWithoutLink := s.discardUntilSync && s.link == nil
+	discardingWithoutLink := s.discardUntilSync && !s.link.held()
 	// Start the root trace before dispatching ONLY when we're not in
 	// discard-until-sync mode. During a discard pipeline the messages
 	// are silently dropped until we receive a Sync, whose handling is
@@ -1074,11 +1067,11 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 	return nil
 }
 
-// startMirrorTap returns a per-checkout mirroring tap when traffic mirroring
-// applies to this session, or nil otherwise. The session owns the queue: it is
-// created lazily on the first mirrored checkout and reused until mirroring is
-// disabled (torn down here) or the session closes.
-func (s *Session) startMirrorTap() *mirror.Tap {
+// startMirrorTap returns a mirroring tap in front of source when traffic
+// mirroring applies to this session, or nil otherwise. The session owns the
+// queue: it is created lazily on the first mirrored checkout and reused until
+// mirroring is disabled (torn down here) or the session closes.
+func (s *Session) startMirrorTap(source link.Link) *mirror.Tap {
 	if !s.mirroringApplicable() {
 		s.stopMirroring()
 		return nil
@@ -1089,7 +1082,7 @@ func (s *Session) startMirrorTap() *mirror.Tap {
 		s.mirror = mirror.NewQueue(m.QueueSize, s.mirrorBudget)
 		s.startMirrorWorker(tags)
 	}
-	return mirror.NewTap(s.mirror, tags)
+	return mirror.NewTap(source, s.mirror, tags)
 }
 
 // stopMirroring releases the queue and worker when mirroring turns off mid-session, so a
@@ -1140,7 +1133,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	if action.ProxyMsgToPg == nil {
 		return nil
 	}
-	if s.link == nil {
+	if !s.link.held() {
 		// TODO: RIF acquired on s.state (primary) in receiveAndHandleMessage;
 		// read-routed links held on different cluster. Revisit when cross-cluster routing is active.
 		routed := s.router(action.HandleReadQuery)
@@ -1170,8 +1163,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 			}
 			return fmt.Errorf("error linking session to a postgres conn: %w", err)
 		}
-		s.mirrorTap = s.startMirrorTap()
-		s.attachCheckout(acquired)
+		s.attachCheckout(acquired, s.startMirrorTap(acquired.Link))
 
 		// The monitor may have fired between Checkout returning and setLink
 		// publishing abortHandle, seen no handle, skipped ForceClose, and
@@ -1193,16 +1185,14 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	}
 	s.handleEnsureUnnamedPreparedStmt(action)
 
-	// A mirroring checkout needs the marks whatever the source link uses: the
-	// shadow's release reads them, and its reset mode is not known until the
-	// worker acquires it.
-	if s.mirrorTap != nil || s.link.UsesSessionMarks() {
+	// A mirroring checkout uses the marks whatever the source link does; see
+	// mirror.Tap.UsesSessionMarks.
+	if s.link.UsesSessionMarks() {
 		if marks := action.SessionMarks(s.pStmtState, s.unnamedStmt); marks != 0 {
 			s.link.MarkSession(marks)
-			s.mirrorTap.OnMarkSession(marks)
 		}
 	}
-	s.sendToLink(action.ProxyMsgToPg, action.AddReplyExpectation)
+	s.link.Send(action.ProxyMsgToPg, action.AddReplyExpectation)
 
 	if s.dynamicRoutingEnabled && !action.HandleReadQuery {
 		s.lastWrite = time.Now()
@@ -1222,18 +1212,18 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 	}
 	// if the connection already has this pending named statement, can just send back ParseComplete
 	if preparedStatement.IsProxyNamedPreparedStmt() && s.link.HasExistingNamedPreparedStmt(preparedStatement) {
-		if s.mirrorTap != nil {
+		if tap := s.link.tap(); tap != nil {
 			// No Parse is forwarded, but the shadow uses a different connection that may
 			// lack it. Must precede the flush below, or the batch can end on an
 			// unanswered ParseReply and release a non-idle shadow link.
-			s.mirrorTap.OnSuppressedParse(&pgproto3.Parse{
+			tap.MirrorParse(&pgproto3.Parse{
 				Name:          preparedStatement.GetProxyName(),
 				Query:         preparedStatement.GetSQLQuery(),
 				ParameterOIDs: preparedStatement.GetParamOIDs(),
 			})
 		}
 		// first flush all buffered messages to Postgres
-		s.sendToLink(&pgproto3.Flush{}, query.NoReply)
+		s.link.Send(&pgproto3.Flush{}, query.NoReply)
 		discardedUntilSync, err := s.flushPostgres()
 		if err != nil {
 			return false, err // should be well-annotated by flushPostgres()
@@ -1288,7 +1278,7 @@ func (s *Session) handleCheckExistingPreparedStmt(action ClientMessageAction) er
 		}
 		return nil
 	}
-	s.sendToLink(&pgproto3.Parse{Name: preparedStatement.GetProxyName(), Query: preparedStatement.GetSQLQuery(), ParameterOIDs: preparedStatement.GetParamOIDs()}, query.ParseReply)
+	s.link.Send(&pgproto3.Parse{Name: preparedStatement.GetProxyName(), Query: preparedStatement.GetSQLQuery(), ParameterOIDs: preparedStatement.GetParamOIDs()}, query.ParseReply)
 	s.pStmtState.EnqueuePendingStmt(preparedStatement, true)
 	return nil
 }
@@ -1304,7 +1294,7 @@ func (s *Session) handleEnsureUnnamedPreparedStmt(action ClientMessageAction) {
 	if !action.EnsureUnnamedPreparedStmt || s.unnamedStmt == nil || s.unnamedStmtOnLink {
 		return
 	}
-	s.sendToLink(&pgproto3.Parse{Query: s.unnamedStmt.GetSQLQuery(), ParameterOIDs: s.unnamedStmt.GetParamOIDs()}, query.ParseReply)
+	s.link.Send(&pgproto3.Parse{Query: s.unnamedStmt.GetSQLQuery(), ParameterOIDs: s.unnamedStmt.GetParamOIDs()}, query.ParseReply)
 	s.pStmtState.EnqueuePendingStmt(s.unnamedStmt, true)
 	s.unnamedPendingGens = append(s.unnamedPendingGens, s.unnamedGen)
 	s.unnamedStmtOnLink = true
@@ -1365,7 +1355,7 @@ func (s *Session) handleDeallocatePreparedStmt(action ClientMessageAction) error
 // returns whether Postgres had to discard messages until a Sync was received and whether an error occurred.
 func (s *Session) flushPostgres() (bool, error) {
 	s.obsVals.traceState.StartTrace(query.ForwardOpName)
-	if s.link == nil {
+	if !s.link.held() {
 		return false, fmt.Errorf("expected non-nil session link to flush")
 	}
 	start := time.Now()
@@ -1378,7 +1368,6 @@ func (s *Session) flushPostgres() (bool, error) {
 		}
 		return false, fmt.Errorf("error flushing messages to linked postgres conn: %w", err)
 	}
-	s.mirrorTap.OnFlushSucceeded()
 	s.obsVals.traceState.FinishTrace(err)
 
 	timesFlushed := 0
