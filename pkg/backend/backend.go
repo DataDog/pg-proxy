@@ -57,8 +57,7 @@ type LinkFactory func(*pgxpool.Conn, link.Options) (link.Link, error)
 // A nil annotator leaves CheckoutMeta.Annotation nil.
 //
 // It runs on the session goroutine at every checkout and must be fast and free
-// of side effects: nothing pairs it with a release, and the deprecated Acquire
-// runs it and discards the result.
+// of side effects: nothing pairs it with a release.
 type CheckoutAnnotator func(session.CheckoutMeta) any
 
 // Config configures one logical cluster backend.
