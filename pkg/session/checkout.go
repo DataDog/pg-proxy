@@ -57,6 +57,9 @@ type checkout struct {
 }
 
 func newCheckout(backendLink link.Link, tap *mirror.Tap) checkout {
+	if backendLink == nil {
+		return checkout{} // no link: no tap either, so held and tap agree
+	}
 	if tap == nil { // a nil *Tap stored in linkSender would not be a nil interface
 		return checkout{backendLink, backendLink}
 	}

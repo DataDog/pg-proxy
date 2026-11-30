@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/listener"
@@ -54,7 +55,8 @@ func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (obser
 		if recovered := recover(); recovered != nil {
 			observer = nil
 			_ = pgproxy.Metrics().Count("pg_proxy.session.observer_panic", 1, []string{"hook:factory"}, 1)
-			pgproxy.Logger().Error("session observer factory panicked; observer disabled", "database", info.LogicalDatabase, "panic", recovered)
+			pgproxy.Logger().Error("session observer factory panicked; observer disabled",
+				"database", info.LogicalDatabase, "panic", recovered, "stack", string(debug.Stack()))
 		}
 	}()
 	return factory(info)
@@ -110,6 +112,7 @@ func (s ResolvedStartup) BackendCluster() string { return s.logicalDatabase.Clus
 // NewRuntime composes session construction around the caller-owned inventory.
 // Inventory is required. Optional integrations keep session's existing defaults.
 func NewRuntime(cfg RuntimeConfig) *Runtime {
+	cfg.Observers = append([]SessionObserverFactory(nil), cfg.Observers...) // the caller keeps its slice
 	return &Runtime{cfg: cfg, mirrorBudget: mirror.NewBudget(mirror.ComputeBudget())}
 }
 

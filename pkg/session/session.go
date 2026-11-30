@@ -1237,7 +1237,7 @@ func (s *Session) startMirrorWorker(tags []string) {
 		return s.mirroring.AcquireShadow(ctx, shadowDB, req)
 	}
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
-	// Confirmed-only is enough: this runs only with s.link == nil, and the release path
+	// Confirmed-only is enough: this runs only while no link is held, and the release path
 	// invalidates pending stmts just before clearing the link. The backend-remap abort does
 	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())

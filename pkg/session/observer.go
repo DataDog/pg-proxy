@@ -7,6 +7,8 @@ package session
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
@@ -43,7 +45,9 @@ type AcquiredLink struct {
 }
 
 // CheckoutBackend is implemented by backends that return CheckoutMeta alongside
-// each checked-out link.
+// each checked-out link. A Backend that doesn't implement it, such as an
+// embedder's wrapper around backend.Runtime, checks out through Acquire, and
+// observers then get an empty CheckoutMeta.
 type CheckoutBackend interface {
 	Backend
 	Checkout(context.Context, LinkRequest) (AcquiredLink, error)
@@ -71,6 +75,8 @@ type Observer interface {
 
 // PanicNotifier is optionally implemented by an Observer that needs to emit its
 // own telemetry when the session recovers a panic from one of its callbacks.
+// hook names the callback: "checkout", "release", "frontend_message",
+// "backend_message", "client_flush_succeeded" or "closed".
 type PanicNotifier interface {
 	OnPanic(hook string, recovered any)
 }
@@ -106,7 +112,9 @@ func initObserverSlots(observers []Observer) []observerSlot {
 func (s *Session) disableObserverOnPanic(slot *observerSlot, hook string, recovered any) {
 	slot.active = false
 	s.recordObserverPanic(hook)
-	pgproxy.Logger().Error("session observer panicked and was disabled", "hook", hook, "panic", recovered, "session_id", s.pid)
+	pgproxy.Logger().Error("session observer panicked and was disabled",
+		"hook", hook, "observer", fmt.Sprintf("%T", slot.observer), "panic", recovered,
+		"stack", string(debug.Stack()), "session_id", s.pid)
 	if notifier, ok := slot.observer.(PanicNotifier); ok {
 		s.callObserverPanicNotifier(notifier, hook, recovered)
 	}
@@ -118,7 +126,9 @@ func (s *Session) disableObserverOnPanic(slot *observerSlot, hook string, recove
 func (s *Session) callObserverPanicNotifier(notifier PanicNotifier, hook string, recovered any) {
 	defer func() {
 		if r := recover(); r != nil {
-			pgproxy.Logger().Error("session observer OnPanic panicked", "hook", hook, "panic", r, "session_id", s.pid)
+			pgproxy.Logger().Error("session observer OnPanic panicked",
+				"hook", hook, "observer", fmt.Sprintf("%T", notifier), "panic", r,
+				"stack", string(debug.Stack()), "session_id", s.pid)
 		}
 	}()
 	notifier.OnPanic(hook, recovered)
