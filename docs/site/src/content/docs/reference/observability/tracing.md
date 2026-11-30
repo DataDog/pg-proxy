@@ -25,13 +25,11 @@ The OpenTelemetry adapter marks the incoming request span as `SERVER` and its pr
 ## Child spans and operation metrics
 
 With `-telemetry datadog`, the pg-proxy binary defaults to `-child-span-mode full`.
-In this mode Datadog APM can compute statistics from children of traces rejected
-by the sampler. The following experimental modes require `-telemetry datadog`.
 
 | Mode | Behavior |
 | --- | --- |
-| `shadow` | Creates the existing spans and also sends direct DogStatsD operation metrics. Use this mode to compare the two metric sources. |
-| `sampled` | Sends the same DogStatsD metrics and skips children on proxy-local roots with a rejected sampling decision. Roots with propagated context, kept roots and undecided roots retain their children. |
+| `full` (default) | Creates every child span, including children of rejected traces that Datadog APM can use to compute statistics. |
+| `sampled` (experimental) | Sends DogStatsD operation metrics and skips children on proxy-local roots with a rejected sampling decision. Roots with propagated context, kept roots and undecided roots retain their children. Requires `-telemetry datadog`. |
 
 The direct metrics are `datadog.pg_proxy.trace_operations.hits`,
 `datadog.pg_proxy.trace_operations.errors`, and
@@ -40,7 +38,7 @@ the child operation boundaries and use a bounded `operation` tag. Errors add
 `source:postgres` for PostgreSQL error responses or `source:proxy` for
 proxy-observed failures. The root span keeps its own errors and timing behavior.
 
-In `shadow` and `sampled` modes, the DogStatsD client created by PG Proxy
+In `sampled` mode, the DogStatsD client created by PG Proxy
 flushes aggregated metrics every 250 ms to reduce the work per flush.
 Embedders can set a different interval through `StatsdOptions` or supply their
 own metrics client.
@@ -48,9 +46,9 @@ own metrics client.
 Existing child-derived `trace.*` metrics lose coverage in `sampled` mode. The
 DogStatsD metrics use a separate namespace and bounded dimensions and may differ
 in timing and aggregation. Compare counts, error rates and latency distributions
-in `shadow` mode before migrating any monitoring. Use `full` or `shadow` when
-the trace may be promoted after phase recording begins. Throughput gains depend
-on the fraction of rejected local roots.
+across `full` and `sampled` runs on the same workload before migrating monitoring.
+Use `full` when the trace may be promoted after phase recording begins.
+Throughput gains depend on the fraction of rejected local roots.
 
 PG Proxy logs a startup warning in `sampled` mode when
 `DD_SPAN_SAMPLING_RULES` or `DD_SPAN_SAMPLING_RULES_FILE` is set. Use `full`

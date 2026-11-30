@@ -84,9 +84,9 @@ func (c telemetryConfig) validate() error {
 	if err := c.ChildSpanMode.Validate(); err != nil {
 		issues = append(issues, err)
 	}
-	if c.ChildSpanMode != "" && c.ChildSpanMode != proxydatadog.ChildSpansFull &&
+	if c.ChildSpanMode == proxydatadog.ChildSpansSampled &&
 		(c.Traces != traceDatadog || c.Metrics != metricDogStatsD) {
-		issues = append(issues, errors.New("-child-span-mode shadow and sampled require -telemetry datadog"))
+		issues = append(issues, errors.New("-child-span-mode sampled requires -telemetry datadog"))
 	}
 	seen := make(map[string]bool)
 	for _, signal := range []struct {
@@ -114,7 +114,7 @@ func parseConfig(args []string) (config, error) {
 	flags := flag.NewFlagSet("pg-proxy", flag.ContinueOnError)
 	flags.StringVar(&telemetry, "telemetry", "", "all-signal preset: datadog, otel, or none (default: OTEL_*_EXPORTER selection)")
 	flags.StringVar(&tracing, "tracing", "none", "query tracing backend: none or otel (overrides OTEL_TRACES_EXPORTER)")
-	flags.StringVar(&childSpanMode, "child-span-mode", "", "Datadog child spans: full (default), shadow, or sampled (experimental)")
+	flags.StringVar(&childSpanMode, "child-span-mode", "", "Datadog child spans: full (default) or sampled (experimental)")
 	flags.BoolVar(&traceParameters, "trace-parameters", false, "include raw bind parameter values in sampled query traces (default: disabled; SQL text is always recorded)")
 	flags.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum proxy log level for stderr and OTLP: DEBUG, INFO, WARN, or ERROR")
 	flags.StringVar(&path, "config", "", "JSON or YAML configuration file")

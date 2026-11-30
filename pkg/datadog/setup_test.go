@@ -188,7 +188,6 @@ func TestSingleSpanSamplingWarning(t *testing.T) {
 		{name: "sampled with Go span rules", mode: proxydatadog.ChildSpansSampled, rules: spanRules, warn: true},
 		{name: "sampled with Go trace rules", mode: proxydatadog.ChildSpansSampled, rules: traceRules},
 		{name: "sampled with unrelated tracer options", mode: proxydatadog.ChildSpansSampled},
-		{name: "shadow with Go span rules", mode: proxydatadog.ChildSpansShadow, rules: spanRules},
 		{name: "full with Go span rules", mode: proxydatadog.ChildSpansFull, rules: spanRules},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -218,8 +217,10 @@ func TestSingleSpanSamplingWarning(t *testing.T) {
 			root, _ := deps.Tracer.StartRoot("query", "SELECT 1")
 			root.SetTag(ext.ManualDrop, true)
 			require.False(t, root.(pgproxy.SamplingReporter).Sampled())
-			if reporter, ok := root.(pgproxy.OperationMetricsReporter); ok {
-				require.Equal(t, tc.mode == proxydatadog.ChildSpansShadow, reporter.KeepChildSpans())
+			reporter, recordsOperations := root.(pgproxy.OperationMetricsReporter)
+			require.Equal(t, tc.mode == proxydatadog.ChildSpansSampled, recordsOperations)
+			if recordsOperations {
+				require.False(t, reporter.KeepChildSpans())
 			}
 			if tc.mode == proxydatadog.ChildSpansFull {
 				root.StartChild(childOperation).Finish(nil)
@@ -291,32 +292,28 @@ func TestOperationMetricsFlushBeforeDefaultInterval(t *testing.T) {
 	t.Setenv("DD_SPAN_SAMPLING_RULES_FILE", "")
 	t.Setenv("OTEL_TRACES_EXPORTER", "")
 
-	for _, mode := range []proxydatadog.ChildSpanMode{proxydatadog.ChildSpansShadow, proxydatadog.ChildSpansSampled} {
-		t.Run(string(mode), func(t *testing.T) {
-			agent, err := net.ListenPacket("udp", "127.0.0.1:0")
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = agent.Close() })
-			t.Setenv("DD_DOGSTATSD_URL", "udp://"+agent.LocalAddr().String())
+	agent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = agent.Close() })
+	t.Setenv("DD_DOGSTATSD_URL", "udp://"+agent.LocalAddr().String())
 
-			deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
-				ChildSpanMode: mode,
-				LogWriter:     io.Discard,
-				StatsdOptions: []statsd.Option{statsd.WithoutTelemetry()},
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, shutdown()) })
+	deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+		ChildSpanMode: proxydatadog.ChildSpansSampled,
+		LogWriter:     io.Discard,
+		StatsdOptions: []statsd.Option{statsd.WithoutTelemetry()},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shutdown()) })
 
-			const metric = "pg_proxy.trace_operations.latency_us"
-			require.NoError(t, agent.SetReadDeadline(time.Now().Add(1500*time.Millisecond)))
-			require.NoError(t, deps.Metrics.Distribution(metric, 42, []string{"operation:handling_messages"}, 1))
-			buf := make([]byte, 65536)
-			for {
-				n, _, err := agent.ReadFrom(buf)
-				require.NoError(t, err, "aggregated sample must arrive before the SDK's 2-second default")
-				if strings.Contains(string(buf[:n]), metric+":42|d") {
-					break
-				}
-			}
-		})
+	const metric = "pg_proxy.trace_operations.latency_us"
+	require.NoError(t, agent.SetReadDeadline(time.Now().Add(1500*time.Millisecond)))
+	require.NoError(t, deps.Metrics.Distribution(metric, 42, []string{"operation:handling_messages"}, 1))
+	buf := make([]byte, 65536)
+	for {
+		n, _, err := agent.ReadFrom(buf)
+		require.NoError(t, err, "aggregated sample must arrive before the SDK's 2-second default")
+		if strings.Contains(string(buf[:n]), metric+":42|d") {
+			break
+		}
 	}
 }

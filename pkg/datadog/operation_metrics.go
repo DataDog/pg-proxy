@@ -18,32 +18,24 @@ type ChildSpanMode string
 
 const (
 	ChildSpansFull    ChildSpanMode = "full"
-	ChildSpansShadow  ChildSpanMode = "shadow"
 	ChildSpansSampled ChildSpanMode = "sampled"
 )
 
 // Validate checks that the mode is supported.
 func (m ChildSpanMode) Validate() error {
 	switch m {
-	case "", ChildSpansFull, ChildSpansShadow, ChildSpansSampled:
+	case "", ChildSpansFull, ChildSpansSampled:
 		return nil
 	default:
-		return errors.New("child span mode must be full, shadow, or sampled")
+		return errors.New("child span mode must be full or sampled")
 	}
 }
 
-func (m ChildSpanMode) enabled() bool {
-	return m == ChildSpansShadow || m == ChildSpansSampled
-}
+type operationTracer struct{ Tracer }
 
-type operationTracer struct {
-	Tracer
-	mode ChildSpanMode
-}
-
-func (t operationTracer) StartRoot(operation, sql string) (pgproxy.Span, bool) {
+func (operationTracer) StartRoot(operation, sql string) (pgproxy.Span, bool) {
 	root, propagated := startRoot(operation, sql)
-	return operationRoot{span: root, canSuppress: t.mode == ChildSpansSampled && !propagated}, propagated
+	return operationRoot{span: root, canSuppress: !propagated}, propagated
 }
 
 type operationRoot struct {

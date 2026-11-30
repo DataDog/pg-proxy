@@ -484,11 +484,10 @@ func TestDatadogChildSpanMode(t *testing.T) {
 		{"datadog", "", ""},
 		{"datadog", "full", ""},
 		{"none", "full", ""},
-		{"datadog", "shadow", ""},
 		{"datadog", "sampled", ""},
-		{"otel", "shadow", "require -telemetry datadog"},
-		{"none", "sampled", "require -telemetry datadog"},
-		{"datadog", "invalid", "must be full, shadow, or sampled"},
+		{"otel", "sampled", "requires -telemetry datadog"},
+		{"none", "sampled", "requires -telemetry datadog"},
+		{"datadog", "invalid", "must be full or sampled"},
 	} {
 		args := []string{"-config", path, "-telemetry", tc.telemetry}
 		if tc.mode != "" {
@@ -512,7 +511,7 @@ func TestDatadogChildSpanMode(t *testing.T) {
 			cfg, err := parseConfig(args)
 			require.NoError(t, err)
 			require.Empty(t, cfg.telemetry.ChildSpanMode)
-			_, err = parseConfig(append(args, "-child-span-mode", "shadow"))
+			_, err = parseConfig(append(args, "-child-span-mode", "full"))
 			require.NoError(t, err)
 			cfg, err = parseConfig(append(args, "-child-span-mode", "sampled"))
 			require.NoError(t, err)

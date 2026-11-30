@@ -52,11 +52,12 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 	if err := opts.ChildSpanMode.Validate(); err != nil {
 		return deps, nil, err
 	}
-	if opts.ChildSpanMode.enabled() && deps.Tracer != nil {
-		return deps, nil, errors.New("child span mode requires this helper to own the native tracer")
+	sampled := opts.ChildSpanMode == ChildSpansSampled
+	if sampled && deps.Tracer != nil {
+		return deps, nil, errors.New("sampled child spans require this helper to own the native tracer")
 	}
-	if _, noMetrics := deps.Metrics.(pgproxy.NoopMetrics); opts.ChildSpanMode.enabled() && noMetrics {
-		return deps, nil, errors.New("child span mode requires a metrics client")
+	if _, noMetrics := deps.Metrics.(pgproxy.NoopMetrics); sampled && noMetrics {
+		return deps, nil, errors.New("sampled child spans require a metrics client")
 	}
 	if deps.Tracer == nil {
 		if err := ValidateTracingEnvironment(); err != nil {
@@ -110,7 +111,7 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		}
 		// Needs Datadog Agent 7.25.0 or later. StatsdOptions can override it.
 		options := []statsd.Option{statsd.WithExtendedClientSideAggregation()}
-		if opts.ChildSpanMode.enabled() {
+		if sampled {
 			// Frequent flushes limit bursts of work from phase distributions.
 			options = append(options, statsd.WithAggregationInterval(250*time.Millisecond))
 		}
@@ -151,11 +152,11 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 			return deps, nil, errors.New("could not initialize Datadog tracer")
 		}
 		deps.Tracer = Tracer{}
-		if opts.ChildSpanMode.enabled() {
-			deps.Tracer = operationTracer{mode: opts.ChildSpanMode}
-		}
-		if opts.ChildSpanMode == ChildSpansSampled && hasSpanSamplingRules(opts.SamplingRules) {
-			slog.New(deps.LogHandler).Warn("single-span sampling rules cannot keep child spans skipped in sampled mode. Use full mode to apply the rules to every pg-proxy child span")
+		if sampled {
+			deps.Tracer = operationTracer{}
+			if hasSpanSamplingRules(opts.SamplingRules) {
+				slog.New(deps.LogHandler).Warn("single-span sampling rules cannot keep child spans skipped in sampled mode. Use full mode to apply the rules to every pg-proxy child span")
+			}
 		}
 	}
 	shutdown := sync.OnceValue(func() error {
