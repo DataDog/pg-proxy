@@ -1,11 +1,15 @@
 ---
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
 title: "Telemetry configuration"
 description: "Flags, environment variables, and examples for Datadog and OpenTelemetry."
 ---
 
-The OSS binary reads telemetry settings from command-line flags and environment variables. `proxy.yaml` contains database and listener settings; it has no telemetry fields.
+The `pg-proxy` binary reads telemetry settings from command-line flags and environment variables. `proxy.yaml` contains database and listener settings; it has no telemetry fields.
 
-The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development.md#2-run-against-a-development-database). For applications using the Go library, see [Go telemetry configuration](../configuration/library.md#telemetry-settings).
+The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development.md#3-configure-and-start-the-proxy). For applications using the Go library, see [Go telemetry configuration](../configuration/library.md#telemetry-settings).
 
 ## Backend selection
 
@@ -20,7 +24,7 @@ With no flags or exporter variables set, PG Proxy exports no telemetry and write
 
 `-telemetry` selects all three backends instead of using the `OTEL_*_EXPORTER` selectors. In Datadog mode, the native SDK also reads `OTEL_TRACES_EXPORTER`, so conflicting values can still fail startup; see [Conflicting OTel settings](#conflicting-otel-settings).
 
-At startup, PG Proxy warns when a preset overrides a conflicting exporter selector, naming the ignored variable and selected backend. Unset, empty, and matching settings are quiet. Native Datadog trace conflicts retain the startup checks below rather than being reported as ignored. These warnings follow `-log-level`.
+At startup, PG Proxy warns when a preset overrides a conflicting exporter selector, naming the ignored variable and selected backend. Unset, empty, and matching settings are quiet, except that with `-telemetry datadog` any non-blank `OTEL_METRICS_EXPORTER`, including `none`, is reported. Native Datadog trace conflicts retain the startup checks below rather than being reported as ignored. These warnings follow `-log-level`.
 
 **`-telemetry` and `-tracing` cannot be used together**: startup fails even if `-tracing` is `none`. Without `-telemetry`, `-tracing otel` or `-tracing none` overrides only the trace selector.
 
@@ -64,7 +68,7 @@ pg-proxy -config proxy.yaml
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `https://localhost:4318` | Base URL. The SDK appends `/v1/traces`, `/v1/metrics`, or `/v1/logs`. Use `http://` for a receiver without TLS. |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | The only protocol supported by the OSS binary. Other values fail startup for enabled signals. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | The only protocol `pg-proxy` supports. Other values fail startup for enabled signals. |
 
 Per-signal settings override shared settings. For example, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` overrides `OTEL_EXPORTER_OTLP_ENDPOINT` for traces. Use `METRICS` or `LOGS` in place of `TRACES` for the other signals.
 
@@ -85,7 +89,7 @@ An endpoint configures where data goes; it does not enable export.
 
 ### Export timing and sampling
 
-Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. Exporting metrics does not schedule [pool-stat collection](metrics.md#connection-pool-gauges).
+Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. The binary collects [connection-pool gauges](metrics.md#connection-pool-gauges) every 2 seconds. Each export sends their latest values.
 
 The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing.md#propagation).
 
@@ -106,7 +110,7 @@ If your Collector exports to Datadog, use [Send OTel metrics to Datadog](../../h
 
 ## Native Datadog
 
-The Datadog Agent must accept traces and DogStatsD metrics. To collect logs, configure it to read the process's stderr or container logs. PG Proxy writes JSON logs but does not upload them directly.
+The Datadog Agent must accept traces and DogStatsD metrics. Use Agent 7.25.0 or later, because PG Proxy aggregates DogStatsD distributions and timings in the client. To collect logs, configure it to read the process's stderr or container logs. PG Proxy writes JSON logs but does not upload them directly.
 
 Set the Agent address and service tags, and remove any previous OTel trace selection for this command. This `env` command works in Fish, Bash, and Zsh:
 
@@ -149,7 +153,7 @@ The Datadog SDK also reads `OTEL_TRACES_EXPORTER`. Unsetting it, as in the examp
 
 ## Query parameters
 
-Bind parameter capture is **off by default** in both Datadog and OTel modes. To include raw values as `db.parameters`, add `-trace-parameters=true` to a command that enables tracing:
+Bind parameter capture is **off by default** in both Datadog and OTel modes. To include raw values as `db.parameters.0` … `db.parameters.n` on the root span, add `-trace-parameters=true` to a command that enables tracing:
 
 ```bash
 pg-proxy \
@@ -159,6 +163,8 @@ pg-proxy \
 ```
 
 This flag does not enable tracing by itself or change the parameters sent to PostgreSQL. SQL text, including literal values, is still recorded as `db.statement`; error messages are also unaffected. Parameter capture does not obfuscate values. See [Recorded data](tracing.md#recorded-data).
+
+Values are added only to sampled traces, so unsampled traces skip the formatting cost. The decision is the one made when the root span starts: the Datadog sampling priority, or the OTel span's sampled flag. A trace kept later, for example because it contains an error, has no parameter tags. Values are copied on the Bind path and decoded when the trace finishes; see [Recorded data](tracing.md#recorded-data) for the format and limits.
 
 For the Go library, the equivalent option is `EnableTraceParameters`, also `false` by default.
 

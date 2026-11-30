@@ -1,120 +1,119 @@
 ---
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
 title: "Local development"
-description: "Build, run, and test the OSS binary from its repository."
+description: "Run pg-proxy from source against a local PostgreSQL database."
 ---
 
-The OSS binary and shared library live in [DataDog/pg-proxy](https://github.com/DataDog/pg-proxy). Build and test them from that repository.
+This guide runs `pg-proxy` from source, in front of a disposable local PostgreSQL database.
 
-You need Go 1.26 or newer, a C compiler with CGO enabled, and `psql` on your PATH. The examples use a disposable PostgreSQL database at `127.0.0.1:5432`, with database, username, and password all set to `postgres`. Port `15432` must be free. Adapt the backend settings to your local database.
+You need Go 1.26 or newer, a C compiler with CGO enabled (the SQL parser uses `libpg_query`), Docker or another way to run PostgreSQL, and `psql`. Ports `5432` and `15432` must be free.
 
-## 1. Build the local executable
-
-Build the OSS binary from `main`:
+## 1. Get the source
 
 ```sh
 git clone https://github.com/DataDog/pg-proxy.git
 cd pg-proxy
-go build -o bin/pg-proxy ./cmd/pg-proxy
 ```
 
-## 2. Run against a development database
+## 2. Start PostgreSQL
 
-With your disposable PostgreSQL database running, save this as `proxy.yaml` in your `pg-proxy` checkout:
+You can use a PostgreSQL server you already run: change the backend settings in the next step to match it. If it listens on `127.0.0.1:5432`, also set `proxy.listener_address` to a free port, because the proxy uses `5432` by default.
+
+If you don't have one, start a disposable PostgreSQL 18 server in Docker. It listens on port `15432`, which leaves the standard PostgreSQL port `5432` for the proxy:
+
+```sh title="Start PostgreSQL"
+docker run --detach --rm \
+  --name pg-proxy-dev \
+  --publish 127.0.0.1:15432:5432 \
+  --env POSTGRES_PASSWORD=postgres \
+  postgres:18
+```
+
+| Setting | Value |
+| --- | --- |
+| Address | `127.0.0.1:15432` |
+| Database | `postgres` |
+| User | `postgres` |
+| Password | `postgres` |
+
+`--rm` deletes the container and its data when it stops.
+
+## 3. Configure and start the proxy
+
+Save this as `proxy.yaml` in your `pg-proxy` checkout:
 
 ```yaml
 databases:
   - name: primary
     host: 127.0.0.1
-    port: 5432
+    port: 15432
     dbname: postgres
     username: postgres
     password: postgres
     sslmode: disable
     max_conns: 10
 clusters:
-  local: {primary: primary}
+  local:
+    primary: primary
 logical_databases:
-  local_db: {cluster: local}
-proxy:
-  listener_address: '127.0.0.1:15432'
-  postgres_msg_buffer_size: 10240
+  local_db:
+    cluster: local
 ```
 
-Start the OSS binary:
+The file has no `proxy` section, so the proxy listens on its default address, `127.0.0.1:5432`.
+
+Check the file:
 
 ```sh
-./bin/pg-proxy \
-  -config proxy.yaml -telemetry none
+go run ./cmd/pg-proxy -config proxy.yaml -validate-config
 ```
 
-Wait for `local proxy ready; clients are trusted`. The executable listens on loopback and trusts the configured username without client TLS. The [settings table](#settings) below lists its options and defaults.
+This reports configuration errors, naming each setting, then exits: status `0` if everything it checked is valid, `1` if not. A file that cannot be decoded stops the check until you fix that error. It does not connect to PostgreSQL or open the listener, so a valid file can still fail to start if the database is unreachable or the port is in use.
 
-### Connect a client
-
-In another terminal, connect to the proxy's address and logical database:
+Start `pg-proxy`:
 
 ```sh
-psql 'postgres://postgres@127.0.0.1:15432/local_db?sslmode=disable' \
-  -At -v ON_ERROR_STOP=1 -c 'select 1'
+go run ./cmd/pg-proxy -config proxy.yaml -telemetry none
 ```
 
-The result should be `1`. The client username must match the backend username. Use a name from `logical_databases` for the client connection (`local_db` here), even if the backend `dbname` names a different physical database.
+The first run compiles the proxy, which takes a little longer. Wait for the `proxy ready` log line. The proxy listens on `127.0.0.1:5432`.
 
-See [Client connection options](../reference/configuration/client-connections.md) for the `pg_proxy.*` session options and connection examples.
+:::caution
+Without password authentication, `pg-proxy` trusts any client on the local machine that connects with the backend user name, and runs its queries as that backend user. Use this mode only with disposable databases. To require passwords, see [Client authentication](../reference/configuration/client-authentication.md).
+:::
 
-## 3. Format Go changes
+## 4. Connect a client
 
-Format changed Go files with `gofmt -w`.
-
-## 4. Run the checks
-
-From the `pg-proxy` repository root:
+In another terminal:
 
 ```sh
-go build ./...
-go vet ./...
-go test -race -count=1 ./...
+psql \
+  --dbname 'postgres://postgres@127.0.0.1:5432/local_db?sslmode=disable' \
+  --no-align \
+  --tuples-only \
+  --command 'select 1'
 ```
 
-These commands build the code and run the unit tests. Docker-backed integration tests need the `integration` build tag and a running Docker daemon; they pull public PostgreSQL images pinned by digest:
+The result is `1`.
 
-```sh
-go test -race -tags=integration -count=1 ./...
-```
+- The database name in the connection string is the **logical database** (`local_db`), not the backend `dbname`.
+- In this mode, the client user must be the same as the backend `username` (`postgres`).
 
-## 5. Stop the local proxy
+If the connection fails, the client usually sees only `could not establish connection`. The proxy log has the reason; see [Troubleshooting](../reference/troubleshooting.md).
 
-Close test clients and press `Ctrl+C` in the proxy terminal. SIGINT and SIGTERM stop acceptance and allow up to five seconds for sessions and pools to close. An unfinished transaction can exhaust that deadline and cause a nonzero exit. Startup or runtime errors also cause a nonzero exit. Query cancellation is supported.
+## 5. Stop the proxy
 
-For Datadog and OTel configuration, see [Telemetry configuration](../reference/observability/index.md).
+Close your clients and press `Ctrl+C` in the proxy terminal. The proxy waits up to `proxy.shutdown_grace_period` (default `30s`) for sessions and pools to close. An open transaction can use up that time; then the proxy exits with status `1`.
 
-For website changes, follow [Contribute to the documentation](documentation-contributing.md).
+Stop PostgreSQL with `docker stop pg-proxy-dev`.
 
-## Settings
+## Next steps
 
-The OSS binary requires `-config` pointing to a `.yaml`, `.yml`, or `.json` file. File changes require a restart. The file uses the portable [configuration schema](https://github.com/DataDog/pg-proxy/blob/main/pkg/config/README.md); the OSS binary reads the subset described here.
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `proxy.listener_address` | `127.0.0.1:15432` | Loopback IP address and port. Non-loopback addresses and hostnames are rejected. |
-| `proxy.postgres_msg_buffer_size` | `10240` | PostgreSQL message buffer size in bytes. |
-| `databases[].max_conns` | pgx default when zero or omitted | Maximum connections in a backend pool; distinct from the client-session cap. |
-| `logical_databases` | Required | Maps client database names to clusters; each cluster selects a primary database. |
-| `-telemetry` | Independent `OTEL_*_EXPORTER` selection | `datadog`, `otel`, or `none`; see [Telemetry configuration](../reference/observability/index.md). |
-| `-tracing` | `OTEL_TRACES_EXPORTER` selection | `otel` or `none`; overrides the trace exporter selector and cannot be combined with `-telemetry`. |
-| `-trace-parameters` | `false` | Set to `true` to capture raw bind parameter values in traces. SQL text is recorded regardless. |
-| `-log-level` | `INFO` | Minimum severity for proxy logs on stderr and through OTLP. Use `DEBUG` for local diagnostics. |
-
-The client-session cap is currently fixed at 100. There are no separate backend URL, listener, logical-database, or session-limit flags. `PG_PROXY_BACKEND_URL` is not read.
-
-### Backend connection settings
-
-Use direct database settings and inline backend credentials in the file. `sslmode` configures backend TLS; pool sizing and lifetime fields configure pgx pools; `connection_options` sets backend startup parameters such as `statement_timeout`. The OSS binary rejects replicas, read clusters, credential references, discovery settings, JWT authentication, and mirroring with explicit startup errors. See [Go library configuration](../reference/configuration/library.md) for embedding capabilities beyond this command.
-
-### Client authentication
-
-By default, the local executable uses local trust without client TLS. It accepts only loopback listen addresses and clients whose username matches the backend username. All queries run as the backend user.
-
-Any local process using that username can access the backend with its configured privileges. Use this default only with disposable local development databases.
-
-Opt-in password/SCRAM authentication requires client TLS and allows non-loopback listeners with explicit per-user database access. See the [client authentication guide](https://github.com/DataDog/pg-proxy/blob/main/docs/client-authentication.md). Set `proxy.tls_cert_file` and `proxy.tls_key_file` to enable client TLS, and `proxy.tls_required: true` to reject plaintext startup; see the [client TLS guide](https://github.com/DataDog/pg-proxy/blob/main/docs/client-connections.md#standalone-tls).
+- [Configuration file](../reference/configuration/configuration-file.md): every setting and its default.
+- [Flags and environment variables](../reference/configuration/command-line.md).
+- [Set connection and session limits](set-pool-limits.md).
+- [Run in production](run-in-production.md): TLS, password authentication, sizing, and telemetry.
+- [Contribute](contributing.md): formatting, tests, and the checks CI runs.

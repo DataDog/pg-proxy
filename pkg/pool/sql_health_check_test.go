@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -94,6 +95,7 @@ func TestSQLHealthCheckerReportsSnapshotAndComparison(t *testing.T) {
 	var mu sync.Mutex
 	var observations []observation
 	var completed []string
+	var firstCompletionAt time.Time
 	checker := newTestSQLHealthChecker(t, prober, 1, SQLHealthCheckHooks{
 		ProbeFinished: func(result SQLHealthCheckResult, patroniHealthy bool, _ time.Duration, tags []string) {
 			mu.Lock()
@@ -102,6 +104,7 @@ func TestSQLHealthCheckerReportsSnapshotAndComparison(t *testing.T) {
 		},
 	})
 
+	beforeCheck := time.Now()
 	outcome := checker.Check(
 		context.Background(),
 		[]string{"10.0.0.1", "10.0.0.2"},
@@ -111,10 +114,15 @@ func TestSQLHealthCheckerReportsSnapshotAndComparison(t *testing.T) {
 		func(result SQLHealthCheckResult) {
 			mu.Lock()
 			defer mu.Unlock()
+			if firstCompletionAt.IsZero() {
+				firstCompletionAt = time.Now()
+			}
 			completed = append(completed, result.IP)
 		},
 	)
 
+	assert.False(t, outcome.StartedAt.Before(beforeCheck))
+	assert.False(t, outcome.StartedAt.After(firstCompletionAt), "start time must precede probe completion")
 	require.Len(t, outcome.Results, 2)
 	assert.True(t, outcome.Results[0].HealthyPrimary())
 	assert.False(t, outcome.Results[1].HealthyPrimary())
@@ -157,25 +165,33 @@ func TestSQLHealthCheckerRetriesAndEventuallySucceeds(t *testing.T) {
 }
 
 func TestSQLHealthCheckerStopsAfterConclusivePostgresError(t *testing.T) {
-	prober := &fakeSQLHealthProber{
-		responses: map[string][]fakeSQLHealthProbeResponse{
-			"conn-10.0.0.1": {{err: &pgconn.PgError{Code: sqlHealthCheckCrashShutdown}}},
-		},
-		calls: make(map[string]int),
-	}
-	checker := newTestSQLHealthChecker(t, prober, 3, SQLHealthCheckHooks{})
-	outcome := checker.Check(
-		context.Background(),
-		[]string{"10.0.0.1"},
-		func(ip string) string { return "conn-" + ip },
-		nil,
-		nil,
-		nil,
-	)
+	for _, code := range []string{sqlHealthCheckAdminShutdown, sqlHealthCheckCrashShutdown, sqlHealthCheckCannotConnectNow} {
+		t.Run(code, func(t *testing.T) {
+			shutdown := &sqlHealthProbeError{
+				stage: SQLHealthCheckAcquireStage,
+				err:   &pgconn.PgError{Code: code},
+			}
+			prober := &fakeSQLHealthProber{
+				responses: map[string][]fakeSQLHealthProbeResponse{
+					"conn-10.0.0.1": {{err: shutdown}, {err: context.DeadlineExceeded}},
+				},
+				calls: make(map[string]int),
+			}
+			checker := newTestSQLHealthChecker(t, prober, 3, SQLHealthCheckHooks{})
+			outcome := checker.Check(
+				context.Background(),
+				[]string{"10.0.0.1"},
+				func(ip string) string { return "conn-" + ip },
+				nil,
+				nil,
+				nil,
+			)
 
-	require.Len(t, outcome.Results, 1)
-	assert.Error(t, outcome.Results[0].Err)
-	assert.Equal(t, 1, prober.callCount("conn-10.0.0.1"))
+			require.Len(t, outcome.Results, 1)
+			assert.ErrorIs(t, outcome.Results[0].Err, shutdown, "a later timeout must not replace shutdown evidence")
+			assert.Equal(t, 1, prober.callCount("conn-10.0.0.1"))
+		})
+	}
 }
 
 func TestSQLHealthCheckerReportsMultiplePrimaries(t *testing.T) {
@@ -227,7 +243,10 @@ func TestRegistrySQLHealthProberReportsPoolLookupFailure(t *testing.T) {
 
 func TestIsSQLHealthCheckRetriable(t *testing.T) {
 	assert.True(t, IsSQLHealthCheckRetriable(errors.New("temporary")))
+	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: "57P01"}))
 	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: sqlHealthCheckCrashShutdown}))
+	assert.False(t, IsSQLHealthCheckRetriable(errors.Join(&pgconn.PgError{Code: "57P01"}, &pgconn.PgError{Code: "57P02"})))
+	assert.False(t, IsSQLHealthCheckRetriable(errors.Join(&pgconn.PgError{Code: "57P02"}, &pgconn.PgError{Code: "57P01"})))
 	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: sqlHealthCheckCannotConnectNow}))
 	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: sqlHealthCheckInvalidPassword}))
 }
@@ -270,6 +289,30 @@ func TestAggregateSQLHealthCheckOutcomesOptimisticallyAcrossCredentials(t *testi
 	assert.Len(t, aggregation.Outcome.Results, 6, "raw results remain available to conservative routing policies")
 }
 
+func TestAggregateSQLHealthCheckOutcomesPreservesEarliestStart(t *testing.T) {
+	first := time.Now()
+	later := first.Add(time.Second)
+	for _, tc := range []struct {
+		name   string
+		starts []time.Time
+		want   time.Time
+	}{
+		{"oldest first", []time.Time{first, later}, first},
+		{"oldest last", []time.Time{later, first}, first},
+		{"unknown first", []time.Time{{}, later}, time.Time{}},
+		{"unknown last", []time.Time{later, {}}, time.Time{}},
+		{"empty", nil, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outcomes []SQLHealthCheckOutcome
+			for _, startedAt := range tc.starts {
+				outcomes = append(outcomes, SQLHealthCheckOutcome{StartedAt: startedAt})
+			}
+			assert.Equal(t, tc.want, aggregateSQLHealthCheckOutcomes(outcomes).Outcome.StartedAt)
+		})
+	}
+}
+
 func TestAggregateSQLHealthCheckOutcomesLeavesIndeterminateIPUnknown(t *testing.T) {
 	for _, err := range []error{context.DeadlineExceeded, errors.New("unknown"), &pgconn.PgError{Code: "28P01"}} {
 		t.Run(err.Error(), func(t *testing.T) {
@@ -278,6 +321,145 @@ func TestAggregateSQLHealthCheckOutcomesLeavesIndeterminateIPUnknown(t *testing.
 			}})
 			assert.NotContains(t, aggregation.Health, "10.0.0.1")
 			assert.Len(t, aggregation.Outcome.Results, 1, "raw evidence remains available to routing policy")
+		})
+	}
+}
+
+// Different credentials can complete on opposite sides of a role change. Only
+// non-overlapping successful probes establish which observation is newer.
+func TestAggregateSQLHealthRolesUsesProbeOrder(t *testing.T) {
+	const ip = "10.0.0.1"
+	base := time.Now()
+	role := func(standby bool, start, end time.Duration) SQLHealthCheckResult {
+		return SQLHealthCheckResult{IP: ip, InRecovery: standby, StartedAt: base.Add(start), CompletedAt: base.Add(end)}
+	}
+	oldStandby, oldPrimary := role(true, 0, time.Millisecond), role(false, 0, time.Millisecond)
+	newStandby, newPrimary := role(true, 2*time.Millisecond, 3*time.Millisecond), role(false, 2*time.Millisecond, 3*time.Millisecond)
+	timeout := newPrimary
+	timeout.Err = context.DeadlineExceeded
+	shutdown := newPrimary
+	shutdown.Err = &pgconn.PgError{Code: "57P02"}
+	otherIP := newPrimary
+	otherIP.IP = "10.0.0.2"
+	for _, tc := range []struct {
+		name    string
+		results []SQLHealthCheckResult
+		reason  string
+		primary bool
+		kept    int
+	}{
+		{"promotion", []SQLHealthCheckResult{oldStandby, newPrimary}, "", true, 1},
+		{"demotion", []SQLHealthCheckResult{oldPrimary, newStandby}, "", false, 1},
+		{"overlapping", []SQLHealthCheckResult{role(true, 0, 3*time.Millisecond), newPrimary}, SQLHealthFallbackConflictingRoles, false, 2},
+		{"touching", []SQLHealthCheckResult{role(true, 0, 2*time.Millisecond), newPrimary}, SQLHealthFallbackConflictingRoles, false, 2},
+		{"new observation resolves overlapping conflict", []SQLHealthCheckResult{role(true, 0, 3*time.Millisecond), newPrimary, role(false, 4*time.Millisecond, 5*time.Millisecond)}, "", true, 1},
+		{"missing timing", []SQLHealthCheckResult{{IP: ip, InRecovery: true}, newPrimary}, SQLHealthFallbackConflictingRoles, false, 2},
+		{"invalid timing", []SQLHealthCheckResult{oldStandby, role(false, 3*time.Millisecond, 2*time.Millisecond)}, SQLHealthFallbackConflictingRoles, false, 2},
+		{"new timeout preserves successful role", []SQLHealthCheckResult{oldPrimary, timeout}, "", true, 2},
+		{"new shutdown preserves successful role and error", []SQLHealthCheckResult{oldPrimary, shutdown}, "", true, 2},
+		{"new result cannot replace another IP", []SQLHealthCheckResult{oldPrimary, otherIP}, SQLHealthFallbackMultiplePrimaries, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, reverse := range []bool{false, true} {
+				results := slices.Clone(tc.results)
+				if reverse {
+					slices.Reverse(results)
+				}
+				original := slices.Clone(results)
+				var outcomes []SQLHealthCheckOutcome
+				for _, result := range results {
+					outcomes = append(outcomes, SQLHealthCheckOutcome{StartedAt: result.StartedAt, Results: []SQLHealthCheckResult{result}})
+				}
+				aggregation := aggregateSQLHealthCheckOutcomes(outcomes)
+				reason, _ := sqlHealthFallback(aggregation.Outcome)
+				assert.Equal(t, tc.reason, reason)
+				assert.Len(t, aggregation.Outcome.Results, tc.kept)
+				roles, conflicting := aggregateSQLComparisonRoles(results)
+				if tc.reason == SQLHealthFallbackConflictingRoles {
+					assert.Equal(t, []string{ip}, conflicting)
+					assert.NotContains(t, roles, ip)
+				} else {
+					assert.Empty(t, conflicting)
+					assert.Equal(t, tc.primary, roles[ip])
+					assert.Equal(t, tc.primary, aggregation.Health[ip])
+				}
+				assert.Equal(t, original, results, "cached diagnostic evidence must not be changed")
+			}
+		})
+	}
+}
+
+func TestSQLHealthCheckerRecordsEachIPBeforeTheRoundCompletes(t *testing.T) {
+	prober := &partiallyBlockingSQLHealthProber{blockingIP: "slow", blockingRecovery: true, blocked: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(prober.release) }) }
+	defer release()
+	checker := newTestSQLHealthChecker(t, prober, 1, SQLHealthCheckHooks{})
+	quick := make(chan SQLHealthCheckResult, 1)
+	done := make(chan SQLHealthCheckOutcome, 1)
+	go func() {
+		done <- checker.Check(context.Background(), []string{"quick", "slow"}, func(ip string) string { return ip }, nil, nil, func(result SQLHealthCheckResult) {
+			if result.IP == "quick" {
+				quick <- result
+			}
+		})
+	}()
+	select {
+	case <-prober.blocked:
+	case <-time.After(time.Second):
+		t.Fatal("slow probe did not start")
+	}
+	var result SQLHealthCheckResult
+	select {
+	case result = <-quick:
+	case <-time.After(time.Second):
+		t.Fatal("quick probe did not finish independently")
+	}
+	require.False(t, result.StartedAt.IsZero())
+	assert.False(t, result.CompletedAt.Before(result.StartedAt))
+	unblockedAt := time.Now()
+	release()
+	select {
+	case outcome := <-done:
+		assert.False(t, result.StartedAt.Before(outcome.StartedAt))
+		assert.False(t, result.CompletedAt.After(unblockedAt), "per-IP completion must not wait for the slow sibling")
+		assert.False(t, outcome.Results[1].CompletedAt.Before(unblockedAt))
+	case <-time.After(time.Second):
+		t.Fatal("round did not complete")
+	}
+}
+
+func TestSQLHealthCheckerDoesNotRetryAdministrativeTermination(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		next   fakeSQLHealthProbeResponse
+		joined bool
+	}{
+		{name: "later primary cannot replace shutdown"},
+		{name: "later standby cannot replace shutdown", next: fakeSQLHealthProbeResponse{inRecovery: true}},
+		{name: "later timeout cannot replace shutdown", next: fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}},
+		{name: "joined shutdown is not retried", joined: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ip = "10.0.0.1"
+			shutdown := &sqlHealthProbeError{stage: SQLHealthCheckQueryStage, err: &pgconn.PgError{Code: "57P01"}}
+			var initial error = shutdown
+			if tc.joined {
+				initial = errors.Join(&pgconn.PgError{Code: "XX000"}, shutdown)
+			}
+			prober := &fakeSQLHealthProber{
+				responses: map[string][]fakeSQLHealthProbeResponse{ip: {{err: initial}, tc.next}},
+				calls:     make(map[string]int),
+			}
+			checker := newTestSQLHealthChecker(t, prober, 3, SQLHealthCheckHooks{})
+			outcome := checker.Check(context.Background(), []string{ip}, func(ip string) string { return ip }, nil, nil, nil)
+			require.Equal(t, 1, prober.callCount(ip))
+			require.Len(t, outcome.Results, 1)
+			assert.ErrorIs(t, outcome.Results[0].Err, shutdown)
+			assert.False(t, outcome.Results[0].HealthyPrimary())
+			bans := make(sqlRoutingBanlist)
+			bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
+			assert.Contains(t, bans, ip)
 		})
 	}
 }

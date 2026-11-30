@@ -1,4 +1,8 @@
 ---
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
 title: "Limitations"
 description: "Transaction-pooling constraints and current implementation limits of PG Proxy."
 ---
@@ -11,13 +15,17 @@ Transaction pooling shares PostgreSQL connections between clients. Session state
 
 PG Proxy also has specific boundaries around prepared statements and connection cleanup. See [Transaction-pooling compatibility](compatibility.md) for supported SQL patterns, client options, and the state that can remain on a reused connection.
 
+## The `dynamic` reset mode can leak session state
+
+With `reset_mode: dynamic`, the proxy skips the release reset when the checkout's SQL shows no sign of changing session state. A function or trigger can still change a setting, or the role, without the client's SQL naming it. Unless PostgreSQL reports that setting with `ParameterStatus`, the change survives the skipped reset and reaches the next client of the connection. `off` never resets, so every change reaches the next client, apart from a role that application-supplied role management resets. The default, `always`, has neither gap. Run `audit` first to see which settings `dynamic` would leak on your traffic. See [Reset modes](compatibility.md#reset-modes).
+
 ## Traces can contain sensitive data
 
-When tracing is enabled, both Datadog and OpenTelemetry spans can contain raw SQL and error messages. The OSS binary omits bind parameter values by default; `-trace-parameters=true` enables capture as `db.parameters`. Disabling capture does not remove SQL literals from `db.statement` or redact error messages. PG Proxy does not provide general telemetry redaction. See [Telemetry configuration](observability/index.md) for binary and library options.
+When tracing is enabled, both Datadog and OpenTelemetry spans can contain raw SQL and error messages. The `pg-proxy` binary omits bind parameter values by default; `-trace-parameters=true` enables capture as `db.parameters.N` tags on sampled traces. Disabling capture does not remove SQL literals from `db.statement` or redact error messages. PG Proxy does not provide general telemetry redaction. See [Telemetry configuration](observability/index.md) for binary and library options.
 
 ## Client messages have no configured size limit
 
-PG Proxy's server does not currently set a maximum body size for client messages. The protocol reader buffers the declared body before decoding it, so a sufficiently large message can exhaust proxy memory and interrupt other clients. The message-buffer setting controls flushing replies to clients; it does not limit incoming messages.
+After authentication, PG Proxy does not limit the body size of client messages. (During authentication, the `pg-proxy` binary limits messages to 16 KiB; see [fixed limits](configuration/timeouts.md#fixed-limits-in-the-binary).) The protocol reader buffers the declared body before decoding it, so a sufficiently large message can exhaust proxy memory and interrupt other clients. The message-buffer setting controls flushing replies to clients; it does not limit incoming messages.
 
 The `datadog.pg_proxy.client_messages.body_length_bytes` metric estimates size from decoded fields after a successful read. Some message decoders accept trailing padding without retaining it in those fields, so the metric can underreport the body that was buffered. It cannot enforce a memory limit or report a message that exhausts memory before decoding finishes. See [Metrics](observability/metrics.md) and [Go library configuration](configuration/library.md).
 
@@ -33,7 +41,9 @@ See [Read routing](../explanation/read-routing.md) for the selection rules and f
 
 ## Configuration changes and pool replacement
 
-When the configuration reconciler detects a changed cluster definition or a changed database used by that cluster, it recreates the cluster's backend and closes the previous one. This can replace an entire pool even when only one backend setting changed.
+The `pg-proxy` binary does not reload configuration. It reads its configuration file, credential files, and certificates once at startup. To apply changes, stop it with `SIGTERM` and start it again. Sessions drain at transaction boundaries for up to `proxy.shutdown_grace_period`; see [Graceful shutdown](../explanation/graceful-shutdown.md). The proxy refuses new connections while it restarts; see [Run in production](../how-to/run-in-production.md#7-restart-and-roll-out-changes) for restarting without downtime. The binary does not handle `SIGHUP`: unlike [PgBouncer](https://www.pgbouncer.org/usage.html#signals), `SIGHUP` does not reload the configuration. It kills the process at once without draining sessions, unless `SIGHUP` was already ignored at launch, for example under `nohup`.
+
+The rest of this section applies to applications that embed the library and refresh configuration with `pkg/warden`. When the configuration reconciler detects a changed cluster definition or a changed database used by that cluster, it recreates the cluster's backend and closes the previous one. This can replace an entire pool even when only one backend setting changed.
 
 The replacement is not warmed to its configured capacity before taking traffic. A successful connection check does not mean all pool connections are ready, so the first requests after a change may spend extra time opening connections. The reconciler also does not guarantee that the old backend remains available if replacement creation fails.
 

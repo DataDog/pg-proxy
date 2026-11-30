@@ -32,6 +32,8 @@ var _ link.Link = (*testLink)(nil)
 
 type testLink struct {
 	calls                  testLinkCalls
+	marks                  link.SessionMarks
+	usesMarks              bool // UsesSessionMarks
 	send                   func(pgproto3.FrontendMessage, query.ReplyExpectation)
 	flush                  func() error
 	receive                func() (pgproto3.BackendMessage, error)
@@ -97,6 +99,10 @@ func (l *testLink) ResolveNextExpectation() {
 	}
 }
 func (l *testLink) DiscardingUntilSync() bool { return false }
+func (l *testLink) MarkSession(marks link.SessionMarks) {
+	l.marks |= marks
+}
+func (l *testLink) UsesSessionMarks() bool { return l.usesMarks }
 
 func (l *testLink) DiscardUntilSync() {
 	l.calls.discardUntilSync++
@@ -277,9 +283,9 @@ type fakeLivenessProbe struct {
 func (p *fakeLivenessProbe) IsDisconnected() bool { return p.disconnected.Load() }
 func (p *fakeLivenessProbe) triggerDisconnect()   { p.disconnected.Store(true) }
 
-func newRunningTestSession(t *testing.T) (*Session, *pgproto3.Frontend, *pgproto3.Backend, func()) {
+func newRunningTestSession(t *testing.T, configure ...func(*Config)) (*Session, *pgproto3.Frontend, *pgproto3.Backend, func()) {
 	t.Helper()
-	s, fakeClient, fakePG, _, closer := newRunningTestSessionWithBackend(t)
+	s, fakeClient, fakePG, _, closer := newRunningTestSessionWithBackend(t, configure...)
 	return s, fakeClient, fakePG, closer
 }
 
@@ -508,7 +514,7 @@ func TestAfterFlushActionWriteFailureCountsDestroyedBackendBeforeMonitor(t *test
 		ProxyMsgToPg:  &pgproto3.Flush{},
 		FlushPostgres: true,
 		AfterFlushAction: &actions.ClientMessageAction{
-			ReplyMsgToClient: &pgproto3.CloseComplete{},
+			ReplyMsgsToClient: []pgproto3.BackendMessage{&pgproto3.CloseComplete{}},
 		},
 	})
 	assert.ErrorContains(t, err, "error flushing proxied msg(s) to client")
@@ -649,9 +655,13 @@ func TestFatal57P03_SessionReceivesSwitchoverHint(t *testing.T) {
 // session goroutine writes s.link = nil (under linkMu) when releasing an
 // idle link. With race = "on" this test would fail if the mutex were missing.
 func TestClientMonitorConcurrentLinkAccess(t *testing.T) {
+	forEachDisconnectMonitor(t, testClientMonitorConcurrentLinkAccess)
+}
+
+func testClientMonitorConcurrentLinkAccess(t *testing.T, timer bool) {
 	t.Run("reused_buffer", func(t *testing.T) {
 		probe := &fakeLivenessProbe{}
-		s, fakeClient, fakePG, closer := newRunningTestSession(t)
+		s, fakeClient, fakePG, closer := newRunningTestSession(t, withDisconnectTimer(timer))
 		s.SetLivenessProbe(probe)
 		defer closer()
 

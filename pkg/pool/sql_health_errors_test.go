@@ -29,7 +29,7 @@ func TestConclusiveSQLUnroutableErrorRequiresEveryJoinedCause(t *testing.T) {
 		"nil":                    {nil, false},
 		"wrapped refusal":        {fmt.Errorf("connect: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
 		"all conclusive":         {errors.Join(syscall.ECONNREFUSED, shutdown), true},
-		"nested all conclusive":  {fmt.Errorf("connect: %w", errors.Join(shutdown, errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "XX000"}))), true},
+		"nested all conclusive":  {fmt.Errorf("connect: %w", errors.Join(shutdown, errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "57P02"}))), true},
 		"refusal then timeout":   {errors.Join(syscall.ECONNREFUSED, context.DeadlineExceeded), false},
 		"timeout then refusal":   {errors.Join(context.DeadlineExceeded, syscall.ECONNREFUSED), false},
 		"refusal then password":  {errors.Join(syscall.ECONNREFUSED, password), false},
@@ -38,6 +38,7 @@ func TestConclusiveSQLUnroutableErrorRequiresEveryJoinedCause(t *testing.T) {
 		"password then shutdown": {errors.Join(password, shutdown), false},
 		"nested mixed":           {fmt.Errorf("connect: %w", errors.Join(shutdown, fmt.Errorf("retry: %w", errors.Join(syscall.ECONNREFUSED, context.DeadlineExceeded)))), false},
 		"multiple percent-w":     {fmt.Errorf("first: %w; second: %w", syscall.ECONNREFUSED, password), false},
+		"shutdown then internal": {errors.Join(shutdown, &pgconn.PgError{Code: "XX000"}), false},
 		"unknown cause":          {errors.Join(syscall.ECONNREFUSED, errors.New("unknown connection failure")), false},
 	}
 	for name, tc := range tests {
@@ -50,11 +51,12 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 		name              string
 		last              error
 		fallback, timeout string
+		wantBan           bool
 	}{
-		{"refusal then timeout", context.DeadlineExceeded, SQLHealthFallbackTimeout, SQLHealthTimeoutContext},
-		{"refusal then password", &pgconn.PgError{Code: "28P01"}, SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone},
-		{"all refusals", syscall.ECONNREFUSED, "", ""},
-		{"refusal then shutdown", &pgconn.PgError{Code: "57P01"}, "", ""},
+		{"refusal then timeout", context.DeadlineExceeded, SQLHealthFallbackTimeout, SQLHealthTimeoutContext, false},
+		{"refusal then password", &pgconn.PgError{Code: "28P01"}, SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone, false},
+		{"all refusals", syscall.ECONNREFUSED, "", "", false},
+		{"refusal then shutdown", &pgconn.PgError{Code: "57P01"}, "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Exercise pgx's real ConnectError / per-attempt / joined wrappers without network I/O.
@@ -112,10 +114,16 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 				assert.Empty(t, conclusiveErrors)
 			} else {
 				assert.Empty(t, fallbacks)
-				require.Len(t, conclusiveErrors, 1)
+				if tc.wantBan {
+					assert.Contains(t, decision.routingBannedIPs, uncertainIP)
+					assert.Empty(t, conclusiveErrors, "ban transitions replace repeated conclusive-error callbacks")
+				} else {
+					require.Len(t, conclusiveErrors, 1)
+				}
 			}
 
-			// A successful role from another credential still resolves this same IP.
+			// A successful role still resolves the raw role aggregate. A shutdown ban
+			// continues excluding this IP while shutdown evidence is also present.
 			resolved := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{
 				{IP: primaryIP}, {IP: uncertainIP, Err: err}, {IP: uncertainIP, InRecovery: true},
 			})
@@ -124,8 +132,8 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 			assert.Equal(t, map[string]bool{primaryIP: true, uncertainIP: false}, decision.health)
 			conclusiveErrors = nil
 			worker.reportConclusiveErrors([]completedSQLHealthCheck{{target: &sqlHealthTarget{}, outcome: resolved.Outcome}}, decision)
-			if tc.fallback != "" {
-				assert.Empty(t, conclusiveErrors, "resolving the role does not make a mixed error conclusive")
+			if tc.fallback != "" || tc.wantBan {
+				assert.Empty(t, conclusiveErrors, "mixed errors and banned IPs do not report conclusive-error callbacks")
 			} else {
 				require.Len(t, conclusiveErrors, 1)
 			}

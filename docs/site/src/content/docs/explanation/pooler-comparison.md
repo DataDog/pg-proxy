@@ -1,11 +1,15 @@
 ---
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
 title: "Compare poolers"
 description: "How PG Proxy compares with PgBouncer, Pgpool-II, Odyssey, and PgDog."
 ---
 
 PG Proxy is useful when an application needs to compose PostgreSQL pooling with its own authentication, routing configuration, admission policy, and telemetry. PgBouncer, Pgpool-II, Odyssey, and PgDog offer standalone poolers with established configuration and administration interfaces.
 
-This comparison describes the current PG Proxy checkout and upstream documentation reviewed on **October 14, 2026**. PG Proxy's portable library is still being extracted; the local example is not a production server. The tables compare documented capabilities, not measured performance.
+This comparison describes the current PG Proxy checkout and upstream documentation reviewed on **October 14, 2026**. PG Proxy ships as the `pg-proxy` binary and as a Go library. The tables compare documented capabilities, not measured performance.
 
 ## At a glance
 
@@ -18,7 +22,7 @@ Start with the operating model you need. These are starting points for evaluatio
   <tbody>
     <tr>
       <th scope="row">PG Proxy</th>
-      <td>Embed pooling in a Go application.</td>
+      <td>Run the standalone <code>pg-proxy</code> binary, or embed pooling in a Go application.</td>
       <td>Transaction</td>
     </tr>
     <tr>
@@ -46,7 +50,7 @@ Start with the operating model you need. These are starting points for evaluatio
 
 Pooling documentation: [PgBouncer](https://www.pgbouncer.org/features.html), [Pgpool-II](https://www.pgpool.net/docs/latest/en/html/runtime-config-connection-pooling.html), [Odyssey](https://pg-odyssey.tech/features/pooling.html), [PgDog](https://docs.pgdog.dev/features/connection-pooler/).
 
-PG Proxy's main distinction is its [embedding model](../reference/configuration/library.md). Its API is evolving, and the application owns production setup. See [Features](../features.md) for its current capabilities.
+PG Proxy's main distinction is its [embedding model](../reference/configuration/library.md). The Go API may change between releases. See [Features](../features.md) for its current capabilities.
 
 ## Capability comparison
 
@@ -61,7 +65,7 @@ Each table covers one area. Follow the source links for configuration details an
   <tbody>
     <tr>
       <th scope="row">PG Proxy</th>
-      <td>Embeddable Go library; application supplies operating policies.</td>
+      <td>Standalone binary with a YAML or JSON file, or an embeddable Go library where the application supplies operating policies.</td>
     </tr>
     <tr>
       <th scope="row">PgBouncer</th>
@@ -91,7 +95,7 @@ Each table covers one area. Follow the source links for configuration details an
   <tbody>
     <tr>
       <th scope="row">PG Proxy</th>
-      <td>Protocol-level named statements; optional caching of unnamed statements.</td>
+      <td>Named and unnamed protocol-level statements across backend connections; optional caching of unnamed statements, turned on by each client with <code>pg_proxy.auto_cached_prepared_statements</code>.</td>
     </tr>
     <tr>
       <th scope="row">PgBouncer</th>
@@ -151,7 +155,7 @@ Each table covers one area. Follow the source links for configuration details an
   <tbody>
     <tr>
       <th scope="row">PG Proxy</th>
-      <td>Logging and metrics interfaces, plus query spans through a tracer configured by the application.</td>
+      <td>The binary exports logs, metrics, and query traces over OTLP/HTTP, or sends traces and DogStatsD metrics to the Datadog Agent and writes JSON logs to stderr. The library exposes logging, metrics, and tracing interfaces.</td>
     </tr>
     <tr>
       <th scope="row">PgBouncer</th>
@@ -188,6 +192,6 @@ Replica routing also changes consistency. A pooler's ability to send reads to re
 
 ## Performance comparison
 
-There are no comparable benchmarks in these docs yet. Threading model or feature count alone does not establish which pooler is faster.
+[Benchmarks](benchmarks.md) reports PG Proxy's own pgbench results; it does not compare poolers. Threading model or feature count alone does not establish which pooler is faster.
 
 For a meaningful comparison, keep PostgreSQL, hardware, client drivers, TLS, pool sizes, query mix, and concurrency consistent. Measure throughput, tail latency, CPU, memory, and behavior when pools are full or backends fail. Include the prepared-statement and transaction patterns your application actually uses.

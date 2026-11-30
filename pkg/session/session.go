@@ -37,7 +37,24 @@ const (
 	// connections this is the per-connection idle-memory ceiling for the forwarding path.
 	maxRetainedReplyBufCap = 1024 // 1 KiB
 
+	// pooledReplyBufCap is the capacity of a new replyBufPool buffer: twice the default
+	// PostgresMessageBufferSize, so that a reply reaches the flush threshold without growing it.
+	pooledReplyBufCap = 20 << 10 // 20 KiB
+	// maxPooledReplyBufCap bounds the buffers that return to replyBufPool. A buffer that grew
+	// past it for a very large message is dropped, so the pool does not keep it.
+	maxPooledReplyBufCap = 256 << 10 // 256 KiB
 )
+
+// replyBufPool lends buffers to replies that outgrow the session's retained buffer, when
+// Config.ReplyBufferPool is set. A reply takes a buffer when it reaches maxRetainedReplyBufCap/2
+// bytes, or when one message makes it larger than maxRetainedReplyBufCap, and returns the buffer
+// after its last write to the client.
+// Thus a reply of many rows does not grow a new buffer each time, and the memory follows the
+// large replies in progress, not the number of sessions.
+var replyBufPool = sync.Pool{New: func() any {
+	buf := make([]byte, 0, pooledReplyBufCap)
+	return &buf
+}}
 
 // drainReadPollInterval is the client read deadline re-armed while a session is
 // being gracefully drained but is not yet idle, so a blocked Receive() wakes
@@ -126,9 +143,10 @@ type Session struct {
 	// production profile showed that churn in DataRow.Encode dominated the proxy's allocations.
 	clientNetConn net.Conn
 	// clientReplyBuf is the reusable PG->client forwarding buffer. It is reused across the flushes
-	// of a reply AND retained across replies on this connection so small replies don't re-allocate,
-	// but flushPostgres releases it whenever it has grown past maxRetainedReplyBufCap so an idle
-	// connection never pins a large buffer.
+	// of a reply AND retained across replies on this connection so small replies don't re-allocate.
+	// It stays within maxRetainedReplyBufCap so an idle connection never pins a large buffer: a
+	// reply that outgrows it grows its own buffer, or, with Config.ReplyBufferPool, continues in
+	// a buffer from replyBufPool.
 	clientReplyBuf []byte
 	linkMu         sync.Mutex // protects link from concurrent access by the client monitor goroutine
 	link           link.Link  // non-nil when this session is linked to a postgres connection
@@ -140,6 +158,7 @@ type Session struct {
 	dynamicRoutingEnabled        bool
 	lastWrite                    time.Time // If dynamic routing is enabled, denotes when this session last received a write query
 	postgresMsgBufferSize        int       // The number of bytes the proxy buffers from PG before flushing to the client
+	replyBufferPool              bool      // replies that outgrow clientReplyBuf use replyBufPool; see Config.ReplyBufferPool
 	passthroughUser              bool
 	priority                     Priority
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
@@ -147,20 +166,40 @@ type Session struct {
 	AutoPreparedStmtsEnabled     bool
 	autoPreparedStmtsEnabledFunc func() bool
 
-	// Non-nil when the session has been remapped to a different state.
-	// Think of it as a peek-able channel.
-	remappedBackend Backend
-	// Non-nil when the session's read cluster routing has been updated by the warden.
-	remappedReadStates *[]ReadStateConfig
+	// The client's unnamed prepared statement, which Postgres keeps until the next
+	// unnamed Parse, Close of it, or simple Query, and whether the current link's
+	// connection has it. Releasing a link discards it, so it is re-created on the
+	// next link that a Bind or Describe uses.
+	unnamedStmt       prepared.PreparedStatement
+	unnamedStmtOnLink bool
+	// unnamedGen counts the client messages that replace or destroy the unnamed
+	// statement. Replies arrive after later messages are sent, so each unnamed
+	// Parse sent to Postgres records the generation it belongs to, in send order;
+	// a ParseComplete from an older generation must not restore a statement that a
+	// later message replaced or destroyed.
+	unnamedGen         uint64
+	unnamedPendingGens []uint64
+
+	// reportMu orders remaps and their hook reports. Remap* callers hold it to queue
+	// and report; the session goroutine holds it to apply and report, and is the only
+	// writer of backend and readStates. Other goroutines read those under it.
+	reportMu sync.Mutex
+	// pending holds the remaps queued for the next message boundary, or nil. It is
+	// replaced under reportMu and read without a lock.
+	pending atomic.Pointer[pendingRemap]
 
 	obsVals               *SessionObservabilityValues
 	metrics               Metrics
 	hooks                 Hooks
 	decorateLink          bool
 	enableTraceParameters bool
+	paramTypes            *bindParamTypes // allocated on the first statement Describe
 
 	clientDisconnected                 *atomic.Bool    // set when a client disconnect is detected
-	acquireCtx                         context.Context // context for connection acquisition, set by client monitor
+	acquireCtx                         context.Context // context for connection acquisition, set by client monitor; in timer mode it lasts for the session, not one checkout
+	clientDisconnectTimer              bool            // check for disconnects with timerMonitor; see Config.ClientDisconnectTimer
+	timerMonitor                       *timerMonitor   // created at the first checkout when clientDisconnectTimer is set
+	livenessProbeChanged               bool            // set by SetLivenessProbe so the next checkout rebuilds timerMonitor
 	backendDestroyedOnClientDisconnect atomic.Bool     // true after recording that this session destroyed its backend because the client disconnected
 
 	mirroring Mirroring
@@ -172,6 +211,20 @@ type Session struct {
 }
 
 var _ SessionHandle = (*Session)(nil)
+
+// pendingRemap is a snapshot of the queued remaps. A nil field has nothing queued.
+type pendingRemap struct {
+	backend    Backend
+	readStates *[]ReadStateConfig
+}
+
+// pendingRemaps returns a copy of the queued remaps.
+func (s *Session) pendingRemaps() pendingRemap {
+	if pending := s.pending.Load(); pending != nil {
+		return *pending
+	}
+	return pendingRemap{}
+}
 
 // ClientTransport is the post-authentication PostgreSQL frontend transport.
 type ClientTransport interface {
@@ -242,9 +295,9 @@ type Mirroring struct {
 }
 
 // Hooks expose optional session state transition notifications. Callbacks run
-// synchronously on the session goroutine and must return promptly. They must not
-// mutate message values. A callback that retains message data after it returns
-// must copy that data first.
+// synchronously on the session goroutine, except where noted, and must return
+// promptly. They must not mutate message values. A callback that retains message
+// data after it returns must copy that data first.
 type Hooks struct {
 	LinkChanged          func(link.Link)
 	RoutedLinkChanged    func(link.Link)
@@ -252,9 +305,20 @@ type Hooks struct {
 	BackendMessage       func(pgproto3.BackendMessage)
 	ClientFlushSucceeded func()
 	Closed               func()
-	BackendChanged       func(current Backend, pending Backend)
-	ReadStatesChanged    func(current []ReadStateConfig, pending []ReadStateConfig)
-	DiscardChanged       func(bool)
+	// BackendChanged and ReadStatesChanged report remaps:
+	//   - Queued: (current, pending) on the Remap* caller's goroutine. pending is
+	//     never nil: RemapReadStates(nil) reports an empty slice, and
+	//     RemapBackend(nil), which cancels a queued backend, reports the current one.
+	//   - Applied: (applied, nil) on the session goroutine, at a message boundary.
+	//   - Order: one session's reports never overlap and arrive in the order the
+	//     remaps take effect. Each report holds a lock the other goroutine needs, so
+	//     keep reports fast.
+	//   - Calls: reports must not call RemapBackend or RemapReadStates. Reports on
+	//     the caller's goroutine may call Backend and PendingBackend, but not
+	//     CurrentLink.
+	BackendChanged    func(current Backend, pending Backend)
+	ReadStatesChanged func(current []ReadStateConfig, pending []ReadStateConfig)
+	DiscardChanged    func(bool)
 }
 
 // Config contains only portable session inputs.
@@ -275,7 +339,12 @@ type Config struct {
 	RandomInt             func(int) int
 	DynamicRoutingEnabled bool
 	PostgresMsgBufferSize int
-	PassthroughUser       bool
+	// ReplyBufferPool makes a reply that reaches half of the session's retained
+	// reply buffer, or whose message outgrows it, continue in a buffer from
+	// replyBufPool. The pool is shared by all sessions. Off by default: then each
+	// reply larger than maxRetainedReplyBufCap grows its own buffer.
+	ReplyBufferPool bool
+	PassthroughUser bool
 	// Priority is the query-level workload priority for backend load shedding.
 	Priority                     Priority
 	AutoPreparedStmtsEnabled     bool
@@ -284,12 +353,17 @@ type Config struct {
 	MirrorBudget                 *mirror.Budget
 	PreparedStatements           prepared.PreparedStatementState
 	TraceState                   *query.TraceState
-	// EnableTraceParameters includes raw Bind values in query traces for every backend.
+	// EnableTraceParameters includes raw Bind values in sampled query traces for every backend.
 	// The zero value disables parameter capture. SQL text is unaffected.
 	EnableTraceParameters bool
 	MetricTags            []string
 	Metrics               Metrics
 	ClientDisconnected    *atomic.Bool
+	// ClientDisconnectTimer selects how the session checks LivenessProbe during a
+	// checkout. False, the default, starts a goroutine and a ticker for each
+	// checkout. True keeps one timer and one acquire context for the session and
+	// arms the timer for each checkout.
+	ClientDisconnectTimer bool
 	Hooks                 Hooks
 	// DecorateLink requests decoration when the session checks out a routed link.
 	// The listener sets this explicitly; installing hooks does not enable it.
@@ -335,7 +409,8 @@ func New(cfg Config) *Session {
 		clientReplyBuf: append([]byte(nil), cfg.InitialClientReplyBuffer...),
 		backend:        cfg.Backend, readStates: readStates,
 		readStatesFunc: cfg.ReadStatesFunc, randomInt: randomInt, dynamicRoutingEnabled: cfg.DynamicRoutingEnabled,
-		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, passthroughUser: cfg.PassthroughUser,
+		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, replyBufferPool: cfg.ReplyBufferPool,
+		passthroughUser:              cfg.PassthroughUser,
 		priority:                     cfg.Priority,
 		discardUntilSync:             cfg.InitialDiscardUntilSync,
 		pStmtState:                   preparedStatements,
@@ -346,6 +421,7 @@ func New(cfg Config) *Session {
 		mirroring:                    cfg.Mirroring, mirrorBudget: cfg.MirrorBudget,
 		clientDisconnected: disconnected, hooks: cfg.Hooks, decorateLink: cfg.DecorateLink,
 		enableTraceParameters: cfg.EnableTraceParameters,
+		clientDisconnectTimer: cfg.ClientDisconnectTimer,
 	}
 	if cfg.TraceState != nil {
 		s.obsVals.traceState = cfg.TraceState
@@ -498,18 +574,26 @@ func (s *Session) MetricTags() []string        { return s.obsVals.metricTags }
 func (s *Session) TraceState() *query.TraceState {
 	return s.obsVals.traceState
 }
+
+// CurrentLink and Backend take no lock. Call them on the session goroutine, or
+// from a hook as Hooks allows.
 func (s *Session) CurrentLink() link.Link { return s.link }
 func (s *Session) ClientDisconnected() bool {
 	return s.clientDisconnected.Load()
 }
+func (s *Session) ClientDisconnectTimer() bool { return s.clientDisconnectTimer }
 func (s *Session) PreparedStatements() prepared.PreparedStatementState {
 	return s.pStmtState
 }
 func (s *Session) DiscardUntilSync() bool  { return s.discardUntilSync }
 func (s *Session) Backend() Backend        { return s.backend }
-func (s *Session) PendingBackend() Backend { return s.remappedBackend }
+func (s *Session) PendingBackend() Backend { return s.pendingRemaps().backend }
+
+// SetLivenessProbe replaces the client liveness probe. The next checkout uses
+// it. Call it from the goroutine that runs the session.
 func (s *Session) SetLivenessProbe(probe ClientLivenessProbe) {
 	s.livenessProbe = probe
+	s.livenessProbeChanged = true
 }
 func (s *Session) SetAutoPreparedStatementsEnabled(enabled bool) {
 	s.AutoPreparedStmtsEnabled = enabled
@@ -528,6 +612,9 @@ func (s *Session) FlushPostgres() (bool, error)   { return s.flushPostgres() }
 func (s *Session) HandleAction(action actions.ClientMessageAction) error {
 	return s.handleAction(action)
 }
+
+// Close tears the session down. Call it from the goroutine that runs the
+// session, not from a link or a hook that may run on another goroutine.
 func (s *Session) Close(err error)               { s.close(err) }
 func (s *Session) QueryLoadShedder() LoadShedder { return s.queryLoadShedder() }
 func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping() }
@@ -540,6 +627,7 @@ func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
 
 func (s *Session) setLink(backendLink link.Link) {
 	s.link = backendLink
+	s.unnamedStmtOnLink = false
 	if backendLink == nil && s.hooks.RoutedLinkChanged != nil {
 		s.hooks.RoutedLinkChanged(nil)
 	}
@@ -554,17 +642,20 @@ func (s *Session) setDiscardUntilSync(discard bool) {
 		s.hooks.DiscardChanged(discard)
 	}
 }
+
+// Cancel runs on the listener's cancel-request goroutine. It does not hold linkMu
+// while contacting Postgres; link.Link makes Cancel on a released link safe.
 func (s *Session) Cancel() error {
-	// TODO: this reads s.link without holding s.linkMu,
-	// which races with the session goroutine's synchronized writes. Pre-existing
-	// issue; should be fixed by holding linkMu here.
-	if s.link == nil {
+	s.linkMu.Lock()
+	backendLink := s.link
+	s.linkMu.Unlock()
+	if backendLink == nil {
 		// Nothing to cancel: the session is currently idle with no link.
 		// This is not necessarily an error; the cancel request might have arrived after the query completed.
 		// TODO(enhancement): if the session is currently waiting to acquire a link, we should definitely cancel that!
 		return nil
 	}
-	return s.link.Cancel()
+	return backendLink.Cancel()
 }
 
 func (s *Session) Idle() bool {
@@ -617,7 +708,7 @@ func (s *Session) handleOneMessage(msg pgproto3.FrontendMessage) error {
 // interceptBypassingMessage handles messages that must not go through the standard
 // per-message dispatcher, returning (intercepted, err):
 //   - Terminate: closes the session and returns (true, wrapped io.EOF) — terminal.
-//   - pgx ping health check: handled directly via handleOneMessage; returns
+//   - pgx ping health check at an idle boundary: handled via handleOneMessage; returns
 //     (true, err) where err is nil on success.
 //   - any other message: returns (false, nil).
 //
@@ -626,9 +717,8 @@ func (s *Session) handleOneMessage(msg pgproto3.FrontendMessage) error {
 // caller must stop (return err). When intercepted && err == nil the message was
 // handled and processing may continue — the top-level loop returns nil to fetch the
 // next message, and the inner loops (handleTransaction, drainUntilSync) `continue`.
-// During a discard-until-sync drain, the ping's handleOneMessage call is turned into
-// a no-op discard by DecideClientMessageAction, so this same path correctly ignores
-// pings (and everything else) until Sync.
+// Pings with a held link follow the normal dispatcher, preserving pending work
+// and transaction state. During error recovery they are discarded until Sync.
 func (s *Session) interceptBypassingMessage(msg pgproto3.FrontendMessage) (bool, error) {
 	if _, ok := msg.(*pgproto3.Terminate); ok {
 		err := fmt.Errorf("client requested terminate: %w", io.EOF)
@@ -639,7 +729,7 @@ func (s *Session) interceptBypassingMessage(msg pgproto3.FrontendMessage) (bool,
 		s.close(err)
 		return true, err
 	}
-	if q, ok := msg.(*pgproto3.Query); ok && isPgxPing(q.String) {
+	if actions.IsIdlePGXPing(msg, s.actionState()) {
 		return true, s.handleOneMessage(msg)
 	}
 	return false, nil
@@ -666,9 +756,7 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 		if s.handleStateRemapping() {
 			return nil
 		}
-		// A handled ping (intercepted, no error) must NOT end the checkout: continue the
-		// loop so the RIF stays held until the link is actually released. Only a terminal
-		// interception (Terminate) returns.
+		// Terminate must close the session even while the checkout is held.
 		if intercepted, err := s.interceptBypassingMessage(msg); intercepted {
 			if err != nil {
 				return err
@@ -760,10 +848,11 @@ func (s *Session) receiveAndHandleMessage() error {
 		return nil
 	}
 
-	// Bypass the load shedder for Terminate and pgx health-check pings.
+	// Bypass the load shedder for Terminate and idle pgx health-check pings.
 	// Terminate must not reach the shedder — it would reply with an ErrorResponse
-	// instead of cleanly closing the connection. pgx pings are bypassed so they
-	// don't count against load; empty queries and ";" are NOT bypassed.
+	// instead of cleanly closing the connection. Idle pgx pings (no held link, not
+	// discarding until Sync) are answered locally so they don't count against load;
+	// pings on a held link, empty queries and ";" are NOT bypassed.
 	if intercepted, err := s.interceptBypassingMessage(msg); intercepted {
 		return err
 	}
@@ -842,44 +931,18 @@ func (s *Session) drain() error {
 }
 
 // handleStateRemapping applies any pending warden config updates queued via
-// RemapReadStates / RemapState before the next client message. The read-cluster
+// RemapReadStates / RemapBackend before the next client message. The read-cluster
 // remap is link-safe (only affects future acquisitions). A primary-cluster
 // remap with a busy link force-releases the link (aborting any open tx) and
 // sends the client a fresh ReadyForQuery; returns true in that case to signal
 // the caller to skip the current message.
 func (s *Session) handleStateRemapping() bool {
-	if s.remappedBackend == nil && s.remappedReadStates == nil {
+	if s.pending.Load() == nil {
 		// Nothing to do here, business as usual
 		return false
 	}
-
-	// Apply read states update first — no link disruption needed since this only
-	// affects routing decisions for future link acquisitions.
-	if s.remappedReadStates != nil {
-		newReadStates := make([]*ReadState, 0, len(*s.remappedReadStates))
-		for _, rs := range *s.remappedReadStates {
-			newReadStates = append(newReadStates, &ReadState{backend: rs.Backend, weight: rs.Weight})
-		}
-		s.readStates = newReadStates
-		if len(newReadStates) > 0 {
-			s.dynamicRoutingEnabled = true
-		}
-		s.remappedReadStates = nil
-		if s.hooks.ReadStatesChanged != nil {
-			s.hooks.ReadStatesChanged(readStatesToConfig(newReadStates), nil)
-		}
-	}
-
-	if s.remappedBackend == nil {
+	if !s.applyPendingRemaps() {
 		return false
-	}
-
-	// Remap the session's state
-	s.backend = s.remappedBackend
-	// Clear the remapped state signal
-	s.remappedBackend = nil
-	if s.hooks.BackendChanged != nil {
-		s.hooks.BackendChanged(s.backend, nil)
 	}
 
 	// Guard link teardown under linkMu so the client monitor goroutine
@@ -930,8 +993,48 @@ func (s *Session) handleStateRemapping() bool {
 	return true
 }
 
+// applyPendingRemaps applies and reports the queued remaps, and returns whether the
+// backend changed. Only the session goroutine calls it, after seeing a pending remap.
+func (s *Session) applyPendingRemaps() bool {
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	remap := s.pending.Swap(nil)
+
+	// Apply read states update first — no link disruption needed since this only
+	// affects routing decisions for future link acquisitions.
+	if remap.readStates != nil {
+		newReadStates := make([]*ReadState, 0, len(*remap.readStates))
+		for _, rs := range *remap.readStates {
+			newReadStates = append(newReadStates, &ReadState{backend: rs.Backend, weight: rs.Weight})
+		}
+		s.readStates = newReadStates
+		if len(newReadStates) > 0 {
+			s.dynamicRoutingEnabled = true
+		}
+		if s.hooks.ReadStatesChanged != nil {
+			s.hooks.ReadStatesChanged(readStatesToConfig(newReadStates), nil)
+		}
+	}
+	if remap.backend == nil {
+		return false
+	}
+	s.backend = remap.backend
+	if s.hooks.BackendChanged != nil {
+		s.hooks.BackendChanged(s.backend, nil)
+	}
+	return true
+}
+
+// RemapReadStates queues read routing for the next message boundary; the last call wins.
 func (s *Session) RemapReadStates(readStates []ReadStateConfig) {
-	s.remappedReadStates = &readStates
+	if readStates == nil {
+		readStates = []ReadStateConfig{} // a nil pending value marks the applied report
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	next := s.pendingRemaps()
+	next.readStates = &readStates
+	s.pending.Store(&next)
 	if s.hooks.ReadStatesChanged != nil {
 		s.hooks.ReadStatesChanged(readStatesToConfig(s.readStates), readStates)
 	}
@@ -972,11 +1075,17 @@ func (s *Session) flushClientConn() error {
 func (s *Session) handleAction(action ClientMessageAction) error {
 	s.setDiscardUntilSync(action.DiscardUntilSync)
 
-	if action.ReplyMsgToClient != nil {
-		if s.hooks.BackendMessage != nil {
-			s.hooks.BackendMessage(action.ReplyMsgToClient)
+	if action.InvalidateUnnamedPreparedStmt {
+		s.invalidateUnnamedStmt()
+	}
+
+	if len(action.ReplyMsgsToClient) > 0 {
+		for _, msg := range action.ReplyMsgsToClient {
+			if s.hooks.BackendMessage != nil {
+				s.hooks.BackendMessage(msg)
+			}
+			s.clientConn.Send(msg)
 		}
-		s.clientConn.Send(action.ReplyMsgToClient)
 		err := s.flushClientConn()
 		if err != nil {
 			return fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
@@ -1079,7 +1188,7 @@ func (s *Session) startMirrorWorker(tags []string) {
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
 	// Confirmed-only is enough: this runs only with s.link == nil, and the release path
 	// invalidates pending stmts just before clearing the link. The backend-remap abort does
-	// not (OSQQUERY-558), so a stmt left pending there costs one batch, counted by catalog_miss.
+	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())
 	go s.mirrorWorker.Run()
 }
@@ -1146,7 +1255,13 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	if err := s.handleCheckExistingPreparedStmt(action); err != nil {
 		return err
 	}
+	s.handleEnsureUnnamedPreparedStmt(action)
 
+	if s.link.UsesSessionMarks() {
+		if marks := action.SessionMarks(s.pStmtState, s.unnamedStmt); marks != 0 {
+			s.link.MarkSession(marks)
+		}
+	}
 	s.link.Send(action.ProxyMsgToPg, action.AddReplyExpectation)
 
 	if s.dynamicRoutingEnabled && !action.HandleReadQuery {
@@ -1159,6 +1274,11 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 	preparedStatement := action.RecordNewPreparedStmt
 	if preparedStatement == nil {
 		return true, nil
+	}
+	if !preparedStatement.IsProxyNamedPreparedStmt() {
+		// Postgres drops the previous unnamed statement before parsing a new one,
+		// so a failed Parse leaves none; ParseComplete records the new one.
+		s.invalidateUnnamedStmt()
 	}
 	// if the connection already has this pending named statement, can just send back ParseComplete
 	if preparedStatement.IsProxyNamedPreparedStmt() && s.link.HasExistingNamedPreparedStmt(preparedStatement) {
@@ -1198,6 +1318,9 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 		}
 	}
 	s.pStmtState.EnqueuePendingStmt(preparedStatement, false)
+	if !preparedStatement.IsProxyNamedPreparedStmt() {
+		s.unnamedPendingGens = append(s.unnamedPendingGens, s.unnamedGen)
+	}
 	return true, nil
 }
 
@@ -1234,6 +1357,63 @@ func (s *Session) handleCheckExistingPreparedStmt(action ClientMessageAction) er
 	return nil
 }
 
+// handleEnsureUnnamedPreparedStmt re-creates the client's unnamed prepared statement
+// on the link's connection before a Bind or Describe that refers to it. The client
+// may have parsed it on a link that has since been released (for example psql's
+// \gdesc sends Parse+Sync, then Describe+Sync). The release reset is a simple Query,
+// and any simple Query discards the unnamed statement; a release that skips it
+// leaves the next link to close the statement first. The ParseComplete is not
+// forwarded to the client.
+func (s *Session) handleEnsureUnnamedPreparedStmt(action ClientMessageAction) {
+	if !action.EnsureUnnamedPreparedStmt || s.unnamedStmt == nil || s.unnamedStmtOnLink {
+		return
+	}
+	s.link.Send(&pgproto3.Parse{Query: s.unnamedStmt.GetSQLQuery(), ParameterOIDs: s.unnamedStmt.GetParamOIDs()}, query.ParseReply)
+	s.pStmtState.EnqueuePendingStmt(s.unnamedStmt, true)
+	s.unnamedPendingGens = append(s.unnamedPendingGens, s.unnamedGen)
+	s.unnamedStmtOnLink = true
+}
+
+// invalidateUnnamedStmt forgets the client's unnamed prepared statement and
+// its described types, and starts a new generation, so ParseComplete and
+// ParameterDescription replies for messages sent before this point cannot
+// restore them.
+func (s *Session) invalidateUnnamedStmt() {
+	s.unnamedStmt = nil
+	if s.paramTypes != nil {
+		s.paramTypes.unnamed = s.paramTypes.unnamed[:0]
+	}
+	s.unnamedGen++
+}
+
+// confirmUnnamedStmt records the unnamed statement a ParseComplete confirms, if
+// no later message replaced or destroyed it. It stores the plain statement: the
+// confirmed value wraps it for the pending queue, and keeping the wrapper would
+// nest another one on each reuse. The plain statement keeps any cached verdict.
+func (s *Session) confirmUnnamedStmt(confirmed prepared.PreparedStatement) {
+	if len(s.unnamedPendingGens) == 0 {
+		return
+	}
+	generation := s.unnamedPendingGens[0]
+	s.unnamedPendingGens = s.unnamedPendingGens[1:]
+	if generation != s.unnamedGen {
+		return
+	}
+	s.unnamedStmt = prepared.Unwrap(confirmed)
+	s.unnamedStmtOnLink = true
+}
+
+// invalidatePendingStmts drops the pending statement queue and the unnamed
+// generations recorded alongside it. An unnamed Parse still pending did not
+// create the statement, so the next Bind or Describe of it re-creates it.
+func (s *Session) invalidatePendingStmts(fromError bool) {
+	s.pStmtState.InvalidatePendingStmts(fromError)
+	if len(s.unnamedPendingGens) > 0 {
+		s.unnamedStmtOnLink = false
+	}
+	s.unnamedPendingGens = nil
+}
+
 func (s *Session) handleDeallocatePreparedStmt(action ClientMessageAction) error {
 	preparedStmt := action.DeallocatePreparedStmt
 	if preparedStmt == nil {
@@ -1264,20 +1444,38 @@ func (s *Session) flushPostgres() (bool, error) {
 	}
 	s.obsVals.traceState.FinishTrace(err)
 
-	flushClient := false
-	bufferSize := 0
 	timesFlushed := 0
 	clientWriteSucceeded := false
 	discardedUntilSync := false
+	// pgSkippingUntilSync is whether Postgres reported an error that no ReadyForQuery
+	// has followed, so Postgres is skipping messages until the client's Sync.
+	pgSkippingUntilSync := false
 
 	// replyBuf accumulates encoded messages destined for the client. It is seeded from the
 	// connection's retained buffer (so small replies don't re-allocate) and reused across the
 	// flushes of this reply (reset to [:0], capacity kept) — avoiding
 	// pgproto3.Backend.Flush's discard-and-regrow of any buffer over 1KB on every flush, the churn
-	// a production profile attributed to DataRow.Encode. The defer below retains it for the next
-	// reply unless it grew past maxRetainedReplyBufCap, in which case it is released so an idle
-	// connection never pins a large buffer.
+	// a production profile attributed to DataRow.Encode. With Config.ReplyBufferPool, a reply that
+	// outgrows the retained buffer continues in pooledBuf, a buffer from replyBufPool, so it does
+	// not grow a new buffer either. The defer below returns pooledBuf to the pool and keeps the
+	// retained buffer for the next reply, unless that buffer is larger than maxRetainedReplyBufCap,
+	// in which case it is released so an idle connection never pins a large buffer.
 	replyBuf := s.clientReplyBuf[:0]
+	// pooledBuf is set when the reply outgrows the retained buffer. It holds the buffer that
+	// replyBufPool lent, or nil when the reply continues in a buffer that Encode grew.
+	var pooledBuf *[]byte
+	// keepRetained keeps buf for the next reply if it is small enough, so that the next reply
+	// does not grow the retained buffer again.
+	keepRetained := func(buf []byte) {
+		if cap(buf) <= maxRetainedReplyBufCap {
+			s.clientReplyBuf = buf[:0]
+		}
+	}
+	usePooledBuf := func() {
+		keepRetained(replyBuf)
+		pooledBuf = replyBufPool.Get().(*[]byte)
+		replyBuf = append((*pooledBuf)[:0], replyBuf...)
+	}
 	defer func() {
 		// Deliver any messages staged since the last flush before unwinding. When an error
 		// aborts the loop (e.g. rows/notices arrived before a FATAL or a protocol violation),
@@ -1286,6 +1484,18 @@ func (s *Session) flushPostgres() (bool, error) {
 		// it either) or when the reply drained cleanly (replyBuf was reset by the last flush).
 		if len(replyBuf) > 0 && !s.clientDisconnected.Load() {
 			_, _ = s.clientNetConn.Write(replyBuf)
+		}
+		if pooledBuf != nil {
+			// The last write to the client is done, so no write still reads these buffers.
+			// A buffer that grew past maxPooledReplyBufCap is dropped; the pool then gets back
+			// the buffer it lent, if any.
+			if cap(replyBuf) <= maxPooledReplyBufCap {
+				*pooledBuf = replyBuf[:0]
+			}
+			if cap(*pooledBuf) > 0 {
+				replyBufPool.Put(pooledBuf)
+			}
+			replyBuf = s.clientReplyBuf
 		}
 		if cap(replyBuf) <= maxRetainedReplyBufCap {
 			s.clientReplyBuf = replyBuf[:0]
@@ -1329,11 +1539,17 @@ func (s *Session) flushPostgres() (bool, error) {
 		if err != nil {
 			return discardedUntilSync, fmt.Errorf("error handling postgres message: %w", err)
 		}
+		if s.paramTypes != nil && len(s.paramTypes.describing) > 0 {
+			s.observeBackendMessage(msg)
+		}
 
 		if action.AddNewPreparedStatement {
 			confirmedPreparedStmt := s.pStmtState.ConfirmPendingStmt()
 			if confirmedPreparedStmt != nil && confirmedPreparedStmt.IsExistingPreparedStmt() {
 				action.ProxyMsgToClient = nil
+			}
+			if confirmedPreparedStmt != nil && !confirmedPreparedStmt.IsProxyNamedPreparedStmt() {
+				s.confirmUnnamedStmt(confirmedPreparedStmt)
 			}
 			err := s.link.RecordNewNamedPreparedStmt(confirmedPreparedStmt)
 			if err != nil {
@@ -1342,16 +1558,33 @@ func (s *Session) flushPostgres() (bool, error) {
 		}
 
 		if action.ProxyMsgToClient != nil {
+			if s.replyBufferPool && pooledBuf == nil && len(replyBuf) >= maxRetainedReplyBufCap/2 {
+				// The reply is about to outgrow the retained buffer. Continue it in a pooled
+				// buffer before the next message makes Encode grow the retained one.
+				usePooledBuf()
+			}
 			encoded, encErr := action.ProxyMsgToClient.Encode(replyBuf)
 			if encErr != nil {
 				return discardedUntilSync, fmt.Errorf("error encoding message to forward to client: %w", encErr)
 			}
-			replyBuf = encoded
-			flushClient = true
-			bufferSize += action.ProxyMsgSize
-			if bufferSize >= s.postgresMsgBufferSize {
-				flushClient = false // don't flush again if immediately release link before writing more to buffer
-				bufferSize = 0
+			s.obsVals.traceState.AddForwarded(action.ProxyMsgToClient, len(encoded)-len(replyBuf))
+			if s.replyBufferPool && pooledBuf == nil && cap(encoded) > maxRetainedReplyBufCap {
+				// The reply's buffer is now larger than maxRetainedReplyBufCap: Encode grew a new
+				// one for a message that did not fit, or the session started with a larger buffer.
+				// replyBuf is still the buffer from before Encode, so keep it for the next reply.
+				keepRetained(replyBuf)
+				replyBuf = encoded
+				if cap(replyBuf) >= pooledReplyBufCap {
+					// The buffer is at least as large as a pooled one. Continue in it, and give
+					// it to the pool when the reply ends, so the message is not copied again.
+					pooledBuf = new([]byte)
+				} else {
+					usePooledBuf()
+				}
+			} else {
+				replyBuf = encoded
+			}
+			if len(replyBuf) >= s.postgresMsgBufferSize {
 				timesFlushed++
 				err = flushToClient()
 				if err != nil {
@@ -1367,13 +1600,15 @@ func (s *Session) flushPostgres() (bool, error) {
 			// there can only have up to one sync message buffered at once, so no additional messages can be processed.
 			// this means there is no possible state where discardedUntilSync becomes false before this loop exits.
 			discardedUntilSync = true
-			s.pStmtState.InvalidatePendingStmts(true)
+			pgSkippingUntilSync = true
+			s.invalidatePendingStmts(true)
 		}
 		if action.SetTxStatus != query.NoTxStatus {
 			s.link.HandleReadyForQuery(action.SetTxStatus)
+			pgSkippingUntilSync = false
 		}
 		if action.ReleaseLinkIfIdle && s.link.Idle() {
-			s.pStmtState.InvalidatePendingStmts(false)
+			s.invalidatePendingStmts(false)
 			err := s.link.Release()
 			if err != nil {
 				pgproxy.Logger().Warn("error releasing session link", "err", err)
@@ -1385,7 +1620,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		}
 	}
 	// ensure any remaining messages are also flushed
-	if flushClient {
+	if len(replyBuf) > 0 {
 		err := flushToClient()
 		if err != nil {
 			s.obsVals.traceState.FinishTrace(err)
@@ -1398,14 +1633,30 @@ func (s *Session) flushPostgres() (bool, error) {
 	if clientWriteSucceeded && s.hooks.ClientFlushSucceeded != nil {
 		s.hooks.ClientFlushSucceeded()
 	}
+	if pgSkippingUntilSync {
+		// The error came before the client's Sync, as in a pipeline flushed with
+		// Flush. Postgres ignores the client's messages until that Sync, so the
+		// session must too: it must not reply to them or record their effects.
+		s.setDiscardUntilSync(true)
+	}
 
 	return discardedUntilSync, nil
 }
 
+// RemapBackend queues a backend for the next message boundary; the last call wins.
 func (s *Session) RemapBackend(backend Backend) {
-	s.remappedBackend = backend
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	next := s.pendingRemaps()
+	next.backend = backend
+	s.pending.Store(&next)
 	if s.hooks.BackendChanged != nil {
-		s.hooks.BackendChanged(s.backend, s.remappedBackend)
+		if backend == nil {
+			// Cancelled: the next boundary keeps the current backend. A nil pending
+			// value marks the applied report.
+			backend = s.backend
+		}
+		s.hooks.BackendChanged(s.backend, backend)
 	}
 }
 
@@ -1488,7 +1739,7 @@ func (s *Session) close(err error) {
 
 	s.linkMu.Lock()
 	if s.link != nil {
-		// A client EOF or Terminate received between messages bypasses the per-message
+		// A client EOF or Terminate received between checkouts bypasses the client
 		// monitor. Release closes the link when that disconnect leaves it non-idle.
 		destroyedByReleaseOnClientDisconnect := clientDisconnected && !s.link.Idle()
 		releaseErr := s.link.Release()
@@ -1501,6 +1752,9 @@ func (s *Session) close(err error) {
 		s.setLink(nil)
 	}
 	s.linkMu.Unlock()
+	if s.timerMonitor != nil {
+		s.timerMonitor.close()
+	}
 	if s.mirror != nil {
 		s.mirror.Close() // wakes the worker so it drops the tail and exits
 	}

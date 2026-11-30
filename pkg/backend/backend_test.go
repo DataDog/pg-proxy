@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"golang.org/x/time/rate"
 
 	pgproxy "github.com/DataDog/pg-proxy"
+	"github.com/DataDog/pg-proxy/pkg/config"
 	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/session"
@@ -27,6 +29,7 @@ import (
 type fakePool struct {
 	acquire func(context.Context) (*pgxpool.Conn, error)
 	closed  bool
+	exports atomic.Int32
 }
 
 func (p *fakePool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
@@ -35,9 +38,9 @@ func (p *fakePool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
 	}
 	return nil, nil
 }
-func (*fakePool) ExportStats([]string) {}
-func (p *fakePool) Close()             { p.closed = true }
-func (*fakePool) Reset()               {}
+func (p *fakePool) ExportStats([]string) { p.exports.Add(1) }
+func (p *fakePool) Close()               { p.closed = true }
+func (*fakePool) Reset()                 {}
 
 func newTestRuntime(primary *fakePool, replicas ...*fakePool) *Runtime {
 	replicaPools := make([]interfacePool, 0, len(replicas))
@@ -68,20 +71,20 @@ func TestSelectPool(t *testing.T) {
 	runtime := newTestRuntime(primary, replica)
 
 	runtime.selector.randomIntFn = func(int) int { return 5 }
-	selected, rerouted := runtime.selector.selectPool(time.Time{})
-	assert.Same(t, primary, selected)
-	assert.False(t, rerouted)
+	index := runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, -1, index)
+	assert.Same(t, primary, runtime.selector.pool(index))
 
 	runtime.selector.randomIntFn = func(int) int { return 25 }
-	selected, rerouted = runtime.selector.selectPool(time.Time{})
-	assert.Same(t, replica, selected)
-	assert.True(t, rerouted)
+	index = runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, 0, index)
+	assert.Same(t, replica, runtime.selector.pool(index))
 
 	runtime = newTestRuntime(primary)
 	runtime.selector.randomIntFn = func(int) int { return 25 }
-	selected, rerouted = runtime.selector.selectPool(time.Time{})
-	assert.Same(t, primary, selected)
-	assert.False(t, rerouted)
+	index = runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, -1, index)
+	assert.Same(t, primary, runtime.selector.pool(index))
 }
 
 func TestSelectPoolRoundRobin(t *testing.T) {
@@ -90,9 +93,9 @@ func TestSelectPoolRoundRobin(t *testing.T) {
 	runtime := newTestRuntime(primary, replicas...)
 	runtime.selector.randomIntFn = func(int) int { return 25 }
 	for _, expected := range []int{1, 0, 1, 0} {
-		selected, rerouted := runtime.selector.selectPool(time.Time{})
-		assert.Same(t, replicas[expected], selected)
-		assert.True(t, rerouted)
+		index := runtime.selector.selectReplica(time.Time{})
+		assert.Equal(t, expected, index)
+		assert.Same(t, replicas[expected], runtime.selector.pool(index))
 	}
 }
 
@@ -219,6 +222,7 @@ type recordingMetrics struct {
 	pgproxy.NoopMetrics
 	mu     sync.Mutex
 	counts []metricCall
+	gauges []metricCall
 }
 
 type metricCall struct {
@@ -231,6 +235,42 @@ func (m *recordingMetrics) Count(name string, _ int64, tags []string, _ float64)
 	defer m.mu.Unlock()
 	m.counts = append(m.counts, metricCall{name: name, tags: append([]string(nil), tags...)})
 	return nil
+}
+
+func (m *recordingMetrics) Gauge(name string, _ float64, tags []string, _ float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gauges = append(m.gauges, metricCall{name: name, tags: append([]string(nil), tags...)})
+	return nil
+}
+
+func (m *recordingMetrics) gaugeCalls() []metricCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]metricCall(nil), m.gauges...)
+}
+
+func TestStartStatsExportsOneLoopUntilClose(t *testing.T) {
+	metrics := &recordingMetrics{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
+	primary := &fakePool{}
+	runtime := newTestRuntime(primary)
+	runtime.StartStats()
+	runtime.StartStats()
+
+	// Ticks fire at two and four seconds; check between them, then close before the second.
+	time.Sleep(3 * time.Second)
+	want := []metricCall{{
+		name: pgproxy.MetricName("pg_proxy.sessions.waiting"),
+		tags: []string{"database:primary", "database_cluster:test-cluster"},
+	}}
+	assert.Equal(t, want, metrics.gaugeCalls())
+	assert.EqualValues(t, 1, primary.exports.Load())
+
+	runtime.Close()
+	time.Sleep(2 * time.Second)
+	assert.Equal(t, want, metrics.gaugeCalls())
+	assert.EqualValues(t, 1, primary.exports.Load())
 }
 
 type fakeRole struct{}
@@ -422,5 +462,63 @@ func TestFallbackMetricIdentity(t *testing.T) {
 	for i, outcome := range []string{"allowed", "rate_limited"} {
 		assert.Equal(t, "datadog.pg_proxy.replica_acquire_fallback", metrics.counts[i].name)
 		assert.ElementsMatch(t, []string{"database:primary", "database_cluster:test-cluster", "outcome:" + outcome}, metrics.counts[i].tags)
+	}
+}
+
+func TestAcquireUsesSelectedPoolsResetPolicy(t *testing.T) {
+	policy := func(mode config.ResetMode) link.ResetPolicy {
+		p, err := link.NewResetPolicy(config.DatabaseSettings{ResetMode: mode})
+		require.NoError(t, err)
+		return p
+	}
+	tests := []struct {
+		name           string
+		replicaResets  []link.ResetPolicy
+		routeToReplica bool
+		replicaAcquire func(context.Context) (*pgxpool.Conn, error)
+		want           config.ResetMode
+	}{
+		{name: "primary", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)}, want: config.ResetAudit},
+		{
+			name: "replica", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)}, routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, nil },
+			want:           config.ResetDynamic,
+		},
+		{
+			name: "replica without a policy resets always", routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, nil },
+			want:           config.ResetAlways,
+		},
+		{
+			name: "replica failure falls back to the primary's policy", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)},
+			routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, errors.New("replica unavailable") },
+			want:           config.ResetAudit,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got link.Options
+			runtime := New(Config{
+				ClusterName:         "cluster-a",
+				PrimaryDatabaseName: "primary-a",
+				Primary:             &fakePool{},
+				Replicas:            []pool.Pool{&fakePool{acquire: test.replicaAcquire}},
+				PrimaryReset:        policy(config.ResetAudit),
+				ReplicaResets:       test.replicaResets,
+				LinkFactory: func(_ *pgxpool.Conn, options link.Options) (link.Link, error) {
+					got = options
+					return nil, nil
+				},
+			})
+			runtime.selector.randomIntFn = func(int) int { return 25 }
+
+			_, err := runtime.Acquire(context.Background(), session.LinkRequest{
+				DynamicRoutingEnabled: test.routeToReplica,
+				ForReadQuery:          test.routeToReplica,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got.Reset.Mode())
+		})
 	}
 }
