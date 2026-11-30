@@ -229,3 +229,25 @@ func TestRuntimeComposesMultipleObservers(t *testing.T) {
 	assert.Equal(t, []SessionInfo{wantInfo, wantInfo, wantInfo}, seenInfos)
 	assert.Equal(t, []string{"first", "second"}, closeOrder)
 }
+
+func TestRuntimeSkipsPanickingObserverFactory(t *testing.T) {
+	runtime, _ := newRuntimeForTest()
+	resolved, err := runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb"})
+	require.NoError(t, err)
+
+	var closeOrder []string
+	runtime.cfg.Observers = []SessionObserverFactory{
+		func(SessionInfo) session.Observer { panic("factory failed") },
+		func(SessionInfo) session.Observer { return closeOrderObserver{name: "kept", order: &closeOrder} },
+	}
+
+	created, err := runtime.NewSession(listener.SessionConfig[ResolvedStartup]{
+		Context:  t.Context(),
+		Request:  listener.StartupRequest{User: "app_user", Database: "testdb"},
+		Resolved: resolved,
+	})
+	require.NoError(t, err, "a panicking factory must not fail the connection")
+	created.(*session.Session).Close(nil)
+
+	assert.Equal(t, []string{"kept"}, closeOrder, "a panicking factory drops only its own observer")
+}

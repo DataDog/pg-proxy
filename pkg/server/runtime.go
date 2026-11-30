@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/listener"
@@ -43,6 +44,24 @@ type SessionInfo struct {
 // authenticated session. Returning nil disables that observer for the session.
 type SessionObserverFactory func(SessionInfo) session.Observer
 
+// newSessionObserver runs one observer factory. A nil factory, a nil observer or
+// a panic leaves that observer out of the session; a panic is counted and logged
+// instead of failing the connection.
+func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (observer session.Observer) {
+	if factory == nil {
+		return nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			observer = nil
+			_ = pgproxy.Metrics().Count("pg_proxy.session.observer_panic", 1, []string{"hook:factory"}, 1)
+			pgproxy.Logger().Error("session observer factory panicked; observer disabled",
+				"database", info.LogicalDatabase, "panic", recovered, "stack", string(debug.Stack()))
+		}
+	}()
+	return factory(info)
+}
+
 // RuntimeConfig supplies routing inventory and application session integrations.
 type RuntimeConfig struct {
 	Inventory Inventory
@@ -77,6 +96,7 @@ func (s ResolvedStartup) BackendCluster() string { return s.logicalDatabase.Clus
 // NewRuntime composes session construction around the caller-owned inventory.
 // Inventory is required. Optional integrations keep session's existing defaults.
 func NewRuntime(cfg RuntimeConfig) *Runtime {
+	cfg.Observers = append([]SessionObserverFactory(nil), cfg.Observers...) // the caller keeps its slice
 	return &Runtime{cfg: cfg, mirrorBudget: mirror.NewBudget(mirror.ComputeBudget())}
 }
 
@@ -131,10 +151,7 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 	if len(r.cfg.Observers) > 0 {
 		observers = make([]session.Observer, 0, len(r.cfg.Observers))
 		for _, factory := range r.cfg.Observers {
-			if factory == nil {
-				continue
-			}
-			if observer := factory(info); observer != nil {
+			if observer := newSessionObserver(factory, info); observer != nil {
 				observers = append(observers, observer)
 			}
 		}

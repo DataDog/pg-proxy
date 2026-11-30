@@ -6,6 +6,9 @@
 package session
 
 import (
+	"fmt"
+	"runtime/debug"
+
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	pgproxy "github.com/DataDog/pg-proxy"
@@ -17,11 +20,16 @@ const observerPanicMetric = "pg_proxy.session.observer_panic"
 
 // CheckoutMeta describes the backend connection acquired for one checkout.
 // Passed by value to observers; it never exposes the link or raw connection.
-// EffectiveRole is the role the checkout's queries run as: the passthrough role
-// when a RoleSession sets it, otherwise the user the connection logged in as.
 type CheckoutMeta struct {
-	ClusterName   string
-	Pool          pool.Pool
+	ClusterName string
+	// Pool identifies the pool the connection came from, after any replica
+	// fallback. Use it to tell pools apart. Don't Acquire, Close or Reset it from
+	// a callback, which runs on the session goroutine.
+	Pool pool.Pool
+	// EffectiveRole is the passthrough role when a RoleSession sets it, otherwise
+	// the user the connection logged in as. It doesn't reflect a role a client set
+	// with SET ROLE or SET SESSION AUTHORIZATION, on this checkout or an earlier
+	// one that left it in place.
 	EffectiveRole string
 	Rerouted      bool
 	ForReadQuery  bool
@@ -57,6 +65,8 @@ type Observer interface {
 
 // PanicNotifier is optionally implemented by an Observer that needs to emit its
 // own telemetry when the session recovers a panic from one of its callbacks.
+// hook names the callback: "checkout", "release", "frontend_message",
+// "backend_message", "client_flush_succeeded" or "closed".
 type PanicNotifier interface {
 	OnPanic(hook string, recovered any)
 }
@@ -92,7 +102,9 @@ func initObserverSlots(observers []Observer) []observerSlot {
 func (s *Session) disableObserverOnPanic(slot *observerSlot, hook string, recovered any) {
 	slot.active = false
 	s.recordObserverPanic(hook)
-	pgproxy.Logger().Error("session observer panicked and was disabled", "hook", hook, "panic", recovered, "session_id", s.pid)
+	pgproxy.Logger().Error("session observer panicked and was disabled",
+		"hook", hook, "observer", fmt.Sprintf("%T", slot.observer), "panic", recovered,
+		"stack", string(debug.Stack()), "session_id", s.pid)
 	if notifier, ok := slot.observer.(PanicNotifier); ok {
 		s.callObserverPanicNotifier(notifier, hook, recovered)
 	}
@@ -104,7 +116,9 @@ func (s *Session) disableObserverOnPanic(slot *observerSlot, hook string, recove
 func (s *Session) callObserverPanicNotifier(notifier PanicNotifier, hook string, recovered any) {
 	defer func() {
 		if r := recover(); r != nil {
-			pgproxy.Logger().Error("session observer OnPanic panicked", "hook", hook, "panic", r, "session_id", s.pid)
+			pgproxy.Logger().Error("session observer OnPanic panicked",
+				"hook", hook, "observer", fmt.Sprintf("%T", notifier), "panic", r,
+				"stack", string(debug.Stack()), "session_id", s.pid)
 		}
 	}()
 	notifier.OnPanic(hook, recovered)

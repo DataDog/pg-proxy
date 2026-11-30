@@ -541,6 +541,8 @@ func (s *Session) PendingBackend() Backend {
 	}
 	return nil
 }
+
+// ReadStates takes no lock. Call it on the session goroutine.
 func (s *Session) ReadStates() []ReadStateConfig {
 	return readStatesToConfig(s.currentReadStates())
 }
@@ -577,8 +579,18 @@ func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping
 func (s *Session) RecordNewPreparedStatement(action actions.ClientMessageAction) (bool, error) {
 	return s.handleRecordNewPreparedStmt(action)
 }
+
+// ForceCloseBackendOnClientDisconnect force-closes backendLink as the client
+// monitor does after a disconnect. It acts only on the held link, through the
+// session's AbortHandle, so it never reaches a link the session has released.
+// Call it on the session goroutine.
+//
+// Deprecated: the client monitor force-closes the held link itself.
 func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
-	s.forceCloseHandleOnClientDisconnect(link.AbortHandleFor(backendLink))
+	if backendLink == nil || backendLink != s.link.bare() {
+		return
+	}
+	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
 }
 
 // setLink publishes backendLink, or clears the held link when it is nil. A
@@ -1122,7 +1134,7 @@ func (s *Session) startMirrorWorker(tags []string) {
 		return s.mirroring.AcquireShadow(ctx, shadowDB, req)
 	}
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
-	// Confirmed-only is enough: this runs only with s.link == nil, and the release path
+	// Confirmed-only is enough: this runs only while no link is held, and the release path
 	// invalidates pending stmts just before clearing the link. The backend-remap abort does
 	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())

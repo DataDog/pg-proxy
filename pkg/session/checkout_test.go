@@ -38,10 +38,13 @@ func TestCheckoutRoutesSendsThroughTheTap(t *testing.T) {
 	assert.Same(t, backendLink, direct.linkSender, "without mirroring, sends reach the link directly")
 }
 
-// TestCheckoutZeroHoldsNoLink: the zero checkout, and one built from a nil link,
-// hold nothing.
+// TestCheckoutZeroHoldsNoLink: the zero checkout, and one built from a nil link
+// with or without a tap, hold nothing.
 func TestCheckoutZeroHoldsNoLink(t *testing.T) {
-	for _, c := range []checkout{{}, newCheckout(nil, nil)} {
+	q := mirror.NewQueue(1<<20, nil)
+	t.Cleanup(q.Close)
+	tap := mirror.NewTap(&testLink{}, q, nil)
+	for _, c := range []checkout{{}, newCheckout(nil, nil), newCheckout(nil, tap)} {
 		assert.False(t, c.held())
 		assert.Nil(t, c.bare())
 		assert.Nil(t, c.tap())
