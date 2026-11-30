@@ -118,14 +118,27 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 
 These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../../explanation/traffic-mirroring/).
 
+## Trace operations
+
+The native Datadog tracer sends these metrics in `sampled` child-span mode, the default with `-telemetry datadog`. They time the same query phases as the child spans, including phases whose child spans are skipped, and are sent for every root span whether or not its trace is kept. They use the prefix `datadog.pg_proxy.trace_operations.` and the process-wide metric client, independently of the session metric override. The `full` mode and the OpenTelemetry adapter do not send them.
+
+| Name after prefix | Type | Measurement |
+| --- | --- | --- |
+| `hits` | Count | Completed query phases, including failed ones. |
+| `errors` | Count | Phases that failed, tagged `source:postgres` for a PostgreSQL error response or `source:proxy` for a failure the proxy observed. |
+| `latency_us` | Distribution | Phase duration in microseconds. |
+
+Each has an `operation` tag naming the phase: `handling_messages`, `forwarding_to_postgres`, `query_execution_and_proxying`, `batch_execution_and_proxying`, or `returning_rows_to_client`. See [Child spans and operation metrics](../tracing/#child-spans-and-operation-metrics).
+
 ## Local development
 
 Use `-telemetry datadog` for native DogStatsD export. The public StatsD client
 implements `MetricsClient` directly, preserving distributions, timing units,
 and sampling. `pkg/datadog.Start` can create it or reuse a supplied client.
 When `Start` creates the client, it turns on client-side aggregation for
-distributions and timings. At each flush, every 2 seconds by default, the client
-sends each metric context once with all of its samples.
+distributions and timings. At each flush, the client sends each metric context
+once with all of its samples. It flushes every 250 ms in `sampled` child-span
+mode and every 2 seconds otherwise; `StatsdOptions` can change the interval.
 
 Set `OTEL_METRICS_EXPORTER=otlp` to enable OTLP/HTTP metric export in the `pg-proxy`
 binary. `OTEL_METRIC_EXPORT_INTERVAL` controls the interval in milliseconds
