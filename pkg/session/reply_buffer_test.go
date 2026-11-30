@@ -17,9 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/topology"
 )
 
-const testReplyFlushSize = 10_240 // the default PostgresMessageBufferSize
+const testReplyFlushSize = 10_240 // fixed baseline for the existing pool tests and benchmarks
 
 // rangeScanReply returns a reply like the reply to
 // SELECT aid, bid, abalance, filler FROM pgbench_accounts: one DataRow for each row,
@@ -116,6 +117,44 @@ func TestFlushPostgresReplySizes(t *testing.T) {
 					require.True(t, bytes.Equal(wantBytes, clientConn.written), "round %d: the client got other bytes", round)
 					require.Equal(t, wantWrites, clientConn.writeLens, "round %d", round)
 					require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap, "round %d", round)
+				}
+			})
+		}
+	}
+}
+
+// The default batches a medium reply into one write, while callers can still
+// choose the old threshold. Pooling must not change wire bytes or flush points.
+func TestFlushPostgresDefaultThreshold(t *testing.T) {
+	reply := rangeScanReply(100, 100)
+	wire, _ := encodeReply(t, reply, topology.DefaultPostgresMessageBufferSize)
+	require.Greater(t, len(wire), 10_240)
+	require.Less(t, len(wire), 20_480)
+	for _, pool := range []bool{false, true} {
+		for _, test := range []struct {
+			name      string
+			threshold int
+			writes    int
+		}{
+			{name: "default", threshold: topology.DefaultPostgresMessageBufferSize, writes: 1},
+			{name: "previous default override", threshold: 10_240, writes: 2},
+		} {
+			t.Run(fmt.Sprintf("%s/pool=%t", test.name, pool), func(t *testing.T) {
+				backendLink, rewind := reusableReplyLink(reply)
+				conn := &writeRecordingConn{}
+				s := New(Config{Client: &testClient{}, ClientConn: conn, InitialLink: backendLink,
+					PostgresMsgBufferSize: test.threshold, ReplyBufferPool: pool})
+				for range 3 {
+					rewind()
+					s.linkMu.Lock()
+					s.setLink(backendLink)
+					s.linkMu.Unlock()
+					conn.written, conn.writeLens = nil, nil
+					_, err := s.flushPostgres()
+					require.NoError(t, err)
+					require.Equal(t, wire, conn.written)
+					require.Len(t, conn.writeLens, test.writes)
+					require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
 				}
 			})
 		}
