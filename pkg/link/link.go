@@ -27,11 +27,12 @@ const DefaultPreparedStmtsPerConnection = 100
 
 // Link defines the behavior of PG conn <-> Session.
 //
-// Out-of-band goroutines cancel or force-close a checked-out connection through
-// the AbortHandle that AbortHandleFor returns. Once Release starts,
-// MarkReleased makes later Cancel and ForceClose calls no-ops so they never
-// touch a connection returned to the pool. The handle holds its lock while it
-// calls Cancel or ForceClose, so they must not call back into the session.
+// A Link need not fence its own Cancel and ForceClose against Release; whoever
+// calls them from another goroutine does. The session goes through the
+// AbortHandle that AbortHandleFor returns: once Release starts, MarkReleased
+// makes later Cancel and ForceClose calls no-ops so they never touch a
+// connection returned to the pool. The handle holds its lock while it calls
+// Cancel or ForceClose, so they must not call back into the session.
 type Link interface {
 	Send(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation)
 	Flush() error

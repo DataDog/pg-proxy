@@ -139,7 +139,7 @@ func (s *Session) handleClientDisconnect(cancel context.CancelCauseFunc) {
 	s.clientDisconnected.Store(true)
 	cancel(ErrClientDisconnected) // abort a pending AcquireConnection with an identifiable cause
 
-	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+	s.forceCloseOnClientDisconnect()
 }
 
 // clientMonitor polls the client TCP connection to detect disconnection

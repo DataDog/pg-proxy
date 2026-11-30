@@ -206,13 +206,12 @@ func (link *SessionLink) Idle() bool {
 
 // Cancel cancels an in-flight request on the underlying Postgres connection.
 func (link *SessionLink) Cancel() error {
-	return link.abort.cancel(link)
+	return link.abort.Cancel()
 }
 
 func (link *SessionLink) cancelLocked() error {
 	if link.conn == nil {
-		// The connection has already been released, so there's nothing to cancel
-		return nil
+		return nil // a NewFrontendLink link has no connection to cancel
 	}
 	pgConn := link.conn.Conn().PgConn()
 	pgproxy.Logger().Debug("Canceling PG connection", "PID", pgConn.PID())
@@ -484,7 +483,7 @@ func (link *SessionLink) nonIdleReleaseLogMessage(computedState string, pid uint
 // call concurrently with Receive() — net.Conn.Close() is goroutine-safe and
 // will cause a blocking Read to return immediately.
 func (link *SessionLink) ForceClose() bool {
-	return link.abort.forceClose(link)
+	return link.abort.ForceClose()
 }
 
 func (link *SessionLink) forceCloseLocked() bool {

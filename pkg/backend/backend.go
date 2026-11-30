@@ -264,7 +264,6 @@ func effectiveRoleForCheckout(passthroughRole string, role link.RoleSession, con
 func (r *Runtime) runCheckoutAnnotator(meta session.CheckoutMeta, tags []string) (annotation any) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			annotation = nil
 			_ = pgproxy.Metrics().Count("pg_proxy.backend.checkout_annotator_panic", 1, tags, 1)
 			pgproxy.Logger().Error("checkout annotator panicked",
 				"cluster", r.clusterName, "panic", recovered, "stack", string(debug.Stack()))

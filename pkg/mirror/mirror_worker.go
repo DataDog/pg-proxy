@@ -45,9 +45,11 @@ type mirrorWorker struct {
 
 	done chan struct{}
 
-	mu       sync.Mutex // guards curLink and curAbort so stop() can force-close a hung link
-	curLink  link.Link
-	curAbort *link.AbortHandle // fences off-goroutine ForceClose calls against curLink's Release
+	// mu guards curLink. stop() and the drain timer force-close only the held
+	// link under mu, and take() clears it under mu before a release, so neither
+	// can reach a link that is being released.
+	mu      sync.Mutex
+	curLink link.Link
 }
 
 func newMirrorWorker(q *mirrorQueue, acquire func() (link.Link, error), tags []string, seed []prepared.PreparedStatement) *mirrorWorker {
@@ -84,7 +86,7 @@ const TeardownDrainTimeout = 2 * mirrorWorkerDrainTimeout
 // cleanup is run's deferred exit: force-close the link (a clean RESET could stall
 // teardown on a slow shadow), signal done, emit the stopped metric.
 func (w *mirrorWorker) cleanup() {
-	w.discardLink()
+	w.dropLink("mirror.shadow_link.discarded")
 	close(w.done)
 	w.count("mirror.worker.stopped")
 }
@@ -149,7 +151,7 @@ func (w *mirrorWorker) run() {
 			if skipping {
 				break
 			}
-			link, _ := w.getLink()
+			link := w.getLink()
 			if link == nil {
 				var err error
 				if link, err = w.acquireLink(); err != nil {
@@ -200,18 +202,18 @@ func (w *mirrorWorker) run() {
 			}
 			w.count("mirror.replayed", "kind:msg")
 		case mirrorFlush:
-			if link, abort := w.getLink(); !skipping && link != nil {
-				sawError, err := w.flushAndDrain(link, abort)
+			if link := w.getLink(); !skipping && link != nil {
+				sawError, err := w.flushAndDrain(link)
 				switch {
 				case err != nil:
 					w.count("mirror.replay_errors", "op:flush")
-					w.reconnect()
+					w.dropLink("mirror.shadow_link.reconnect")
 					skipping = true
 				case sawError && recorded:
 					// One of those statements may have been rejected. Discard the connection
 					// rather than hand a false claim back to the pool for another session to hit.
 					w.count("mirror.replay_errors", "op:stmt_rejected")
-					w.reconnect()
+					w.dropLink("mirror.shadow_link.reconnect")
 					skipping = true
 				default:
 					w.count("mirror.replayed", "kind:flush")
@@ -283,12 +285,12 @@ func (w *mirrorWorker) reparseIfMissing(link link.Link, cat *stmtCatalog, name s
 // via DecidePgMessageAction (one expectation spans many wire messages). An error
 // (FATAL or a diverging reply) tells the caller to force-close and skip the batch.
 // sawError reports a non-FATAL ErrorResponse, which the drain itself tolerates.
-func (w *mirrorWorker) flushAndDrain(link link.Link, abort *link.AbortHandle) (sawError bool, err error) {
+func (w *mirrorWorker) flushAndDrain(link link.Link) (sawError bool, err error) {
 	// Force-close if the flush or a read stalls, so a slow shadow can't pin this
 	// goroutine/pool conn. Re-armed per step, so it guards one stall, not a big drain.
-	// The timer can still fire after this returns, so it goes through abort, which
-	// the release fences.
-	timer := time.AfterFunc(mirrorShadowDrainTimeout, func() { abort.ForceClose() })
+	// The timer can still fire after this returns, so it force-closes only while
+	// link is still held.
+	timer := time.AfterFunc(mirrorShadowDrainTimeout, func() { w.forceCloseIfHeld(link) })
 	defer timer.Stop()
 	if err := link.Flush(); err != nil {
 		return sawError, err
@@ -335,71 +337,62 @@ func (w *mirrorWorker) acquireLink() (link.Link, error) {
 	}
 	w.mu.Lock()
 	w.curLink = shadow
-	w.curAbort = link.AbortHandleFor(shadow)
 	w.mu.Unlock()
 	w.count("mirror.shadow_link.acquired")
 	return shadow, nil
 }
 
-func (w *mirrorWorker) getLink() (link.Link, *link.AbortHandle) {
+func (w *mirrorWorker) getLink() link.Link {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.curLink, w.curAbort
+	return w.curLink
 }
 
-// take clears and returns curLink and its handle under the mutex, so stop() can't
-// force-close one being released.
-func (w *mirrorWorker) take() (link.Link, *link.AbortHandle) {
+// take clears and returns curLink under the mutex, so stop() and the drain timer
+// can't force-close one being released.
+func (w *mirrorWorker) take() link.Link {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	shadow, abort := w.curLink, w.curAbort
-	w.curLink, w.curAbort = nil, nil
-	return shadow, abort
+	shadow := w.curLink
+	w.curLink = nil
+	return shadow
 }
 
-// releaseShadow fences abort, which waits out an in-flight drain-timer
-// ForceClose and turns later ones into no-ops, then releases shadow.
-func releaseShadow(shadow link.Link, abort *link.AbortHandle) error {
-	abort.MarkReleased()
-	return shadow.Release()
+// forceCloseIfHeld force-closes shadow only while it is still the held link.
+func (w *mirrorWorker) forceCloseIfHeld(shadow link.Link) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.curLink == shadow {
+		shadow.ForceClose()
+	}
 }
 
-// discardLink force-closes the link on teardown (a clean RESET could stall session close).
-func (w *mirrorWorker) discardLink() {
-	shadow, abort := w.take()
+// dropLink force-closes the held link, which a clean RESET could stall, then
+// releases it so the pgxpool conn returns to the pool to be discarded rather
+// than leak. No-op if none is held.
+func (w *mirrorWorker) dropLink(metric string) {
+	shadow := w.take()
 	if shadow == nil {
 		return
 	}
-	abort.ForceClose()
-	_ = releaseShadow(shadow, abort)
-	w.count("mirror.shadow_link.discarded")
+	shadow.ForceClose()
+	_ = shadow.Release()
+	w.count(metric)
 }
 
 // releaseLink returns the shadow link to its pool, marked first with the source
 // checkout's session marks: the shadow replayed what that checkout ran. No-op if
 // none is held.
 func (w *mirrorWorker) releaseLink(marks link.SessionMarks) {
-	shadow, abort := w.take()
+	shadow := w.take()
 	if shadow == nil {
 		return
 	}
 	shadow.MarkSession(marks)
-	if err := releaseShadow(shadow, abort); err != nil {
+	if err := shadow.Release(); err != nil {
 		pgproxy.Logger().Warn("mirror worker failed to release shadow link", "err", err)
 	}
 	w.count("mirror.shadow_link.released")
-}
-
-// reconnect discards a broken shadow link: force-close it, then Release so the
-// pgxpool conn returns to the pool (to be discarded) rather than leaking.
-func (w *mirrorWorker) reconnect() {
-	shadow, abort := w.take()
-	if shadow == nil {
-		return
-	}
-	abort.ForceClose()
-	_ = releaseShadow(shadow, abort)
-	w.count("mirror.shadow_link.reconnect")
 }
 
 // stop waits for the worker to drain the closed queue; on timeout it force-closes
@@ -413,7 +406,9 @@ func (w *mirrorWorker) stop(timeout time.Duration) {
 	}
 	w.count("mirror.worker.stop_timeout")
 	w.mu.Lock()
-	w.curAbort.ForceClose() // unblock a stuck Receive; run() releases the link
+	if w.curLink != nil {
+		w.curLink.ForceClose() // unblock a stuck Receive; run() releases the link
+	}
 	w.mu.Unlock()
 	select {
 	case <-w.done:

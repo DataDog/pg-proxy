@@ -53,8 +53,7 @@ func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (obser
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			observer = nil
-			_ = pgproxy.Metrics().Count("pg_proxy.session.observer_panic", 1, []string{"hook:factory"}, 1)
+			_ = pgproxy.Metrics().Count(session.MetricObserverPanic, 1, []string{"hook:factory"}, 1)
 			pgproxy.Logger().Error("session observer factory panicked; observer disabled",
 				"database", info.LogicalDatabase, "panic", recovered, "stack", string(debug.Stack()))
 		}
@@ -148,12 +147,9 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		PassthroughUser: cfg.Request.Options.PassthroughUser,
 	}
 	var observers []session.Observer
-	if len(r.cfg.Observers) > 0 {
-		observers = make([]session.Observer, 0, len(r.cfg.Observers))
-		for _, factory := range r.cfg.Observers {
-			if observer := newSessionObserver(factory, info); observer != nil {
-				observers = append(observers, observer)
-			}
+	for _, factory := range r.cfg.Observers {
+		if observer := newSessionObserver(factory, info); observer != nil {
+			observers = append(observers, observer)
 		}
 	}
 	session := session.New(session.Config{

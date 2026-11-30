@@ -252,6 +252,12 @@ func (m *recordingMetrics) gaugeCalls() []metricCall {
 	return append([]metricCall(nil), m.gauges...)
 }
 
+func (m *recordingMetrics) countCalls() []metricCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]metricCall(nil), m.counts...)
+}
+
 func TestStartStatsExportsOneLoopUntilClose(t *testing.T) {
 	metrics := &recordingMetrics{}
 	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
@@ -470,8 +476,8 @@ func TestCheckoutAnnotatorPanicIsRecovered(t *testing.T) {
 	assert.Same(t, primary, acquired.Meta.Pool)
 	assert.Nil(t, acquired.Meta.Annotation)
 	found := false
-	for _, entry := range metrics.counts {
-		if entry.name == "datadog.pg_proxy.backend.checkout_annotator_panic" {
+	for _, entry := range metrics.countCalls() {
+		if entry.name == pgproxy.MetricName("pg_proxy.backend.checkout_annotator_panic") {
 			found = true
 			break
 		}

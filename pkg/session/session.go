@@ -188,7 +188,7 @@ type Session struct {
 
 	obsVals               *SessionObservabilityValues
 	metrics               Metrics
-	observers             []observerSlot
+	observers             []Observer // an entry is nil once that observer is disabled
 	enableTraceParameters bool
 	paramTypes            *bindParamTypes // allocated on the first statement Describe
 
@@ -368,7 +368,7 @@ func New(cfg Config) *Session {
 		obsVals:                      createSessionObservabilityValues(cfg.User, cfg.Database, cfg.Service, cfg.PassthroughUser),
 		metrics:                      resolveMetrics(cfg.Metrics),
 		mirroring:                    cfg.Mirroring, mirrorBudget: cfg.MirrorBudget,
-		clientDisconnected: disconnected, observers: initObserverSlots(cfg.Observers),
+		clientDisconnected: disconnected, observers: initObservers(cfg.Observers),
 		enableTraceParameters: cfg.EnableTraceParameters,
 		clientDisconnectTimer: cfg.ClientDisconnectTimer,
 	}
@@ -590,7 +590,7 @@ func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
 	if backendLink == nil || backendLink != s.link.bare() {
 		return
 	}
-	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+	s.forceCloseOnClientDisconnect()
 }
 
 // setLink publishes backendLink, or clears the held link when it is nil. A
@@ -614,9 +614,9 @@ func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
 	}
 	destroyedByRelease := recordClientDisconnect && !s.link.Idle()
 	// Fence out-of-band Cancel and ForceClose before the connection goes back to
-	// the pool. MarkReleased is idempotent, so a link that also fences itself in
-	// Release is unaffected.
-	s.abortHandle.Swap(nil).MarkReleased()
+	// the pool; setLink below unpublishes the handle. MarkReleased is idempotent,
+	// so a link that also fences itself in Release is unaffected.
+	s.abortHandle.Load().MarkReleased()
 	releaseErr := s.link.Release() // a mirroring checkout's tap queues the shadow's release first
 	if destroyedByRelease {
 		s.recordBackendDestroyedOnClientDisconnect("release")
@@ -1181,7 +1181,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 		// publishing abortHandle, seen no handle, skipped ForceClose, and
 		// exited. Re-check so we don't block on Receive() with a dead client.
 		if s.clientDisconnected.Load() {
-			s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+			s.forceCloseOnClientDisconnect()
 			return &clientDisconnectedError{cause: context.Canceled}
 		}
 	}
@@ -1681,8 +1681,8 @@ func (s *Session) close(err error) {
 	}
 }
 
-func (s *Session) forceCloseHandleOnClientDisconnect(handle *link.AbortHandle) {
-	if handle.ForceClose() {
+func (s *Session) forceCloseOnClientDisconnect() {
+	if s.abortHandle.Load().ForceClose() {
 		s.recordBackendDestroyedOnClientDisconnect("force_close")
 	}
 }

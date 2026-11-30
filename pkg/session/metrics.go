@@ -27,6 +27,7 @@ const (
 	MetricQueries                 = "pg_proxy.messages.queries"
 	MetricQueryParseLatency       = pgproxy.MetricQueryParseLatency
 	MetricLoadSheddingRejected    = "pg_proxy.messages.load_shedding_rejected"
+	MetricObserverPanic           = "pg_proxy.session.observer_panic"
 )
 
 // MetricTags carries both the tags sent to DogStatsD and a stable lookup key.
@@ -228,7 +229,7 @@ func (s *Session) recordBackendDestroyed(path string) {
 }
 
 func (s *Session) recordObserverPanic(hook string) {
-	s.metrics.Count(observerPanicMetric, 1, newMetricTags(appendTags(s.obsVals.metricTags, "hook:"+hook)))
+	s.metrics.Count(MetricObserverPanic, 1, newMetricTags(appendTags(s.obsVals.metricTags, "hook:"+hook)))
 }
 
 func isFatalPostgresError(err error) bool {

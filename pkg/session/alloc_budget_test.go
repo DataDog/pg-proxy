@@ -98,14 +98,13 @@ func TestProtocolCycleObserverAllocationBudget(t *testing.T) {
 			budget, ok := protocolCycleAllocBudgets[pc.name]
 			require.True(t, ok)
 			h := newCycleHarness(t, false)
-			origAcquire := h.backend.acquire
 			metaBackend := &checkoutTestBackend{
+				namedBackend: h.backend,
 				meta: CheckoutMeta{
 					ClusterName:   "example-cluster",
 					EffectiveRole: "app_user",
 					Annotation:    "precomputed-route",
 				},
-				acquire: origAcquire,
 			}
 			client := h.newClient(func(cfg *Config) {
 				cfg.Backend = metaBackend

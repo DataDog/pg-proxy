@@ -16,8 +16,6 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/pool"
 )
 
-const observerPanicMetric = "pg_proxy.session.observer_panic"
-
 // CheckoutMeta describes the backend connection acquired for one checkout.
 // Passed by value to observers; it never exposes the link or raw connection.
 type CheckoutMeta struct {
@@ -81,35 +79,27 @@ func (NoopObserver) OnBackendMessage(pgproto3.BackendMessage)   {}
 func (NoopObserver) OnClientFlushSucceeded()                    {}
 func (NoopObserver) OnClosed()                                  {}
 
-type observerSlot struct {
-	observer Observer
-	active   bool
-}
-
-func initObserverSlots(observers []Observer) []observerSlot {
-	if len(observers) == 0 {
-		return nil
-	}
-	slots := make([]observerSlot, 0, len(observers))
+// initObservers drops nil entries, so an empty result means no observers. An
+// observer's entry is set to nil once it is disabled.
+func initObservers(observers []Observer) []Observer {
+	var active []Observer
 	for _, obs := range observers {
 		if obs != nil {
-			slots = append(slots, observerSlot{observer: obs, active: true})
+			active = append(active, obs)
 		}
 	}
-	return slots
+	return active
 }
 
-func (s *Session) disableObserverOnPanic(slot *observerSlot, hook string, recovered any) {
-	slot.active = false
+// reportObserverPanic counts and logs a panic recovered from obs, then passes it
+// to obs.OnPanic if obs is a PanicNotifier.
+func (s *Session) reportObserverPanic(obs Observer, hook string, recovered any) {
 	s.recordObserverPanic(hook)
 	pgproxy.Logger().Error("session observer panicked and was disabled",
-		"hook", hook, "observer", fmt.Sprintf("%T", slot.observer), "panic", recovered,
+		"hook", hook, "observer", fmt.Sprintf("%T", obs), "panic", recovered,
 		"stack", string(debug.Stack()), "session_id", s.pid)
-	if notifier, ok := slot.observer.(PanicNotifier); ok {
+	if notifier, ok := obs.(PanicNotifier); ok {
 		s.callObserverPanicNotifier(notifier, hook, recovered)
-	}
-	if hook != "closed" {
-		s.callObserverClosed(slot)
 	}
 }
 
@@ -125,61 +115,61 @@ func (s *Session) callObserverPanicNotifier(notifier PanicNotifier, hook string,
 }
 
 func (s *Session) notifyCheckout(meta CheckoutMeta) {
-	notifyObservers(s, "checkout", meta, Observer.OnCheckout)
+	s.notifyObservers("checkout", func(o Observer) { o.OnCheckout(meta) })
 }
 
 func (s *Session) notifyRelease() {
-	notifyObservers(s, "release", struct{}{}, func(o Observer, _ struct{}) { o.OnRelease() })
+	s.notifyObservers("release", Observer.OnRelease)
 }
 
 func (s *Session) notifyFrontendMessage(msg pgproto3.FrontendMessage) {
-	notifyObservers(s, "frontend_message", msg, Observer.OnFrontendMessage)
+	s.notifyObservers("frontend_message", func(o Observer) { o.OnFrontendMessage(msg) })
 }
 
 func (s *Session) notifyBackendMessage(msg pgproto3.BackendMessage) {
-	notifyObservers(s, "backend_message", msg, Observer.OnBackendMessage)
+	s.notifyObservers("backend_message", func(o Observer) { o.OnBackendMessage(msg) })
 }
 
 func (s *Session) notifyClientFlushSucceeded() {
-	notifyObservers(s, "client_flush_succeeded", struct{}{}, func(o Observer, _ struct{}) { o.OnClientFlushSucceeded() })
+	s.notifyObservers("client_flush_succeeded", Observer.OnClientFlushSucceeded)
 }
 
 // notifyObservers runs call for each active observer. A panic disables only
 // that observer, and hook names the callback in the panic metric and log.
-func notifyObservers[T any](s *Session, hook string, arg T, call func(Observer, T)) {
-	for i := range s.observers {
-		callObserver(s, &s.observers[i], hook, arg, call)
+func (s *Session) notifyObservers(hook string, call func(Observer)) {
+	for i, obs := range s.observers {
+		if obs != nil {
+			s.callObserver(i, obs, hook, call)
+		}
 	}
 }
 
-func callObserver[T any](s *Session, slot *observerSlot, hook string, arg T, call func(Observer, T)) {
-	if !slot.active {
-		return
-	}
+func (s *Session) callObserver(i int, obs Observer, hook string, call func(Observer)) {
 	defer func() {
 		if r := recover(); r != nil {
-			s.disableObserverOnPanic(slot, hook, r)
+			s.observers[i] = nil
+			s.reportObserverPanic(obs, hook, r)
+			s.callObserverClosed(obs)
 		}
 	}()
-	call(slot.observer, arg)
+	call(obs)
 }
 
 func (s *Session) notifyClosed() {
-	for i := range s.observers {
-		slot := &s.observers[i]
-		if !slot.active {
-			continue
+	for i, obs := range s.observers {
+		if obs != nil {
+			s.observers[i] = nil
+			s.callObserverClosed(obs)
 		}
-		slot.active = false
-		s.callObserverClosed(slot)
 	}
 }
 
-func (s *Session) callObserverClosed(slot *observerSlot) {
+// callObserverClosed calls OnClosed on an observer that is already disabled.
+func (s *Session) callObserverClosed(obs Observer) {
 	defer func() {
 		if r := recover(); r != nil {
-			s.disableObserverOnPanic(slot, "closed", r)
+			s.reportObserverPanic(obs, "closed", r)
 		}
 	}()
-	slot.observer.OnClosed()
+	obs.OnClosed()
 }
