@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/stretchr/testify/require"
@@ -141,6 +142,37 @@ func TestFailedTracerStartStopsOwnedTracer(t *testing.T) {
 	span.Finish()
 	require.NoError(t, shutdown())
 	require.False(t, metrics.closed)
+}
+
+func TestSampledModePreservesChildrenWithProgrammaticSpanRules(t *testing.T) {
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(agent.Close)
+	for key, value := range map[string]string{
+		"DD_TRACE_AGENT_URL": agent.URL, "DD_TRACE_AGENT_PROTOCOL_VERSION": "0.4",
+		"DD_TRACE_ENABLED": "true", "DD_TRACE_STARTUP_LOGS": "false",
+		"DD_REMOTE_CONFIGURATION_ENABLED": "false", "DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false",
+		"DD_APPSEC_ENABLED": "false", "DD_RUNTIME_METRICS_ENABLED": "false", "DD_RUNTIME_METRICS_V2_ENABLED": "false",
+		"DD_SPAN_SAMPLING_RULES": "", "DD_SPAN_SAMPLING_RULES_FILE": "", "OTEL_TRACES_EXPORTER": "",
+	} {
+		t.Setenv(key, value)
+	}
+	rules := tracer.SpanSamplingRules(tracer.Rule{NameGlob: "Forwarding to postgres", Rate: 1})
+	deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+		Dependencies:  pgproxy.Dependencies{Metrics: &ownedMetrics{}},
+		ChildSpanMode: proxydatadog.ChildSpansSampled,
+		TracerOptions: []tracer.StartOption{tracer.WithSamplingRules(rules)},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shutdown()) })
+
+	root, _ := deps.Tracer.StartRoot("query", "SELECT 1")
+	defer root.Finish(nil)
+	root.SetTag(ext.ManualDrop, true)
+	require.False(t, root.(pgproxy.SamplingReporter).Sampled())
+	require.True(t, root.(pgproxy.OperationMetricsReporter).KeepChildSpans())
 }
 
 func TestNativeMetricsAggregateDistributionSamples(t *testing.T) {

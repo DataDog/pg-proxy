@@ -53,6 +53,10 @@ in `shadow` mode before migrating any monitoring. Sampling individual spans with
 `shadow`. Use either mode when the trace may be promoted after phase recording
 begins. Throughput gains depend on the fraction of rejected local roots.
 
+Go embedders that supply `TracerOptions` with `sampled` get `shadow` behavior.
+PG Proxy creates every child span and sends the operation metrics so
+programmatically configured single-span rules can retain matching children.
+
 ## Propagation
 
 Without incoming context, each traced query or protocol batch gets a

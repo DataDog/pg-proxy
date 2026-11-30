@@ -29,6 +29,8 @@ type Options struct {
 	Dependencies  pgproxy.Dependencies
 	TracerOptions []tracer.StartOption
 	StatsdOptions []statsd.Option
+	// ChildSpanMode selects how query phases are observed. Sampled mode uses
+	// shadow behavior when callers supply TracerOptions.
 	ChildSpanMode ChildSpanMode
 	// LogWriter defaults to stderr. Ignored when Dependencies.LogHandler is set.
 	LogWriter io.Writer
@@ -46,6 +48,11 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 	deps := opts.Dependencies
 	if err := opts.ChildSpanMode.Validate(); err != nil {
 		return deps, nil, err
+	}
+	if opts.ChildSpanMode == ChildSpansSampled && len(opts.TracerOptions) > 0 {
+		// SDK options are opaque and may contain single-span sampling rules.
+		// Keep the spans so the SDK can apply those rules to rejected traces.
+		opts.ChildSpanMode = ChildSpansShadow
 	}
 	if opts.ChildSpanMode.enabled() && deps.Tracer != nil {
 		return deps, nil, errors.New("child span mode requires this helper to own the native tracer")
