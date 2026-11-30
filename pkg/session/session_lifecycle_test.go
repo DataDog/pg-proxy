@@ -595,17 +595,30 @@ func TestCloseDoesNotDoubleCountBackendDestroyedByClientMonitor(t *testing.T) {
 
 func TestFailedForceCloseDoesNotCountBackendDestroyed(t *testing.T) {
 	metrics := newLifecycleRecordingMetrics(t)
-	s := New(Config{
-		Context:    context.Background(),
-		Client:     &testClient{},
-		MetricTags: []string{"user:testuser", "database:testdatabase", "client_service_account:testclient"},
-	})
 	backendLink := &testLink{forceClose: func() bool { return false }}
+	s := New(Config{
+		Context:     context.Background(),
+		Client:      &testClient{},
+		InitialLink: backendLink,
+		MetricTags:  []string{"user:testuser", "database:testdatabase", "client_service_account:testclient"},
+	})
 	s.ForceCloseBackendOnClientDisconnect(backendLink)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:force_close")
 	assert.Empty(t, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{forceClose: 1})
+}
+
+// TestForceCloseSkipsReleasedLink: once the session releases a link, forcing it
+// closed is a no-op, even for a link that does not fence itself.
+func TestForceCloseSkipsReleasedLink(t *testing.T) {
+	backendLink := &testLink{forceClose: func() bool { return true }}
+	s := New(Config{Context: context.Background(), Client: &testClient{}, InitialLink: backendLink})
+	s.releaseCurrentLink(false)
+
+	s.ForceCloseBackendOnClientDisconnect(backendLink)
+
+	backendLink.assertCalls(t, testLinkCalls{release: 1})
 }
 
 // TestFatal57P03_SessionReceivesSwitchoverHint verifies the end-to-end FATAL path:

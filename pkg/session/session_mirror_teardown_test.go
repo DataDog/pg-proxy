@@ -254,6 +254,25 @@ func TestStartMirrorTap_RebuiltWorkerIsSeededWithConfirmedStmts(t *testing.T) {
 	require.Equal(t, proxyName, bind.PreparedStatement)
 }
 
+// TestMirroredCheckoutSendsReachTheShadow: a message the session sends on a
+// mirroring checkout reaches the shadow link, so a checkout path that stops
+// passing the tap to setLink fails here.
+func TestMirroredCheckoutSendsReachTheShadow(t *testing.T) {
+	shadowSent := make(chan pgproto3.FrontendMessage, 16)
+	shadow := &testLink{send: func(msg pgproto3.FrontendMessage, _ query.ReplyExpectation) { shadowSent <- msg }}
+	acquireShadow := func(context.Context, string, LinkRequest) (link.Link, error) { return shadow, nil }
+	s, _ := mirrorTestSession(t, mirror.NewBudget(1<<20), acquireShadow)
+	source := &testLink{}
+	s.backend = &checkoutTestBackend{acquire: func(context.Context, LinkRequest) (link.Link, error) { return source, nil }}
+
+	require.NoError(t, s.handleClientMessage(&pgproto3.Query{String: "select 1"}))
+
+	require.Positive(t, source.calls.send, "the source gets the query")
+	got, ok := receiveFrontendMsg(t, shadowSent).(*pgproto3.Query)
+	require.True(t, ok, "the shadow must get the query the source got")
+	require.Equal(t, "select 1", got.String)
+}
+
 // receiveFrontendMsg takes the next message the worker sent to the shadow, failing the
 // test rather than hanging when the worker sent nothing.
 func receiveFrontendMsg(t *testing.T, sent <-chan pgproto3.FrontendMessage) pgproto3.FrontendMessage {

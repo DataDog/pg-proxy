@@ -591,6 +591,8 @@ func (s *Session) PreparedStatements() prepared.PreparedStatementState {
 func (s *Session) DiscardUntilSync() bool  { return s.discardUntilSync }
 func (s *Session) Backend() Backend        { return s.backend }
 func (s *Session) PendingBackend() Backend { return s.pendingRemaps().backend }
+
+// ReadStates takes no lock. Call it on the session goroutine.
 func (s *Session) ReadStates() []ReadStateConfig {
 	return readStatesToConfig(s.currentReadStates())
 }
@@ -627,8 +629,18 @@ func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping
 func (s *Session) RecordNewPreparedStatement(action actions.ClientMessageAction) (bool, error) {
 	return s.handleRecordNewPreparedStmt(action)
 }
+
+// ForceCloseBackendOnClientDisconnect force-closes backendLink as the client
+// monitor does after a disconnect. It acts only on the held link, through the
+// session's AbortHandle, so it never reaches a link the session has released.
+// Call it on the session goroutine.
+//
+// Deprecated: the client monitor force-closes the held link itself.
 func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
-	s.forceCloseHandleOnClientDisconnect(link.AbortHandleFor(backendLink))
+	if backendLink == nil || backendLink != s.link.bare() {
+		return
+	}
+	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
 }
 
 // setLink publishes backendLink, or clears the held link when it is nil. A

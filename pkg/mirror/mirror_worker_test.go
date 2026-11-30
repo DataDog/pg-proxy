@@ -948,3 +948,27 @@ func TestMirrorWorker_MarksShadowLinkBeforeRelease(t *testing.T) {
 		t.Errorf("second batch: marks=%b, want none", f.links[1].marks)
 	}
 }
+
+// TestMirrorWorker_ReleaseFencesForceClose: once the worker releases a shadow
+// link, a ForceClose through its handle, such as a drain timer that fires late,
+// does not reach it, even for a link that does not fence itself.
+func TestMirrorWorker_ReleaseFencesForceClose(t *testing.T) {
+	shadow := &fakeShadowLink{}
+	w := newMirrorWorker(newMirrorQueue(queueCapRoomy, nil), func() (link.Link, error) { return shadow, nil }, nil, nil)
+	if _, err := w.acquireLink(); err != nil {
+		t.Fatalf("acquireLink: %v", err)
+	}
+	_, abort := w.getLink()
+
+	w.releaseLink(0)
+
+	if abort.ForceClose() {
+		t.Error("ForceClose after release reported closing a live connection")
+	}
+	if shadow.forceCloses != 0 {
+		t.Errorf("ForceClose reached the released link %d times", shadow.forceCloses)
+	}
+	if shadow.releases != 1 {
+		t.Errorf("releases = %d, want 1", shadow.releases)
+	}
+}
