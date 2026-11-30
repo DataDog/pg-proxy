@@ -209,7 +209,6 @@ func (s *Session) recordDrained() {
 
 func (s *Session) recordCloseError(err error) {
 	message := fmt.Sprintf("Closing session with err: %v. user: %s, database: %s, service_account: %s", err, s.user, s.database, s.service)
-	// Keys match the close_errors metric tags so logs and metrics line up.
 	attrs := []any{"user", s.user, "database", s.database, "client_service_account", s.service}
 	tags := s.obsVals.metricTags
 	if isFatalPostgresError(err) {
