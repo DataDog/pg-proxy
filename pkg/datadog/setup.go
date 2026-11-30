@@ -33,7 +33,8 @@ type Options struct {
 	// single-span rules here to enable the sampled-mode startup warning.
 	SamplingRules []tracer.SamplingRule
 	StatsdOptions []statsd.Option
-	// ChildSpanMode selects how query phases are observed.
+	// ChildSpanMode defaults to sampled when Start owns the tracer and metrics
+	// are enabled. Set ChildSpansFull to create every child span.
 	ChildSpanMode ChildSpanMode
 	// LogWriter defaults to stderr. Ignored when Dependencies.LogHandler is set.
 	LogWriter io.Writer
@@ -52,14 +53,21 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 	if err := opts.ChildSpanMode.Validate(); err != nil {
 		return deps, nil, err
 	}
-	sampled := opts.ChildSpanMode == ChildSpansSampled
-	if sampled && deps.Tracer != nil {
+	ownsTracer := deps.Tracer == nil
+	metricsEnabled := true
+	switch deps.Metrics.(type) {
+	case pgproxy.NoopMetrics, *pgproxy.NoopMetrics:
+		metricsEnabled = false
+	}
+	sampled := opts.ChildSpanMode == ChildSpansSampled ||
+		(opts.ChildSpanMode == "" && ownsTracer && metricsEnabled)
+	if sampled && !ownsTracer {
 		return deps, nil, errors.New("sampled child spans require this helper to own the native tracer")
 	}
-	if _, noMetrics := deps.Metrics.(pgproxy.NoopMetrics); sampled && noMetrics {
+	if sampled && !metricsEnabled {
 		return deps, nil, errors.New("sampled child spans require a metrics client")
 	}
-	if deps.Tracer == nil {
+	if ownsTracer {
 		if err := ValidateTracingEnvironment(); err != nil {
 			return deps, nil, err
 		}
@@ -126,7 +134,6 @@ func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
 		}
 		deps.Metrics = client
 	}
-	ownsTracer := deps.Tracer == nil
 	if ownsTracer {
 		options := []tracer.StartOption{tracer.WithService(service)}
 		// dd-trace-go expects host:port here, while the public StatsD client

@@ -24,12 +24,13 @@ The OpenTelemetry adapter marks the incoming request span as `SERVER` and its pr
 
 ## Child spans and operation metrics
 
-With `-telemetry datadog`, the pg-proxy binary defaults to `-child-span-mode full`.
+With `-telemetry datadog`, the pg-proxy binary defaults to `sampled`. To create
+every child span, pass `-child-span-mode full`.
 
 | Mode | Behavior |
 | --- | --- |
-| `full` (default) | Creates every child span, including children of rejected traces that Datadog APM can use to compute statistics. |
-| `sampled` (experimental) | Sends DogStatsD operation metrics and skips children on proxy-local roots with a rejected sampling decision. Roots with propagated context, kept roots and undecided roots retain their children. Requires `-telemetry datadog`. |
+| `sampled` (default) | Sends DogStatsD operation metrics and skips children on proxy-local roots with a rejected sampling decision. Roots with propagated context, kept roots and undecided roots retain their children. Requires `-telemetry datadog`. |
+| `full` | Creates every child span, including children of rejected traces that Datadog APM can use to compute statistics. |
 
 The direct metrics are `datadog.pg_proxy.trace_operations.hits`,
 `datadog.pg_proxy.trace_operations.errors`, and
@@ -54,6 +55,10 @@ PG Proxy logs a startup warning in `sampled` mode when
 `DD_SPAN_SAMPLING_RULES` or `DD_SPAN_SAMPLING_RULES_FILE` is set. Use `full`
 mode to apply single-span rules to every child span. In `sampled` mode, rules
 can apply only to spans that PG Proxy creates.
+
+For Go embedders, `datadog.Start` defaults to `sampled` when it owns the tracer
+and metrics are enabled. Set `datadog.Options.ChildSpanMode` to
+`datadog.ChildSpansFull` to create every child span.
 
 Go embedders can set `datadog.Options.SamplingRules` to the result of
 `tracer.SpanSamplingRules(...)` for the same startup warning. The SDK's raw

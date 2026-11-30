@@ -177,17 +177,20 @@ func TestSingleSpanSamplingWarning(t *testing.T) {
 	spanRules := tracer.SpanSamplingRules(tracer.Rule{NameGlob: childOperation, Rate: 1})
 	traceRules := tracer.TraceSamplingRules(tracer.Rule{Rate: 1})
 	for _, tc := range []struct {
-		name  string
-		mode  proxydatadog.ChildSpanMode
-		env   map[string]string
-		rules []tracer.SamplingRule
-		warn  bool
+		name        string
+		mode        proxydatadog.ChildSpanMode
+		env         map[string]string
+		rules       []tracer.SamplingRule
+		metrics     pgproxy.MetricsClient
+		wantSampled bool
+		warn        bool
 	}{
-		{name: "sampled with inline rule", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES": ruleJSON}, warn: true},
-		{name: "sampled with rule file", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES_FILE": rulesFile}, warn: true},
-		{name: "sampled with Go span rules", mode: proxydatadog.ChildSpansSampled, rules: spanRules, warn: true},
-		{name: "sampled with Go trace rules", mode: proxydatadog.ChildSpansSampled, rules: traceRules},
-		{name: "sampled with unrelated tracer options", mode: proxydatadog.ChildSpansSampled},
+		{name: "default with inline rule", env: map[string]string{"DD_SPAN_SAMPLING_RULES": ruleJSON}, wantSampled: true, warn: true},
+		{name: "default without metrics", metrics: &pgproxy.NoopMetrics{}, rules: spanRules},
+		{name: "sampled with rule file", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES_FILE": rulesFile}, wantSampled: true, warn: true},
+		{name: "sampled with Go span rules", mode: proxydatadog.ChildSpansSampled, rules: spanRules, wantSampled: true, warn: true},
+		{name: "sampled with Go trace rules", mode: proxydatadog.ChildSpansSampled, rules: traceRules, wantSampled: true},
+		{name: "sampled with unrelated tracer options", mode: proxydatadog.ChildSpansSampled, wantSampled: true},
 		{name: "full with Go span rules", mode: proxydatadog.ChildSpansFull, rules: spanRules},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,8 +199,12 @@ func TestSingleSpanSamplingWarning(t *testing.T) {
 			}
 			var logs bytes.Buffer
 			sampledChildSent.Store(false)
+			metrics := tc.metrics
+			if metrics == nil {
+				metrics = &ownedMetrics{}
+			}
 			deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
-				Dependencies:  pgproxy.Dependencies{Metrics: &ownedMetrics{}},
+				Dependencies:  pgproxy.Dependencies{Metrics: metrics},
 				ChildSpanMode: tc.mode,
 				TracerOptions: []tracer.StartOption{tracer.WithService("app")},
 				SamplingRules: tc.rules,
@@ -218,16 +225,16 @@ func TestSingleSpanSamplingWarning(t *testing.T) {
 			root.SetTag(ext.ManualDrop, true)
 			require.False(t, root.(pgproxy.SamplingReporter).Sampled())
 			reporter, recordsOperations := root.(pgproxy.OperationMetricsReporter)
-			require.Equal(t, tc.mode == proxydatadog.ChildSpansSampled, recordsOperations)
+			require.Equal(t, tc.wantSampled, recordsOperations)
 			if recordsOperations {
 				require.False(t, reporter.KeepChildSpans())
 			}
-			if tc.mode == proxydatadog.ChildSpansFull {
+			if !tc.wantSampled {
 				root.StartChild(childOperation).Finish(nil)
 			}
 			root.Finish(nil)
 			require.NoError(t, shutdown())
-			require.Equal(t, tc.mode == proxydatadog.ChildSpansFull, sampledChildSent.Load())
+			require.Equal(t, !tc.wantSampled, sampledChildSent.Load())
 		})
 	}
 }
@@ -298,7 +305,6 @@ func TestOperationMetricsFlushBeforeDefaultInterval(t *testing.T) {
 	t.Setenv("DD_DOGSTATSD_URL", "udp://"+agent.LocalAddr().String())
 
 	deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
-		ChildSpanMode: proxydatadog.ChildSpansSampled,
 		LogWriter:     io.Discard,
 		StatsdOptions: []statsd.Option{statsd.WithoutTelemetry()},
 	})
