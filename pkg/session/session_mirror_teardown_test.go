@@ -65,25 +65,25 @@ func mirrorTestSession(t *testing.T, budget *mirror.Budget, acquireShadow func(c
 func TestStartMirrorTap_RebuildsOnReEnable(t *testing.T) {
 	s, enabled := mirrorTestSession(t, mirror.NewBudget(1<<20), nil)
 
-	require.NotNil(t, s.startMirrorTap())
+	require.NotNil(t, s.startMirrorTap(&testLink{}))
 	firstQueue, firstWorker := s.mirror, s.mirrorWorker
 	require.NotNil(t, firstQueue)
 	require.NotNil(t, firstWorker)
 
 	enabled.Store(false)
-	require.Nil(t, s.startMirrorTap(), "a disabled session must not create a mirror tap")
+	require.Nil(t, s.startMirrorTap(&testLink{}), "a disabled session must not create a mirror tap")
 	require.Nil(t, s.mirror, "the queue must be torn down when mirroring is disabled")
 	require.Nil(t, s.mirrorWorker, "the worker must be torn down when mirroring is disabled")
 
 	// The disable branch runs on every transaction while mirroring is off, so repeated
 	// teardowns must not double-close the queue.
 	for range 2 {
-		require.Nil(t, s.startMirrorTap())
+		require.Nil(t, s.startMirrorTap(&testLink{}))
 		require.Nil(t, s.mirror)
 	}
 
 	enabled.Store(true)
-	require.NotNil(t, s.startMirrorTap())
+	require.NotNil(t, s.startMirrorTap(&testLink{}))
 	require.NotNil(t, s.mirror)
 	require.NotNil(t, s.mirrorWorker)
 	require.NotSame(t, firstQueue, s.mirror, "re-enabling must build a fresh queue")
@@ -118,9 +118,9 @@ func TestStartMirrorTap_ReleasesBudgetOnDisable(t *testing.T) {
 	s, enabled := mirrorTestSession(t, budget, acquireShadow)
 	t.Cleanup(releaseWorker)
 
-	tap := s.startMirrorTap()
+	tap := s.startMirrorTap(&testLink{})
 	for range queuedMessages {
-		tap.OnSend(&pgproto3.Query{String: payload}, query.QueryReply)
+		tap.Send(&pgproto3.Query{String: payload}, query.QueryReply)
 	}
 	select {
 	case <-acquireStarted: // the worker holds the first message in flight and is stuck acquiring
@@ -130,7 +130,7 @@ func TestStartMirrorTap_ReleasesBudgetOnDisable(t *testing.T) {
 	require.Positive(t, budget.UsedBytes())
 
 	enabled.Store(false)
-	require.Nil(t, s.startMirrorTap())
+	require.Nil(t, s.startMirrorTap(&testLink{}))
 	require.LessOrEqual(t, budget.UsedBytes(), inFlightCost,
 		"disabling must return the undrained tail at once, leaving only what the worker holds")
 
@@ -147,7 +147,7 @@ func oneSendCost(t *testing.T, payload string) int64 {
 	budget := mirror.NewBudget(1 << 20)
 	q := mirror.NewQueue(1<<20, budget)
 	t.Cleanup(q.Close)
-	mirror.NewTap(q, nil).OnSend(&pgproto3.Query{String: payload}, query.QueryReply)
+	mirror.NewTap(&testLink{}, q, nil).Send(&pgproto3.Query{String: payload}, query.QueryReply)
 	used := budget.UsedBytes()
 	require.Positive(t, used, "a Send must reserve something, or the measurement is meaningless")
 	return used
@@ -158,7 +158,7 @@ func oneSendCost(t *testing.T, payload string) int64 {
 func TestStartMirrorTap_NoPolicyIsNoOp(t *testing.T) {
 	s := New(Config{Context: context.Background(), Client: &testClient{}})
 
-	require.Nil(t, s.startMirrorTap())
+	require.Nil(t, s.startMirrorTap(&testLink{}))
 	require.Nil(t, s.mirror)
 	require.Nil(t, s.mirrorWorker)
 }
@@ -190,9 +190,9 @@ func TestStartMirrorTap_DisableDoesNotWaitOnWedgedShadow(t *testing.T) {
 	// last-in-first-out, and a Stop against a still-wedged fake would wait out both timeouts.
 	t.Cleanup(unblockShadow)
 
-	tap := s.startMirrorTap()
-	tap.OnSend(&pgproto3.Query{String: "select 1"}, query.QueryReply)
-	tap.OnFlushSucceeded() // the flush sentinel is what sends the worker into the shadow read
+	tap := s.startMirrorTap(&testLink{})
+	tap.Send(&pgproto3.Query{String: "select 1"}, query.QueryReply)
+	require.NoError(t, tap.Flush()) // the flush sentinel is what sends the worker into the shadow read
 	select {
 	case <-receiveStarted:
 	case <-time.After(5 * time.Second):
@@ -201,7 +201,7 @@ func TestStartMirrorTap_DisableDoesNotWaitOnWedgedShadow(t *testing.T) {
 
 	enabled.Store(false)
 	start := time.Now()
-	require.Nil(t, s.startMirrorTap(), "a disabled session must not return a mirror tap")
+	require.Nil(t, s.startMirrorTap(&testLink{}), "a disabled session must not return a mirror tap")
 	require.Less(t, time.Since(start), mirror.TeardownDrainTimeout,
 		"teardown must not hold the client path while the shadow is wedged")
 
@@ -229,19 +229,19 @@ func TestStartMirrorTap_RebuiltWorkerIsSeededWithConfirmedStmts(t *testing.T) {
 	s, enabled := mirrorTestSession(t, mirror.NewBudget(1<<20), acquireShadow)
 	require.NoError(t, s.pStmtState.AddConfirmedNamedStmt(stmt), "the source connection holds the statement before mirroring is toggled")
 
-	require.NotNil(t, s.startMirrorTap())
+	require.NotNil(t, s.startMirrorTap(&testLink{}))
 	enabled.Store(false)
-	require.Nil(t, s.startMirrorTap())
+	require.Nil(t, s.startMirrorTap(&testLink{}))
 	require.Nil(t, s.mirrorWorker, "disabling must tear the worker, and its catalog, down")
 
 	enabled.Store(true)
-	tap := s.startMirrorTap()
+	tap := s.startMirrorTap(&testLink{})
 	require.NotNil(t, s.mirrorWorker, "re-enabling must build a fresh worker")
 
 	// The client prepared before the toggle, so it now sends Bind alone: nothing on this
 	// batch tells the worker what proxyName means except the seed.
-	tap.OnSend(&pgproto3.Bind{PreparedStatement: proxyName}, query.BindReply)
-	tap.OnFlushSucceeded()
+	tap.Send(&pgproto3.Bind{PreparedStatement: proxyName}, query.BindReply)
+	require.NoError(t, tap.Flush())
 
 	parse, ok := receiveFrontendMsg(t, shadowSent).(*pgproto3.Parse)
 	require.True(t, ok, "the rebuilt worker must inject the Parse before the Bind, or the shadow answers 26000")

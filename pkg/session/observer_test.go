@@ -248,7 +248,7 @@ func TestObserverCanCallAllSessionGettersWithoutDeadlock(t *testing.T) {
 		defer close(done)
 		runConcurrently(
 			func() {
-				s.setLink(&testLink{})
+				s.setLink(&testLink{}, nil)
 				s.notifyCheckout(CheckoutMeta{ClusterName: "c1"})
 				s.notifyFrontendMessage(&pgproto3.Query{String: "select 1"})
 				s.notifyBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'})
@@ -300,7 +300,7 @@ func TestCancelAndDisconnectDoNotBlockOnReleaseIO(t *testing.T) {
 	}
 	probe := &fakeProbe{}
 	s := newMonitorTestSession(true, probe)
-	s.setLink(backendLink)
+	s.setLink(backendLink, nil)
 
 	releaseDone := make(chan struct{})
 	go func() {
@@ -361,7 +361,7 @@ func TestWrapperEmbeddingSessionLinkPreservesCancelAndForceClose(t *testing.T) {
 		SessionLink: link.NewFrontendLink(nil),
 	}
 	s := newMonitorTestSession(true, &fakeProbe{})
-	s.setLink(wrapper)
+	s.setLink(wrapper, nil)
 
 	require.NoError(t, s.Cancel())
 	assert.Equal(t, 1, wrapper.cancelCalls, "Session.Cancel must invoke wrapper's Cancel override")

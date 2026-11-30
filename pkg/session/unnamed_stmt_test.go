@@ -63,9 +63,9 @@ func TestDiscardedReparseIsSentAgain(t *testing.T) {
 	s := &Session{
 		pStmtState:  prepared.CreateProxyPreparedStmtsState(nil),
 		unnamedStmt: prepared.CreatePreparedStatement("", "", "SELECT 1", nil),
-		link: &testLink{send: func(msg pgproto3.FrontendMessage, _ query.ReplyExpectation) {
+		link: newCheckout(&testLink{send: func(msg pgproto3.FrontendMessage, _ query.ReplyExpectation) {
 			sent = append(sent, msg)
-		}},
+		}}, nil),
 	}
 	bind := actions.ClientMessageAction{ProxyMsgToPg: &pgproto3.Bind{}, EnsureUnnamedPreparedStmt: true}
 
@@ -118,7 +118,7 @@ func TestSessionMarksWhileMirroring(t *testing.T) {
 	t.Cleanup(q.Close)
 	backendLink := &testLink{send: func(pgproto3.FrontendMessage, query.ReplyExpectation) {}}
 	s := New(Config{Context: context.Background(), Client: &testClient{}, InitialLink: backendLink})
-	s.mirrorTap = mirror.NewTap(q, nil)
+	s.setLink(backendLink, mirror.NewTap(backendLink, q, nil))
 
 	require.NoError(t, s.handleClientMessage(&pgproto3.Query{String: "SET search_path = app"}))
 	assert.Equal(t, link.MarkClientSQL, backendLink.marks)

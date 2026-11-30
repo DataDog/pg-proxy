@@ -120,7 +120,7 @@ type checkoutMonitor interface {
 // When disconnection is detected, the monitor:
 //  1. Sets s.clientDisconnected to true
 //  2. Cancels the returned context (aborts pending AcquireConnection)
-//  3. Calls s.link.ForceClose() if a link exists (unblocks pending Receive)
+//  3. Force-closes the held link through its AbortHandle (unblocks pending Receive)
 //
 // Config.ClientDisconnectTimer selects the implementation: a goroutine for each
 // checkout (clientMonitor) or one timer for the session (timerMonitor).
