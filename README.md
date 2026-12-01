@@ -22,7 +22,7 @@ Platform team built it and runs it in production.
 ## Features
 
 - [**Transaction pooling.**](docs/site/src/content/docs/explanation/pooling.md) Keep many more client sessions open than backend connections.
-- [**Prepared statements.**](docs/site/src/content/docs/explanation/prepared-statements.md) Named prepared statements keep working when transactions run on different backend connections.
+- [**Prepared statements.**](docs/site/src/content/docs/explanation/prepared-statements.md) Named prepared statements keep working when transactions run on different backend connections. Distinct names for identical SQL remain independent, including in pipelined Parse messages.
 - [**Read routing.**](docs/site/src/content/docs/explanation/read-routing.md) Map client-facing database names to clusters, and send eligible reads to replicas.
 - [**Session limits.**](docs/site/src/content/docs/how-to/set-pool-limits.md) Cap client sessions separately from backend connections. Applications that embed the library can also add load shedding.
 - [**Traffic mirroring.**](docs/site/src/content/docs/explanation/traffic-mirroring.md) Replay live traffic against a separate database without slowing clients. Go library only.
