@@ -509,9 +509,10 @@ func TestReadClustersRemappingToEmptyRoutesReadsToDefault(t *testing.T) {
 	assert.Nil(t, s.pending.Load(), "pending update should be cleared after applying")
 }
 
-// TestStateRemapDuringHeldLink verifies that handleStateRemapping guards link
-// teardown under s.linkMu so the client monitor goroutine cannot race with the
-// session goroutine. This test requires -race to catch violations.
+// TestStateRemapDuringHeldLink verifies that handleStateRemapping fences link
+// teardown through the link's AbortHandle so the client monitor goroutine
+// cannot race with the session goroutine. This test requires -race to catch
+// violations.
 func TestStateRemapDuringHeldLink(t *testing.T) {
 	forEachDisconnectMonitor(t, testStateRemapDuringHeldLink)
 }

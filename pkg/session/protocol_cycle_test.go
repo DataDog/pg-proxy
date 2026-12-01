@@ -281,7 +281,7 @@ func (c *cycleClient) run(script cycleScript) error {
 	switch {
 	case c.h.postgres.err != nil:
 		return c.h.postgres.err // the session logs a failed release instead of returning it
-	case c.session.link != nil:
+	case c.session.link.held():
 		return errors.New("cycle ended with the link still checked out")
 	case len(c.conn.in) > 0 || len(c.h.postgres.in) > 0:
 		return errors.New("cycle left scripted bytes unread")

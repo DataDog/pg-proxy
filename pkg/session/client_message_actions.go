@@ -42,6 +42,7 @@ func (s *Session) DecideClientMessageAction(msg pgproto3.FrontendMessage) (Clien
 			if s.hooks.FrontendMessage != nil {
 				s.hooks.FrontendMessage(msg)
 			}
+			s.notifyFrontendMessage(msg)
 		},
 		QueryObserved: func(_ string, _ actions.PGQueryProtocolType) {
 			s.recordQueryObserved()
@@ -66,7 +67,7 @@ func (s *Session) DecideClientMessageAction(msg pgproto3.FrontendMessage) (Clien
 func (s *Session) actionState() actions.State {
 	return actions.State{
 		DiscardUntilSync:         s.discardUntilSync,
-		HasLink:                  s.link != nil,
+		HasLink:                  s.link.held(),
 		DynamicRoutingEnabled:    s.dynamicRoutingEnabled,
 		AutoPreparedStmtsEnabled: s.autoPreparedStatementsEnabled(),
 		PreparedStatements:       s.pStmtState,

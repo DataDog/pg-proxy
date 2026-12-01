@@ -107,9 +107,7 @@ func TestFlushPostgresReplySizes(t *testing.T) {
 				for round := range 3 {
 					clientConn.written, clientConn.writeLens = nil, nil
 					backendLink, _ := reusableReplyLink(test.reply)
-					s.linkMu.Lock()
-					s.setLink(backendLink)
-					s.linkMu.Unlock()
+					s.setLink(backendLink, nil)
 
 					_, err := s.flushPostgres()
 					require.NoError(t, err, "round %d", round)
@@ -231,9 +229,7 @@ func TestFlushPostgresConcurrentSessionsKeepTheirOwnBytes(t *testing.T) {
 				r := replies[round%len(replies)]
 				clientConn.written, clientConn.writeLens = nil, nil
 				backendLink, _ := reusableReplyLink(r.reply)
-				s.linkMu.Lock()
-				s.setLink(backendLink)
-				s.linkMu.Unlock()
+				s.setLink(backendLink, nil)
 				if _, err := s.flushPostgres(); err != nil {
 					errs <- err
 					return
@@ -264,7 +260,7 @@ func allocsPerReply(t *testing.T, reply []pgproto3.BackendMessage, pool bool) fl
 	s := New(Config{Client: &testClient{}, ClientConn: discardConn{}, PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: pool})
 	forward := func() {
 		rewind()
-		s.setLink(backendLink)
+		s.setLink(backendLink, nil)
 		if _, err := s.flushPostgres(); err != nil {
 			t.Fatal(err)
 		}
@@ -306,7 +302,7 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					rewind()
-					s.setLink(backendLink)
+					s.setLink(backendLink, nil)
 					if _, err := s.flushPostgres(); err != nil {
 						b.Fatal(err)
 					}
