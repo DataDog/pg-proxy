@@ -53,7 +53,7 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 | `SessionExtensions` | Optional hooks and link decoration for each authenticated session. |
 | `RandomInt` | Random-number function used by routing. |
 | `Mirroring` | Session traffic-mirroring integration. |
-| `Metrics` | Optional session metric implementation; otherwise sessions use the global metric client. |
+| `Metrics` | Optional session metric sink. The default uses the global metric client. A sink can implement `session.MessageMetricsBinder` to reuse per-message counter and latency handles. |
 | `EnableTraceParameters` | Set to `true` to capture raw bind values in sampled Datadog and OTel query traces. Defaults to `false`; SQL text is unaffected. Also available in `session.Config`. |
 
 `topology.DefaultPostgresMessageBufferSize` is `10_240`. The library does not apply it for you: with `PostgresMessageBufferSize` left at `0`, the session flushes to the client after every reply message. Set it to `topology.DefaultPostgresMessageBufferSize` unless you have a reason not to. The `pg-proxy` binary uses the default unless `proxy.postgres_msg_buffer_size` (JSON: `postgresMsgBufferSize`) is set to a positive value. Negative values fail at startup.

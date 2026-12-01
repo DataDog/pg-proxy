@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/actions"
 	"github.com/DataDog/pg-proxy/pkg/classifier"
+	"github.com/DataDog/pg-proxy/pkg/link"
 )
 
 type metricCall struct {
@@ -141,4 +143,83 @@ func TestSessionMetricTagCaches(t *testing.T) {
 
 	baseTags[0] = "mutated"
 	require.Equal(t, []string{"user:foo", "database:bar"}, s.obsVals.baseMetricTags().Tags())
+}
+
+type recordingMessageMetrics struct {
+	recordingSessionMetrics
+	bindings        []string
+	boundCounts     []metricCall
+	boundLatencies  []metricCall
+	incomplete      bool
+	unexpectedCalls int
+}
+
+func (m *recordingMessageMetrics) BindMessageMetrics(tags MetricTags) MessageMetricHandles {
+	m.bindings = append(m.bindings, tags.Key())
+	if m.incomplete {
+		return MessageMetricHandles{Increment: func() { m.unexpectedCalls++ }}
+	}
+	return MessageMetricHandles{
+		Increment: func() {
+			m.boundCounts = append(m.boundCounts, metricCall{name: MetricMessages, value: 1, tags: tags.Tags()})
+		},
+		ObserveLatency: func(micros float64) {
+			m.boundLatencies = append(m.boundLatencies, metricCall{name: MetricMessageLatency, value: micros, tags: tags.Tags()})
+		},
+	}
+}
+
+func TestBoundMessageMetricsReuseAndRefresh(t *testing.T) {
+	sink := &recordingMessageMetrics{}
+	h := newCycleHarness(t, false)
+	client := h.newClient(func(cfg *Config) { cfg.Metrics = sink })
+	script := h.script(t, []pgproto3.FrontendMessage{&pgproto3.Query{String: cycleSimpleSQL}},
+		append(cycleRowReplies(), cycleReadyForQuery()))
+	require.NoError(t, client.run(script))
+	require.NoError(t, client.run(script))
+
+	client.session.obsVals.setMetricTags([]string{"database:other"})
+	require.NoError(t, client.run(script))
+
+	require.Equal(t, []string{"database:app_db,message:query", "database:other,message:query"}, sink.bindings)
+	require.Len(t, sink.boundCounts, 3)
+	require.Len(t, sink.boundLatencies, 3)
+	for i, count := range sink.boundCounts {
+		require.EqualValues(t, 1, count.value)
+		require.Equal(t, count.tags, sink.boundLatencies[i].tags)
+		require.GreaterOrEqual(t, sink.boundLatencies[i].value, 0.0)
+	}
+
+	h.backend.acquire = func(context.Context, LinkRequest) (link.Link, error) { return nil, assert.AnError }
+	require.ErrorIs(t, client.run(script), assert.AnError)
+	require.Len(t, sink.boundCounts, 4)
+	require.Len(t, sink.boundLatencies, 3)
+}
+
+func TestIncompleteBoundMessageMetricsUseFallback(t *testing.T) {
+	sink := &recordingMessageMetrics{incomplete: true}
+	h := newCycleHarness(t, false)
+	client := h.newClient(func(cfg *Config) { cfg.Metrics = sink })
+	script := h.script(t, []pgproto3.FrontendMessage{&pgproto3.Query{String: cycleSimpleSQL}},
+		append(cycleRowReplies(), cycleReadyForQuery()))
+	require.NoError(t, client.run(script))
+	require.NoError(t, client.run(script))
+
+	require.Equal(t, []string{"database:app_db,message:query"}, sink.bindings)
+	require.Zero(t, sink.unexpectedCalls)
+	var messages, latencies int
+	for _, count := range sink.counts {
+		if count.name == MetricMessages {
+			require.Equal(t, []string{"database:app_db", "message:query"}, count.tags)
+			messages += int(count.value)
+		}
+	}
+	for _, sample := range sink.distributions {
+		if sample.name == MetricMessageLatency {
+			require.Equal(t, []string{"database:app_db", "message:query"}, sample.tags)
+			latencies++
+		}
+	}
+	require.Equal(t, 2, messages)
+	require.Equal(t, 2, latencies)
 }
