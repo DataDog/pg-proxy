@@ -223,6 +223,43 @@ func TestMirrorWorker_ReplaysBatchAndDropsReplies(t *testing.T) {
 	}
 }
 
+func TestMirrorWorker_TransactionErrorRetainsLink(t *testing.T) {
+	q := newMirrorQueue(queueCapRoomy, nil)
+	for range 2 {
+		q.tryEnqueue(mirrorItem{typ: mirrorTransactionError, msg: &pgproto3.Parse{Name: "internal_error", Query: "!"}, expectation: query.ParseReply, size: 10})
+		q.enqueueSentinel(mirrorItem{typ: mirrorFlush, size: mirrorItemOverhead})
+		q.tryEnqueue(mirrorItem{typ: mirrorMsg, msg: &pgproto3.Sync{}, expectation: query.SyncReply, size: mirrorItemOverhead})
+		q.enqueueSentinel(mirrorItem{typ: mirrorFlush, size: mirrorItemOverhead})
+	}
+	for _, sql := range []string{"ROLLBACK TO SAVEPOINT before_error", "COMMIT"} {
+		q.tryEnqueue(mirrorItem{typ: mirrorMsg, msg: &pgproto3.Query{String: sql}, expectation: query.QueryReply, size: 10})
+		q.enqueueSentinel(mirrorItem{typ: mirrorFlush, size: mirrorItemOverhead})
+	}
+	q.enqueueSentinel(mirrorItem{typ: mirrorRelease, size: mirrorItemOverhead})
+	f := newLinkFactory(func(l *fakeShadowLink) {
+		l.replies = []pgproto3.BackendMessage{
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601"}, &pgproto3.ReadyForQuery{TxStatus: 'E'},
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601"}, &pgproto3.ReadyForQuery{TxStatus: 'E'},
+			&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")}, &pgproto3.ReadyForQuery{TxStatus: 'T'},
+			&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")}, &pgproto3.ReadyForQuery{TxStatus: 'I'},
+		}
+	})
+	drainClosed(q, f.acquire)
+	if len(f.links) != 1 {
+		t.Fatalf("acquired %d links, want 1 for the recoverable transaction", len(f.links))
+	}
+	l := f.links[0]
+	if len(l.stmts) != 0 {
+		t.Errorf("deliberate failures claimed nonexistent statements: %v", l.stmts)
+	}
+	if len(l.sent) != 6 || len(l.replies) != 0 || len(l.expectations) != 0 {
+		t.Errorf("recovery was not replayed completely: sent=%d replies=%d expectations=%d", len(l.sent), len(l.replies), len(l.expectations))
+	}
+	if l.forceCloses != 0 || l.releases != 1 {
+		t.Errorf("forceCloses=%d releases=%d, want 0/1 after successful savepoint recovery", l.forceCloses, l.releases)
+	}
+}
+
 func TestMirrorWorker_SeparateBatchesReacquire(t *testing.T) {
 	q := newMirrorQueue(queueCapRoomy, nil)
 	// Two batches, each ending in release.

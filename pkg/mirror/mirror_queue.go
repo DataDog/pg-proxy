@@ -41,10 +41,11 @@ const (
 type mirrorItemType uint8
 
 const (
-	mirrorMsg     mirrorItemType = iota // a cloned frontend message to replay
-	mirrorFlush                         // the source flushed here; worker flushes + drains replies
-	mirrorRelease                       // the source released its link; worker returns its shadow link
-	mirrorPoison                        // a message in this batch was dropped; worker skips the rest
+	mirrorMsg              mirrorItemType = iota // a cloned frontend message to replay
+	mirrorFlush                                  // the source flushed here; worker flushes + drains replies
+	mirrorRelease                                // the source released its link; worker returns its shadow link
+	mirrorPoison                                 // a message in this batch was dropped; worker skips the rest
+	mirrorTransactionError                       // deliberate failing Parse; replay without claiming a statement
 )
 
 // mirrorItem is one queue entry: a cloned forwarded message, or a boundary

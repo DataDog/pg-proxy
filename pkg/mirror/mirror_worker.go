@@ -135,11 +135,11 @@ func (w *mirrorWorker) run() {
 		}
 		pending += it.size + mirrorItemStructOverhead
 		switch it.typ {
-		case mirrorMsg:
+		case mirrorMsg, mirrorTransactionError:
 			// Catalog before anything can skip the message: the client never re-sends a
 			// Parse, so a definition lost here is lost for the rest of the session.
 			var parsed prepared.PreparedStatement
-			if m, ok := it.msg.(*pgproto3.Parse); ok {
+			if m, ok := it.msg.(*pgproto3.Parse); ok && it.typ != mirrorTransactionError {
 				parsed = prepared.CreatePreparedStatement("", m.Name, m.Query, m.ParameterOIDs)
 				if parsed.IsProxyNamedPreparedStmt() {
 					cat.put(parsed)
@@ -160,6 +160,13 @@ func (w *mirrorWorker) run() {
 			// Shadow links are borrowed per batch, so a Bind can land on a connection that never saw its Parse.
 			switch m := it.msg.(type) {
 			case *pgproto3.Parse:
+				if it.typ == mirrorTransactionError {
+					// The source drained prior replies before sending this deliberate
+					// failure. It creates no statement, so its error must not poison
+					// the connection inventory or discard recoverable savepoints.
+					link.Send(m, it.expectation)
+					break
+				}
 				if link.HasExistingNamedPreparedStmt(parsed) {
 					_ = link.RecordExistingNamedPreparedStmtUsed(parsed)
 					w.count("mirror.replayed", "kind:parse_existing")

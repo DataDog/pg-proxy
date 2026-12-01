@@ -49,6 +49,21 @@ type StmtDefMirror interface {
 	MirrorParse(msg *pgproto3.Parse)
 }
 
+// TransactionErrorSender identifies a deliberate failing Parse, sent after prior
+// replies have drained. Replay must fail the transaction without claiming that
+// this Parse created a prepared statement or reconnecting away its savepoints.
+type TransactionErrorSender interface {
+	SendTransactionError(msg *pgproto3.Parse)
+}
+
+// SendTransactionError forwards the internal failure and distinguishes it from
+// client statement definitions in the replay queue. Admission uses the same byte
+// budget and whole-batch poisoning as ordinary messages.
+func (l *mirroringLink) SendTransactionError(msg *pgproto3.Parse) {
+	l.Link.Send(msg, query.ParseReply)
+	l.enqueueMessage(msg, query.ParseReply, mirrorTransactionError)
+}
+
 // Send forwards msg to the source, then queues a clone for the shadow.
 func (l *mirroringLink) Send(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
 	l.Link.Send(msg, expectation)
@@ -62,6 +77,10 @@ func (l *mirroringLink) MirrorParse(msg *pgproto3.Parse) {
 
 // enqueue queues a clone of msg for the shadow. Never blocks.
 func (l *mirroringLink) enqueue(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
+	l.enqueueMessage(msg, expectation, mirrorMsg)
+}
+
+func (l *mirroringLink) enqueueMessage(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation, typ mirrorItemType) {
 	// A poisoned batch is already doomed (the worker skips it), so stop cloning.
 	if l.poisoned || !canMirror(msg) {
 		return
@@ -71,7 +90,7 @@ func (l *mirroringLink) enqueue(msg pgproto3.FrontendMessage, expectation query.
 	// A drop is tagged by reason so a saturated global budget is distinguishable from
 	// a single session outrunning its own cap.
 	switch l.q.tryEnqueueFunc(size, func() mirrorItem {
-		return mirrorItem{msg: cloneFrontendMessage(msg), expectation: expectation, size: size}
+		return mirrorItem{msg: cloneFrontendMessage(msg), expectation: expectation, typ: typ, size: size}
 	}) {
 	case mirrorEnqueued:
 		// batch admitted data -> its flush/release sentinels are worth admitting
