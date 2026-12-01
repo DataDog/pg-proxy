@@ -316,15 +316,24 @@ func (link *SessionLink) Release() error {
 // runReset sends the reset query (pgx sends a zero-argument Exec as one simple
 // query). An audited action wraps the reset in the audit check. A failure closes
 // the connection, so nothing it might have left behind reaches the pool.
+const resetTimeout = 5 * time.Second
+
 func (link *SessionLink) runReset(action resetAction) error {
 	statements, resetQuery := resetStatements(link.role != nil)
-	resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	netConn := link.conn.Conn().PgConn().Conn()
 	var err error
-	if action == resetSend {
-		_, err = link.conn.Exec(resetCtx, resetQuery)
-	} else {
-		err = link.runAuditedReset(resetCtx, statements, action == resetFullAudited)
+	if netConn != nil {
+		err = netConn.SetDeadline(time.Now().Add(resetTimeout))
+	}
+	if err == nil {
+		if action == resetSend {
+			_, err = link.conn.Exec(context.Background(), resetQuery)
+		} else {
+			err = link.runAuditedReset(context.Background(), statements, action == resetFullAudited)
+		}
+	}
+	if err == nil && netConn != nil {
+		err = netConn.SetDeadline(time.Time{})
 	}
 	if err != nil {
 		_ = pgproxy.Metrics().Count("pg_proxy.sessions.connections.guc_reset_failure", 1, link.sessionLinkTags, 1)
