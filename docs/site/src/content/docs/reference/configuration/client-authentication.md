@@ -145,7 +145,7 @@ output directly to a `scram_sha_256_file`.
 This is a feature of the `pg-proxy` binary only. `pkg/config` and its
 `ReadJSON`/`ReadYAML` readers accept inline credentials only; embedding
 applications resolve their own references. See
-[adapting configuration](../adapting-configuration/).
+[adapting configuration](adapting-configuration.md).
 
 ## Connecting
 
@@ -156,7 +156,7 @@ psql "host=proxy.example.com port=15432 dbname=orders user=alice sslmode=verify-
 ```
 
 Enter Alice's client password when prompted. Bob uses `user=bob` and his client
-password. Neither client needs a backend password. See [client TLS](../client-tls/)
+password. Neither client needs a backend password. See [client TLS](client-tls.md)
 for certificate setup. SCRAM-SHA-256-PLUS/channel binding is not implemented.
 
 ## Defaults and failures

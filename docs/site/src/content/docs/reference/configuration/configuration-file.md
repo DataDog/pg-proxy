@@ -11,7 +11,7 @@ The `pg-proxy` binary reads one configuration file, named with `-config`. The fi
 
 YAML keys use `snake_case`. JSON keys use `camelCase`; the JSON name is in each table. Unknown keys fail startup in both formats.
 
-This page covers the binary. Applications that embed the Go library decode the same schema with `pkg/config`; see [Go library configuration](../library/).
+This page covers the binary. Applications that embed the Go library decode the same schema with `pkg/config`; see [Go library configuration](library.md).
 
 ## Minimal example
 
@@ -32,7 +32,7 @@ logical_databases:
     cluster: local
 ```
 
-This matches [Local development](../../../how-to/local-development/): PostgreSQL listens on `127.0.0.1:15432`, and the proxy uses its default address, `127.0.0.1:5432`. If your PostgreSQL server uses `127.0.0.1:5432`, set `proxy.listener_address` to a free port.
+This matches [Local development](../../how-to/local-development.md): PostgreSQL listens on `127.0.0.1:15432`, and the proxy uses its default address, `127.0.0.1:5432`. If your PostgreSQL server uses `127.0.0.1:5432`, set `proxy.listener_address` to a free port.
 
 `databases`, `clusters`, and `logical_databases` are required and must not be empty. `proxy` is optional. `users` is allowed only with password authentication.
 
@@ -54,7 +54,7 @@ A list. Each entry opens one backend connection pool for each cluster that uses 
 | `dbname` | `dbName` | Required | Physical database name on the server. |
 | `username` | `username` | Required | Backend role. In trust mode, clients must connect with this same user name. |
 | `password` | `password` | None | Backend password. Set at most one of `password`, `password_file`, and `password_env`. |
-| `password_file` | `passwordFile` | None | Read the backend password from this file at startup. See [credential references](../client-authentication/#credential-references). |
+| `password_file` | `passwordFile` | None | Read the backend password from this file at startup. See [credential references](client-authentication.md#credential-references). |
 | `password_env` | `passwordEnv` | None | Read the backend password from this environment variable at startup. |
 | `sslmode` | `sslMode` | pgx default (`prefer`) | Backend TLS mode, with the same values as libpq: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. |
 | `max_conns` | `maxConns` | pgx default: the greater of 4 and the number of CPUs | Maximum connections in this pool. |
@@ -65,7 +65,7 @@ A list. Each entry opens one backend connection pool for each cluster that uses 
 | `connection_options` | `connectionOptions` | Inherit `PGOPTIONS` | Map of PostgreSQL settings sent as `-c key=value` in the startup `options` parameter, for example `statement_timeout: 30s`. An empty map clears `PGOPTIONS`. |
 | `runtime_params` | `runtimeParams` | None | Map of startup parameters sent directly, for example `search_path`. |
 | `application_name` | `applicationName` | None | Backend `application_name`. Clients cannot set it through the proxy. |
-| `reset_mode` | `resetMode` | `always` | When the proxy resets a backend connection's session state as it returns to the pool: `always`, `audit`, `dynamic`, or `off`. Empty means `always`. See [Session reset modes](../../../explanation/pooling/#session-reset-modes). |
+| `reset_mode` | `resetMode` | `always` | When the proxy resets a backend connection's session state as it returns to the pool: `always`, `audit`, `dynamic`, or `off`. Empty means `always`. See [Session reset modes](../../explanation/pooling.md#session-reset-modes). |
 | `reset_audit_settings` | `resetAuditSettings` | None | List of custom settings, each named `prefix.name` (for example `app.tenant_id`), that `audit` mode checks on every audited release in addition to its built-in list. |
 | `reset_audit_rate` | `resetAuditRate` | `0.1` | Share of the releases that `dynamic` would skip which `audit` mode checks, from `0` to `1`. Zero means the default, `0.1`. |
 
@@ -84,7 +84,7 @@ A map from cluster name to cluster.
 | YAML key | JSON key | Default | Description |
 | --- | --- | --- | --- |
 | `primary` | `primary` | Required | Name of the primary database entry. |
-| `replicas` | `replicas` | None | Names of replica database entries. Each must be a configured database, listed once, and different from `primary`. See [Read routing](../../../explanation/read-routing/). |
+| `replicas` | `replicas` | None | Names of replica database entries. Each must be a configured database, listed once, and different from `primary`. See [Read routing](../../explanation/read-routing.md). |
 
 Each cluster opens its own pool for each database it uses. A database that two clusters share can use up to `max_conns` connections in each cluster's pool.
 
@@ -95,26 +95,26 @@ A map from the name clients connect to, to its routing.
 | YAML key | JSON key | Default | Description |
 | --- | --- | --- | --- |
 | `cluster` | `cluster` | Required | Cluster that serves this logical database. |
-| `read_clusters` | `readClusters` | None | Map from cluster name to `{weight: N}`. `weight` is `0` to `255` and defaults to `1`. Any entry, including weight `0`, turns on read routing. See [Read routing](../../../explanation/read-routing/). |
+| `read_clusters` | `readClusters` | None | Map from cluster name to `{weight: N}`. `weight` is `0` to `255` and defaults to `1`. Any entry, including weight `0`, turns on read routing. See [Read routing](../../explanation/read-routing.md). |
 
 ## `proxy`
 
 | YAML key | JSON key | Default | Description |
 | --- | --- | --- | --- |
 | `listener_address` | `listenerAddress` | `127.0.0.1:5432` | IP address and port to listen on. Without password authentication, only loopback addresses are accepted. Host names are always rejected. |
-| `password_auth_enabled` | `passwordAuthEnabled` | `false` | Turn on password/SCRAM authentication for the users in `users`. Requires `tls_required: true` and a certificate and key. See [Client authentication](../client-authentication/). |
-| `tls_cert_file` | `tlsCertFile` | None | PEM server certificate for client TLS. Set together with `tls_key_file`. See [Client TLS](../client-tls/). |
+| `password_auth_enabled` | `passwordAuthEnabled` | `false` | Turn on password/SCRAM authentication for the users in `users`. Requires `tls_required: true` and a certificate and key. See [Client authentication](client-authentication.md). |
+| `tls_cert_file` | `tlsCertFile` | None | PEM server certificate for client TLS. Set together with `tls_key_file`. See [Client TLS](client-tls.md). |
 | `tls_key_file` | `tlsKeyFile` | None | Unencrypted PEM private key for `tls_cert_file`. |
 | `tls_required` | `tlsRequired` | `false` | Reject client startup without TLS. Requires `tls_cert_file` and `tls_key_file`. |
 | `max_sessions` | `maxSessions` | `100000` | Maximum client sessions for the whole process. Zero uses the default. |
 | `default_max_user_sessions` | `defaultMaxUserSessions` | `10000` | Maximum client sessions for each client user. Zero uses the default. |
-| `shutdown_grace_period` | `shutdownGracePeriod` | `30s` | Time allowed for sessions and pools to close after `SIGINT` or `SIGTERM`. A positive Go duration string in both YAML and JSON. See [Graceful shutdown](../../../explanation/graceful-shutdown/). |
+| `shutdown_grace_period` | `shutdownGracePeriod` | `30s` | Time allowed for sessions and pools to close after `SIGINT` or `SIGTERM`. A positive Go duration string in both YAML and JSON. See [Graceful shutdown](../../explanation/graceful-shutdown.md). |
 | `postgres_msg_buffer_size` | `postgresMsgBufferSize` | `10240` | Bytes of PostgreSQL replies the proxy buffers before it flushes them to the client. |
 | `client_disconnect_timer` | `clientDisconnectTimer` | `false` | How each session checks for a client that disconnects during a backend checkout. `false` starts a goroutine and a ticker for each checkout. `true` keeps one timer for the session and arms it for each checkout. Both check every 100 ms and act the same way on a disconnect. |
 | `reply_buffer_pool` | `replyBufferPool` | `false` | `true` lets a reply of 512 bytes or more continue in a buffer from a pool that all sessions share, so that replies of many rows do not allocate a new buffer each time. `false` keeps one buffer of at most 1 KiB for each session, and a larger reply grows its own buffer. |
 | `jwt_auth_enabled` | `jwtAuthEnabled` | `false` | Not supported by the binary; `true` fails startup. |
 
-Negative session limits fail startup. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../../how-to/set-pool-limits/).
+Negative session limits fail startup. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../how-to/set-pool-limits.md).
 
 ## `users`
 
@@ -126,7 +126,7 @@ Client users for password authentication. Allowed only when `proxy.password_auth
 | `static_credentials.password` | `staticCredentials.password` | None | Client password. The binary converts it to a SCRAM verifier at startup. |
 | `static_credentials.password_file` | `staticCredentials.passwordFile` | None | Read the client password from a file. |
 | `static_credentials.password_env` | `staticCredentials.passwordEnv` | None | Read the client password from an environment variable. |
-| `static_credentials.scram_sha_256` | `staticCredentials.scramSHA256` | None | Stored SCRAM-SHA-256 verifier. See [Credentials](../client-authentication/#credentials). |
+| `static_credentials.scram_sha_256` | `staticCredentials.scramSHA256` | None | Stored SCRAM-SHA-256 verifier. See [Credentials](client-authentication.md#credentials). |
 | `static_credentials.scram_sha_256_file` | `staticCredentials.scramSHA256File` | None | Read the verifier from a file. |
 | `static_credentials.scram_sha_256_env` | `staticCredentials.scramSHA256Env` | None | Read the verifier from an environment variable. |
 | `databases` | `databases` | None | Logical databases this user may connect to. Each must be a configured logical database. A user with no databases cannot connect. |
@@ -136,4 +136,4 @@ Set exactly one password or verifier source for each user. `email`, `group`, and
 
 ## `mirroring`
 
-Traffic mirroring is available only to applications that embed the library. The binary fails at startup if the file has a `mirroring` section. See [Traffic mirroring](../../../explanation/traffic-mirroring/).
+Traffic mirroring is available only to applications that embed the library. The binary fails at startup if the file has a `mirroring` section. See [Traffic mirroring](../../explanation/traffic-mirroring.md).

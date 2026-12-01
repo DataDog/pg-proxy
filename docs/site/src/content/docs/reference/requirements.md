@@ -32,7 +32,7 @@ CI builds and tests on Linux (Ubuntu 24.04, x86-64). The binary also builds and 
 | 15, 16, 17 | The PostgreSQL regression suite runs in CI on every change. The full integration suite passes, but CI does not run it on these versions. |
 | 13 and older | Not tested. |
 
-PG Proxy speaks PostgreSQL wire protocol version 3.0, which every supported PostgreSQL version uses. Features that depend on session state have limits under transaction pooling; see [Transaction-pooling compatibility](../compatibility/).
+PG Proxy speaks PostgreSQL wire protocol version 3.0, which every supported PostgreSQL version uses. Features that depend on session state have limits under transaction pooling; see [Transaction-pooling compatibility](compatibility.md).
 
 The integration suite runs against PostgreSQL 14 by default. To run it against another version that CI tests, set `PG_PROXY_TEST_POSTGRES_MAJOR`. It selects that version's image, pinned by digest in [internal/itest/images.go](https://github.com/DataDog/pg-proxy/blob/main/internal/itest/images.go):
 
@@ -52,9 +52,9 @@ Any PostgreSQL driver that uses protocol version 3.0 can connect, including libp
 
 | Client feature | Support |
 | --- | --- |
-| TLS (`sslmode`) | Supported. See [Client TLS](../configuration/client-tls/). |
+| TLS (`sslmode`) | Supported. See [Client TLS](configuration/client-tls.md). |
 | SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`. |
 | SCRAM-SHA-256-PLUS (channel binding) | Not supported. Clients that require it (`channel_binding=require`) cannot connect. |
 | MD5, GSSAPI, SSPI, client certificates | Not supported. |
-| Named and unnamed prepared statements | Supported across backend connections. See [Prepared statements](../../explanation/prepared-statements/). |
+| Named and unnamed prepared statements | Supported across backend connections. See [Prepared statements](../explanation/prepared-statements.md). |
 | Query cancellation | Supported. |

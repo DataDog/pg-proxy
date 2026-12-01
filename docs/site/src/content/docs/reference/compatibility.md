@@ -16,7 +16,7 @@ A client session is not a dedicated PostgreSQL connection. The next transaction 
 | Transaction-scoped settings | Use `SET LOCAL` inside an explicit transaction. |
 | Session-scoped `SET` | Do not rely on the value carrying into another transaction. |
 | Protocol-level named prepared statements | Supported through the proxy's statement mapping without enabling the unnamed-statement option. |
-| Unnamed statements reused across transactions | Supported: the proxy parses the client's last unnamed statement again in each transaction that uses it. To cache unnamed statements per backend connection instead, set `pg_proxy.auto_cached_prepared_statements=true` in the client startup options. It defaults to `false`; see [Client connection options](../configuration/client-connections/). |
+| Unnamed statements reused across transactions | Supported: the proxy parses the client's last unnamed statement again in each transaction that uses it. To cache unnamed statements per backend connection instead, set `pg_proxy.auto_cached_prepared_statements=true` in the client startup options. It defaults to `false`; see [Client connection options](configuration/client-connections.md). |
 | SQL `PREPARE` / `EXECUTE` | Not covered by the protocol-level mapping. Do not rely on these statements across transactions. |
 | Session-level advisory locks | Do not use them as locks owned by the client session. Use transaction-level advisory locks where appropriate. |
 | Temporary tables | Do not rely on a temporary table being available in a later transaction or automatically removed on release. |
@@ -33,7 +33,7 @@ COMMIT;
 
 ## Returning a backend connection
 
-Long or idle transactions keep their backend connection, leaving fewer connections available for other clients. End transactions promptly and configure appropriate [Timeouts](../configuration/timeouts/). See [Set connection and session limits](../../how-to/set-pool-limits/) for pool capacity settings.
+Long or idle transactions keep their backend connection, leaving fewer connections available for other clients. End transactions promptly and configure appropriate [Timeouts](configuration/timeouts.md). See [Set connection and session limits](../how-to/set-pool-limits.md) for pool capacity settings.
 
 The link is reusable only after PostgreSQL reports an idle `ReadyForQuery` state and expected replies have been consumed. An open or failed transaction is not an idle connection ready for another client.
 
@@ -48,7 +48,7 @@ This is not a complete reset of PostgreSQL session state: in every mode, it does
 
 ### Reset modes
 
-`databases[].reset_mode` selects when the reset above runs. See [Session reset modes](../../explanation/pooling/#session-reset-modes) for how each mode works.
+`databases[].reset_mode` selects when the reset above runs. See [Session reset modes](../explanation/pooling.md#session-reset-modes) for how each mode works.
 
 - `always` and `audit` run it on every release.
 - `off` never runs it. Without application-supplied role management, any setting a client changes, including its role, carries over to the next client of that backend connection. With it, the role implementation still resets the role.
@@ -62,6 +62,6 @@ Client-issued `DISCARD ALL` or `DEALLOCATE ALL` can remove backend statements in
 
 ## Related reference
 
-- [Prepared statements](../../explanation/prepared-statements/) explains the mapping and cache lifecycle.
-- [Timeouts](../configuration/timeouts/) distinguishes backend query limits from client connection limits.
-- [Read routing](../../explanation/read-routing/) describes replica consistency boundaries.
+- [Prepared statements](../explanation/prepared-statements.md) explains the mapping and cache lifecycle.
+- [Timeouts](configuration/timeouts.md) distinguishes backend query limits from client connection limits.
+- [Read routing](../explanation/read-routing.md) describes replica consistency boundaries.

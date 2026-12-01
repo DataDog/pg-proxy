@@ -17,7 +17,7 @@ The worker reads and discards shadow responses. It does not compare result rows 
 
 ## Prepared statements on the shadow
 
-The worker borrows a shadow connection for each batch, independently of the source's connection, so a `Bind` can reach a shadow connection that never saw its `Parse`. The worker remembers each named statement the session prepared, including statements confirmed before mirroring started. Before it replays a `Bind` or `Describe`, it parses the statement again on a shadow connection that lacks it. It skips a replayed `Parse` when the shadow connection already has that statement. Without automatic caching, the unnamed statement needs no such step: the `Parse` that re-creates it in each source checkout that uses it is replayed too. With [automatic caching](../prepared-statements/#unnamed-statements), unnamed statements have proxy-generated names and are handled like named ones.
+The worker borrows a shadow connection for each batch, independently of the source's connection, so a `Bind` can reach a shadow connection that never saw its `Parse`. The worker remembers each named statement the session prepared, including statements confirmed before mirroring started. Before it replays a `Bind` or `Describe`, it parses the statement again on a shadow connection that lacks it. It skips a replayed `Parse` when the shadow connection already has that statement. Without automatic caching, the unnamed statement needs no such step: the `Parse` that re-creates it in each source checkout that uses it is replayed too. With [automatic caching](prepared-statements.md#unnamed-statements), unnamed statements have proxy-generated names and are handled like named ones.
 
 The statement catalog holds up to 4096 statements or 4 MiB of statement definitions for each mirrored session, dropping the earliest recorded first, however often it is used. A single statement larger than 4 MiB is not kept. The catalog is not counted against the queue limits below.
 
@@ -33,10 +33,10 @@ The client path does not wait for shadow execution or for queue capacity. Copyin
 
 Mirroring can expose workload and protocol problems on the shadow, but delivery is best effort. Dropped traffic, different starting data, and independent execution can make the databases diverge. Use separate validation when you need to compare results or verify an upgrade. Mirroring does not maintain a database replica.
 
-Monitor queued-message counts, drops, replay errors, and shadow error responses through the [mirroring metrics](../../reference/observability/metrics/#traffic-mirroring). A count of replayed messages alone does not prove that the source and shadow produced equivalent results.
+Monitor queued-message counts, drops, replay errors, and shadow error responses through the [mirroring metrics](../reference/observability/metrics.md#traffic-mirroring). A count of replayed messages alone does not prove that the source and shadow produced equivalent results.
 
 ## Application integration
 
 The application supplies the mirroring policy and a callback to acquire shadow connections through `server.RuntimeConfig.Mirroring`. The policy names the source and shadow databases, sets the per-session queue size, and requires a future expiry time. The `pg-proxy` binary does not support mirroring and fails at startup if the configuration has a `mirroring` section.
 
-See [Go library configuration](../../reference/configuration/library/#traffic-mirroring) for the fields and [Limitations](../../reference/limitations/) for deployment boundaries.
+See [Go library configuration](../reference/configuration/library.md#traffic-mirroring) for the fields and [Limitations](../reference/limitations.md) for deployment boundaries.

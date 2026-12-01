@@ -31,4 +31,4 @@ The `pg-proxy` binary handles `SIGINT` and `SIGTERM`, stops acceptance, and allo
 
 Client pools should discard closed connections and reconnect through the application's configured endpoint. An interrupted connection does not always reveal whether a write committed. Retry decisions must account for the transaction's possible outcome; reconnection alone does not make replaying a write safe.
 
-See [Timeouts](../../reference/configuration/timeouts/), [Transaction pooling](../pooling/), and [Local development](../../how-to/local-development/) for related behavior.
+See [Timeouts](../reference/configuration/timeouts.md), [Transaction pooling](pooling.md), and [Local development](../how-to/local-development.md) for related behavior.

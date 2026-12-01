@@ -77,7 +77,7 @@ All runs used one AWS EC2 `c8a.4xlarge` instance. Hardware has a large effect on
 
 - pgbench, PG Proxy, and PostgreSQL share one host, so the results include no network latency.
 - The pool has 10 backend connections. With 100 clients, clients wait for a connection.
-- To compare poolers on your own workload, see [Performance comparison](../pooler-comparison/#performance-comparison).
+- To compare poolers on your own workload, see [Performance comparison](pooler-comparison.md#performance-comparison).
 
 ## Settings
 

@@ -9,7 +9,7 @@ description: "Flags, environment variables, and examples for Datadog and OpenTel
 
 The `pg-proxy` binary reads telemetry settings from command-line flags and environment variables. `proxy.yaml` contains database and listener settings; it has no telemetry fields.
 
-The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development/#3-configure-and-start-the-proxy). For applications using the Go library, see [Go telemetry configuration](../configuration/library/#telemetry-settings).
+The examples use Bash or Zsh, `pg-proxy` on your PATH, and an existing [database configuration](../../how-to/local-development.md#3-configure-and-start-the-proxy). For applications using the Go library, see [Go telemetry configuration](../configuration/library.md#telemetry-settings).
 
 ## Backend selection
 
@@ -48,8 +48,8 @@ To choose signals independently, omit `-telemetry` and set the variables below. 
 
 | Variable | What `otlp` enables |
 | --- | --- |
-| `OTEL_TRACES_EXPORTER` | [Query spans](tracing/). |
-| `OTEL_METRICS_EXPORTER` | [Proxy metrics](metrics/). |
+| `OTEL_TRACES_EXPORTER` | [Query spans](tracing.md). |
+| `OTEL_METRICS_EXPORTER` | [Proxy metrics](metrics.md). |
 | `OTEL_LOGS_EXPORTER` | Diagnostic log export. Logs also remain on stderr. |
 
 For traces only:
@@ -89,9 +89,9 @@ An endpoint configures where data goes; it does not enable export.
 
 ### Export timing and sampling
 
-Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. The binary collects [connection-pool gauges](metrics/#connection-pool-gauges) every 2 seconds. Each export sends their latest values.
+Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. The binary collects [connection-pool gauges](metrics.md#connection-pool-gauges) every 2 seconds. Each export sends their latest values.
 
-The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing/#propagation).
+The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing.md#propagation).
 
 ### Advanced SDK settings
 
@@ -106,7 +106,7 @@ These variables are read by the OpenTelemetry Go SDK:
 
 ### OTel metrics sent to Datadog
 
-If your Collector exports to Datadog, use [Send OTel metrics to Datadog](../../how-to/otel-metrics-to-datadog/) to configure delta export and rate conversion. This keeps event counters in the rate format used by DogStatsD. It requires configuration in both the proxy and the Collector.
+If your Collector exports to Datadog, use [Send OTel metrics to Datadog](../../how-to/otel-metrics-to-datadog.md) to configure delta export and rate conversion. This keeps event counters in the rate format used by DogStatsD. It requires configuration in both the proxy and the Collector.
 
 ## Native Datadog
 
@@ -162,9 +162,9 @@ pg-proxy \
   -trace-parameters=true
 ```
 
-This flag does not enable tracing by itself or change the parameters sent to PostgreSQL. SQL text, including literal values, is still recorded as `db.statement`; error messages are also unaffected. Parameter capture does not obfuscate values. See [Recorded data](tracing/#recorded-data).
+This flag does not enable tracing by itself or change the parameters sent to PostgreSQL. SQL text, including literal values, is still recorded as `db.statement`; error messages are also unaffected. Parameter capture does not obfuscate values. See [Recorded data](tracing.md#recorded-data).
 
-Values are added only to sampled traces, so unsampled traces skip the formatting cost. The decision is the one made when the root span starts: the Datadog sampling priority, or the OTel span's sampled flag. A trace kept later, for example because it contains an error, has no parameter tags. Values are copied on the Bind path and decoded when the trace finishes; see [Recorded data](tracing/#recorded-data) for the format and limits.
+Values are added only to sampled traces, so unsampled traces skip the formatting cost. The decision is the one made when the root span starts: the Datadog sampling priority, or the OTel span's sampled flag. A trace kept later, for example because it contains an error, has no parameter tags. Values are copied on the Bind path and decoded when the trace finishes; see [Recorded data](tracing.md#recorded-data) for the format and limits.
 
 For the Go library, the equivalent option is `EnableTraceParameters`, also `false` by default.
 

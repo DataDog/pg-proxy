@@ -9,7 +9,7 @@ description: "Go types and callbacks for configuring PG Proxy in your applicatio
 
 When building your own Go application with the PG Proxy library, use the types and callbacks below to configure its listener, authentication, routing, and telemetry.
 
-If you run the `pg-proxy` binary, see [configuration file reference](../../../reference/configuration/configuration-file/) for the options it exposes.
+If you run the `pg-proxy` binary, see [configuration file reference](configuration-file.md) for the options it exposes.
 
 ## Process dependencies
 
@@ -19,7 +19,7 @@ Call `pgproxy.Bootstrap(pgproxy.Dependencies{...})` early in application startup
 | --- | --- | --- |
 | `LogHandler` | `slog.Handler` | Library diagnostic records are discarded. |
 | `Metrics` | `pgproxy.MetricsClient` | Metrics sent through the global client are discarded. |
-| `MetricNamespace` | `string` | Metric names use `pgproxy.DefaultMetricNamespace`, `datadog.`. See [Metric names](../../observability/metrics/#metric-names). |
+| `MetricNamespace` | `string` | Metric names use `pgproxy.DefaultMetricNamespace`, `datadog.`. See [Metric names](../observability/metrics.md#metric-names). |
 | `Tracer` | `pgproxy.Tracer` | Query spans are not recorded. |
 
 These dependencies are process-wide. `Bootstrap` returns a restore function for tests; tests that replace these dependencies must not run in parallel with one another. Providers and exporters are owned by the application.
@@ -58,7 +58,7 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 
 `topology.DefaultPostgresMessageBufferSize` is `10_240`. The library does not apply it for you: with `PostgresMessageBufferSize` left at `0`, the session flushes to the client after every reply message. Set it to `topology.DefaultPostgresMessageBufferSize` unless you have a reason not to. The `pg-proxy` binary uses the default unless `proxy.postgres_msg_buffer_size` (JSON: `postgresMsgBufferSize`) is set to a positive value. Negative values fail at startup.
 
-`PostgresMessageBufferSize` controls when buffered replies are flushed to the client. It does not cap incoming message sizes; see [Client-message size limitations](../../limitations/#client-messages-have-no-configured-size-limit).
+`PostgresMessageBufferSize` controls when buffered replies are flushed to the client. It does not cap incoming message sizes; see [Client-message size limitations](../limitations.md#client-messages-have-no-configured-size-limit).
 
 `ClientDisconnectTimer` selects how each session checks for a client that disconnects during a backend checkout: `false`, the default, starts a goroutine and a ticker for each checkout, and `true` keeps one timer for the session. It is the library form of the `client_disconnect_timer` proxy setting.
 
@@ -70,7 +70,7 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 
 ## Connection reset on release
 
-`backend.Config.PrimaryReset` and `ReplicaResets`, in `Replicas` order, select how links from each pool reset their connection when it returns to the pool. Build one `link.ResetPolicy` per pool with `link.NewResetPolicy(database.DatabaseSettings)`, which validates the `reset_mode`, `reset_audit_settings`, and `reset_audit_rate` fields, and share it across that pool's links. The zero `ResetPolicy`, and a missing `ReplicaResets` entry, reset on every release, like `always`. On a link that has a role implementation from `RoleSessionFactory`, that implementation resets the role and the reset runs only `RESET ALL`. See [Session reset modes](../../../explanation/pooling/#session-reset-modes).
+`backend.Config.PrimaryReset` and `ReplicaResets`, in `Replicas` order, select how links from each pool reset their connection when it returns to the pool. Build one `link.ResetPolicy` per pool with `link.NewResetPolicy(database.DatabaseSettings)`, which validates the `reset_mode`, `reset_audit_settings`, and `reset_audit_rate` fields, and share it across that pool's links. The zero `ResetPolicy`, and a missing `ReplicaResets` entry, reset on every release, like `always`. On a link that has a role implementation from `RoleSessionFactory`, that implementation resets the role and the reset runs only `RESET ALL`. See [Session reset modes](../../explanation/pooling.md#session-reset-modes).
 
 ## Telemetry settings
 
@@ -102,7 +102,7 @@ Call `pkg/datadog.Start(Options{})` to create integrations from `DD_*` settings.
 
 If your application already runs the global Datadog tracer, supply `Tracer: datadog.Tracer{}` in `Options.Dependencies` so the helper reuses it.
 
-See [Telemetry configuration](../../observability/) for backend settings, [Metrics](../../observability/metrics/) for measurements, and [Tracing](../../observability/tracing/) for propagation and recorded data.
+See [Telemetry configuration](../observability/index.md) for backend settings, [Metrics](../observability/metrics.md) for measurements, and [Tracing](../observability/tracing.md) for propagation and recorded data.
 
 ## Traffic mirroring
 
@@ -118,4 +118,4 @@ See [Telemetry configuration](../../observability/) for backend settings, [Metri
 
 The server runtime creates a shared byte budget for its sessions. Its default computation uses 5% of the container memory hard limit, with a minimum and fallback of 64 MiB. Small control messages can exceed the budget temporarily so flush and release boundaries are preserved.
 
-The `pg-proxy` binary does not support mirroring and fails at startup if the configuration has a `mirroring` section. See [Traffic mirroring](../../../explanation/traffic-mirroring/) for replay semantics and failure behavior.
+The `pg-proxy` binary does not support mirroring and fails at startup if the configuration has a `mirroring` section. See [Traffic mirroring](../../explanation/traffic-mirroring.md) for replay semantics and failure behavior.

@@ -51,7 +51,7 @@ All names below have the prefix `datadog.pg_proxy.`. This is a selected inventor
 
 Message measurements add a `message` tag to the session's base tags.
 
-The body-size metric can omit trailing padding accepted by the decoder and does not enforce a size limit. See [Client-message size limitations](../../limitations/#client-messages-have-no-configured-size-limit).
+The body-size metric can omit trailing padding accepted by the decoder and does not enforce a size limit. See [Client-message size limitations](../limitations.md#client-messages-have-no-configured-size-limit).
 
 ## Connection-pool gauges
 
@@ -82,14 +82,14 @@ These names use the prefix `datadog.pg_proxy.` and are emitted through the proce
 | `sessions.connections.reset.latency_us` | Distribution | Time to send the reset and read its reply, in microseconds, including the `audit` check. Only releases whose reset succeeded; tagged with `reason`, and `check` when present. |
 | `sessions.connections.reset.would_leak` | Count | In `audit` mode, settings that an audited release found changed: settings that `dynamic` would have left for the next client. One count per setting and check, tagged `setting:<name>` and `check:list` or `check:full`. On a release with the full check, a setting that both checks find is counted once with each tag. |
 
-The three reset metrics depend on the database's [`reset_mode`](../../../explanation/pooling/#session-reset-modes). `always` emits none of them. In the other modes, each carries a `reset_mode` tag, and `sessions.connections.reset` carries one of these reasons. A release gets the first reason in the table that applies:
+The three reset metrics depend on the database's [`reset_mode`](../../explanation/pooling.md#session-reset-modes). `always` emits none of them. In the other modes, each carries a `reset_mode` tag, and `sessions.connections.reset` carries one of these reasons. A release gets the first reason in the table that applies:
 
 | `reason` | Meaning |
 | --- | --- |
 | `client_sql` | The client's SQL may have changed session state. |
 | `prepared_stmt` | A `Bind` ran a prepared statement whose SQL may change session state, or one the proxy could not match to its `Parse`. |
 | `parameter_status` | PostgreSQL reported a changed setting with `ParameterStatus`. |
-| `server_version` | The server is one of the releases listed in [Reset modes](../../compatibility/#reset-modes) and no role implementation is in use, so the proxy reset a release it would otherwise have skipped. |
+| `server_version` | The server is one of the releases listed in [Reset modes](../compatibility.md#reset-modes) and no role implementation is in use, so the proxy reset a release it would otherwise have skipped. |
 | `clean` | `dynamic` found nothing to reset and skipped the reset. |
 | `audit` | `audit` reset a release that `dynamic` would have skipped. A `check` tag says what it checked: `none`, `list` for the built-in settings, the role, and `reset_audit_settings`, or `full` for the list and every setting that `pg_settings` shows changed in the session. |
 | `off` | `off` skipped the reset. |
@@ -116,7 +116,7 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 | `mirror.worker.stop_timeout` | Worker teardown exceeded its first waiting period and attempted to force-close its shadow link. |
 | `mirror.worker.stop_abandoned` | The worker still had not stopped after the second waiting period. |
 
-These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../../explanation/traffic-mirroring/).
+These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../explanation/traffic-mirroring.md).
 
 ## Trace operations
 
@@ -128,7 +128,7 @@ The native Datadog tracer sends these metrics in `sampled` child-span mode, the 
 | `errors` | Count | Phases that failed, tagged `source:postgres` for a PostgreSQL error response or `source:proxy` for a failure the proxy observed. |
 | `latency_us` | Distribution | Phase duration in microseconds. |
 
-Each has an `operation` tag naming the phase: `handling_messages`, `forwarding_to_postgres`, `query_execution_and_proxying`, `batch_execution_and_proxying`, or `returning_rows_to_client`. See [Child spans and operation metrics](../tracing/#child-spans-and-operation-metrics).
+Each has an `operation` tag naming the phase: `handling_messages`, `forwarding_to_postgres`, `query_execution_and_proxying`, `batch_execution_and_proxying`, or `returning_rows_to_client`. See [Child spans and operation metrics](tracing.md#child-spans-and-operation-metrics).
 
 ## Local development
 
@@ -148,6 +148,6 @@ and look for `datadog.pg_proxy.messages.queries` and
 `datadog.pg_proxy.messages`.
 
 The binary also collects [connection-pool gauges](#connection-pool-gauges) every 2 seconds. The exporter sends the latest values at each export interval.
-See the [telemetry configuration](../) for endpoint settings.
+See the [telemetry configuration](index.md) for endpoint settings.
 Embedders supply a metric client through `pgproxy.Dependencies.Metrics`, described
-in [Go library configuration](../../configuration/library/).
+in [Go library configuration](../configuration/library.md).

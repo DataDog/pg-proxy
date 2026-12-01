@@ -16,15 +16,15 @@ Place these arguments inside the PostgreSQL startup `options` parameter using th
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `pg_proxy.dynamic_routing` | `false` | Requests dynamic read routing. Effective routing also depends on configured read clusters and backend support. Configured read clusters can enable routing even when the client sends `false`. |
-| `pg_proxy.auto_cached_prepared_statements` | `false` | Gives unnamed extended-protocol statements proxy-generated names, so they are cached per backend connection like named statements. Without it, the proxy parses the unnamed statement again in each transaction that uses it. Cached statements are not classified, so extended-protocol reads use the main backend. See [Read routing](../../../explanation/read-routing/#classifying-work). |
+| `pg_proxy.auto_cached_prepared_statements` | `false` | Gives unnamed extended-protocol statements proxy-generated names, so they are cached per backend connection like named statements. Without it, the proxy parses the unnamed statement again in each transaction that uses it. Cached statements are not classified, so extended-protocol reads use the main backend. See [Read routing](../../explanation/read-routing.md#classifying-work). |
 
-These values are read during connection startup. Reconnect to change them. A routing option does not create read replicas; configure them in the proxy configuration file. See [Read routing](../../../explanation/read-routing/).
+These values are read during connection startup. Reconnect to change them. A routing option does not create read replicas; configure them in the proxy configuration file. See [Read routing](../../explanation/read-routing.md).
 
 ## Connection examples
 
 The other fields are standard PostgreSQL connection parameters. Point `host` and `port` at the proxy and set `dbname` to a configured logical database. If the startup packet omits the database name, the listener uses `user`.
 
-These examples use the settings from [Local development](../../../how-to/local-development/). See [PostgreSQL connection parameters](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS) for standard fields and client-side behavior.
+These examples use the settings from [Local development](../../how-to/local-development.md). See [PostgreSQL connection parameters](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS) for standard fields and client-side behavior.
 
 ### Keyword form
 
@@ -60,6 +60,6 @@ The client connects to a logical database on the proxy. The `pg-proxy` configura
 
 The built-in server composition consumes the user, logical database, and recognized proxy session options. It does not forward every client startup parameter to the backend. For example, sending `application_name` or an arbitrary `-c` setting does not by itself configure the backend session through this composition.
 
-See [Prepared statements](../../../explanation/prepared-statements/) and [Read routing](../../../explanation/read-routing/) for how the corresponding session options affect queries.
+See [Prepared statements](../../explanation/prepared-statements.md) and [Read routing](../../explanation/read-routing.md) for how the corresponding session options affect queries.
 
-See [Configuration file](../../../reference/configuration/configuration-file/) for backend and routing settings, or [Go library configuration](../library/) when constructing the library directly.
+See [Configuration file](configuration-file.md) for backend and routing settings, or [Go library configuration](library.md) when constructing the library directly.

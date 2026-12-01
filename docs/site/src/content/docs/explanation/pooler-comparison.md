@@ -50,7 +50,7 @@ Start with the operating model you need. These are starting points for evaluatio
 
 Pooling documentation: [PgBouncer](https://www.pgbouncer.org/features.html), [Pgpool-II](https://www.pgpool.net/docs/latest/en/html/runtime-config-connection-pooling.html), [Odyssey](https://pg-odyssey.tech/features/pooling.html), [PgDog](https://docs.pgdog.dev/features/connection-pooler/).
 
-PG Proxy's main distinction is its [embedding model](../../reference/configuration/library/). The Go API may change between releases. See [Features](../../features/) for its current capabilities.
+PG Proxy's main distinction is its [embedding model](../reference/configuration/library.md). The Go API may change between releases. See [Features](../features.md) for its current capabilities.
 
 ## Capability comparison
 
@@ -178,20 +178,20 @@ Each table covers one area. Follow the source links for configuration details an
 
 Pgpool-II also provides Watchdog for availability of Pgpool-II itself. [Overview](https://www.pgpool.net/docs/latest/en/html/intro-whatis.html).
 
-For PgDog, check its supported SQL and sharding restrictions against your workload. For PG Proxy, see [Prepared statements](../prepared-statements/), [Read routing](../read-routing/), and [Observability](../../reference/observability/).
+For PgDog, check its supported SQL and sharding restrictions against your workload. For PG Proxy, see [Prepared statements](prepared-statements.md), [Read routing](read-routing.md), and [Observability](../reference/observability/index.md).
 
 ## Compatibility matters more than a checkbox
 
-Prepared-statement support generally refers to PostgreSQL protocol messages. It does not imply arbitrary SQL `PREPARE` commands or all session-scoped state work across pooled transactions. PgBouncer documents this distinction in its [feature map](https://www.pgbouncer.org/features.html); PG Proxy's [compatibility reference](../../reference/compatibility/) describes its own boundaries.
+Prepared-statement support generally refers to PostgreSQL protocol messages. It does not imply arbitrary SQL `PREPARE` commands or all session-scoped state work across pooled transactions. PgBouncer documents this distinction in its [feature map](https://www.pgbouncer.org/features.html); PG Proxy's [compatibility reference](../reference/compatibility.md) describes its own boundaries.
 
 Pgpool-II reuses backend connections after client sessions end. Its `statement_level_load_balance` setting chooses a read destination per query; it does not provide transaction or statement pooling across clients. Account for this distinction when sizing backend connections. [Connection pooling](https://www.pgpool.net/docs/latest/en/html/runtime-config-connection-pooling.html), [read balancing](https://www.pgpool.net/docs/latest/en/html/read-query-load-balancing.html).
 
 PgDog additionally offers SQL `PREPARE` rewriting with `prepared_statements = "full"`. Its documentation says unnamed statements are passed through without caching, and SQL `EXECUTE` for sharded prepared statements is not supported. These differ from PG Proxy’s optional unnamed-statement caching. [PgDog prepared statements](https://docs.pgdog.dev/features/connection-pooler/prepared-statements/).
 
-Replica routing also changes consistency. A pooler's ability to send reads to replicas does not establish read-after-write guarantees. PG Proxy's [routing explanation](../read-routing/) documents its limitations.
+Replica routing also changes consistency. A pooler's ability to send reads to replicas does not establish read-after-write guarantees. PG Proxy's [routing explanation](read-routing.md) documents its limitations.
 
 ## Performance comparison
 
-[Benchmarks](../benchmarks/) reports PG Proxy's own pgbench results; it does not compare poolers. Threading model or feature count alone does not establish which pooler is faster.
+[Benchmarks](benchmarks.md) reports PG Proxy's own pgbench results; it does not compare poolers. Threading model or feature count alone does not establish which pooler is faster.
 
 For a meaningful comparison, keep PostgreSQL, hardware, client drivers, TLS, pool sizes, query mix, and concurrency consistent. Measure throughput, tail latency, CPU, memory, and behavior when pools are full or backends fail. Include the prepared-statement and transaction patterns your application actually uses.
