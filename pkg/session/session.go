@@ -1032,6 +1032,12 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 		s.invalidateUnnamedStmt()
 	}
 
+	if action.ProxyMsgToPg == nil && action.RecordNewPreparedStmt != nil {
+		if err := s.pStmtState.AddConfirmedNamedStmt(action.RecordNewPreparedStmt); err != nil {
+			return err
+		}
+	}
+
 	if len(action.ReplyMsgsToClient) > 0 {
 		for _, msg := range action.ReplyMsgsToClient {
 			s.notifyBackendMessage(msg)
