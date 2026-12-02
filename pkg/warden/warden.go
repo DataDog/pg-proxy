@@ -134,12 +134,13 @@ func (w *Warden) ReconcileLogicalDatabases(updated map[Identifier]topology.Logic
 			previous.Cluster = next.Cluster
 			w.RegisterLogicalDatabase(name, previous)
 			backend, ok := w.GetBackend(Identifier(next.Cluster))
+			// A missing primary must not skip the read-cluster reconciliation below.
 			if !ok {
 				pgproxy.Logger().Error(fmt.Sprintf("could not find an entry in the states map for the given cluster: %q", next.Cluster))
-				continue
+			} else {
+				w.remapSessionBackend(name, Identifier(next.Cluster), backend)
+				pgproxy.Logger().Info(fmt.Sprintf("logical database %q has been remapped to point to cluster %q", name, next.Cluster))
 			}
-			w.remapSessionBackend(name, Identifier(next.Cluster), backend)
-			pgproxy.Logger().Info(fmt.Sprintf("logical database %q has been remapped to point to cluster %q", name, next.Cluster))
 		}
 		if topology.ReadClustersChanged(previous.ReadClusters, next.ReadClusters) {
 			readStates := w.resolveReadStates(next.ReadClusters)
