@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package query
 
 import (
@@ -54,6 +59,12 @@ func TestPgMessageActions(t *testing.T) {
 			expectation:         CloseReply,
 			wantProxyAndResolve: true,
 			wantDeallocate:      true,
+		},
+		{
+			name:        "close complete for a Close the proxy sent",
+			msg:         &pgproto3.CloseComplete{},
+			expectation: ProxyCloseReply,
+			wantAction:  PgMessageAction{ResolveReplyExpectation: true},
 		},
 		{
 			name:            "unexpected close complete",
@@ -178,7 +189,6 @@ func TestPgMessageActions(t *testing.T) {
 				ResolveReplyExpectation: true,
 				ReleaseLinkIfIdle:       true,
 				SetTxStatus:             Idle,
-				ProxyMsgSize:            6,
 			},
 			wantTraceFinished: true,
 		},
@@ -191,7 +201,6 @@ func TestPgMessageActions(t *testing.T) {
 				ResolveReplyExpectation: true,
 				ReleaseLinkIfIdle:       true,
 				SetTxStatus:             Idle,
-				ProxyMsgSize:            6,
 			},
 			wantTraceFinished: true,
 		},
@@ -204,7 +213,6 @@ func TestPgMessageActions(t *testing.T) {
 				ResolveReplyExpectation: true,
 				ReleaseLinkIfIdle:       true,
 				SetTxStatus:             InTransaction,
-				ProxyMsgSize:            6,
 			},
 			wantTraceFinished: true,
 		},
@@ -217,7 +225,6 @@ func TestPgMessageActions(t *testing.T) {
 				ResolveReplyExpectation: true,
 				ReleaseLinkIfIdle:       true,
 				SetTxStatus:             InErroredTransaction,
-				ProxyMsgSize:            6,
 			},
 			wantTraceFinished: true,
 		},
@@ -277,7 +284,6 @@ func TestPgMessageActions(t *testing.T) {
 			wantAction: PgMessageAction{
 				ProxyMsgToClient: &pgproto3.ErrorResponse{Message: "testing"},
 				DiscardUntilSync: true,
-				ProxyMsgSize:     15,
 			},
 			wantTraceFinished: true,
 		},
@@ -288,7 +294,16 @@ func TestPgMessageActions(t *testing.T) {
 			wantAction: PgMessageAction{
 				ProxyMsgToClient: &pgproto3.ErrorResponse{Message: "testing"},
 				DiscardUntilSync: true,
-				ProxyMsgSize:     15,
+			},
+			wantTraceFinished: true,
+		},
+		{
+			name:        "extended query error response for a Close the proxy sent",
+			msg:         &pgproto3.ErrorResponse{Message: "testing"},
+			expectation: ProxyCloseReply,
+			wantAction: PgMessageAction{
+				ProxyMsgToClient: &pgproto3.ErrorResponse{Message: "testing"},
+				DiscardUntilSync: true,
 			},
 			wantTraceFinished: true,
 		},
@@ -392,7 +407,6 @@ func TestPgMessageActions(t *testing.T) {
 			wantAction := PgMessageAction{
 				ProxyMsgToClient:        test.msg,
 				ResolveReplyExpectation: true,
-				ProxyMsgSize:            getMessageSize(test.msg),
 				AddNewPreparedStatement: test.wantAddNewPreparedStmt,
 			}
 			assert.EqualValues(wantAction, action, "for test %s", test.name)
@@ -400,7 +414,6 @@ func TestPgMessageActions(t *testing.T) {
 			assert.NoError(err, "for test %s", test.name)
 			wantAction := PgMessageAction{
 				ProxyMsgToClient:        test.msg,
-				ProxyMsgSize:            getMessageSize(test.msg),
 				AddNewPreparedStatement: test.wantAddNewPreparedStmt,
 			}
 			assert.EqualValues(wantAction, action, "for test %s", test.name)

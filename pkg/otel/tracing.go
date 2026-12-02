@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 // Package otel connects the proxy to caller-owned OpenTelemetry providers.
 package otel
 
@@ -82,7 +87,13 @@ func (s otelSpan) SetTag(key string, value any) {
 	s.span.SetAttributes(attr)
 }
 
-// PostgreSQL text and binary Bind parameters may contain invalid UTF-8. Escape
+// Sampled reports whether exporters will receive the span. Non-recording spans
+// can still carry a sampled parent context, so both checks are needed.
+func (s otelSpan) Sampled() bool {
+	return s.span.IsRecording() && s.span.SpanContext().IsSampled()
+}
+
+// SQL text, error messages and tag values may contain invalid UTF-8. Escape
 // only telemetry copies so protobuf encoding cannot drop the entire export batch.
 func escapeInvalidUTF8(value string) string {
 	if !utf8.ValidString(value) {

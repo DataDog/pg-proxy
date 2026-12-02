@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package protocol
 
 import (
@@ -44,7 +49,7 @@ func NewConnExchange(conn net.Conn, backend *pgproto3.Backend) ConnExchange {
 func (e ConnExchange) Send(msg pgproto3.BackendMessage) error {
 	buf, err := msg.Encode(nil)
 	if err != nil {
-		return fmt.Errorf("error encoding %T: %v", msg, err)
+		return fmt.Errorf("error encoding %T: %w", msg, err)
 	}
 
 	// Set before writing, so a failure here sends nothing. Writing first would
@@ -52,7 +57,7 @@ func (e ConnExchange) Send(msg pgproto3.BackendMessage) error {
 	// client's reply.
 	if authType, ok := authTypeFor(msg); ok {
 		if err := e.backend.SetAuthType(authType); err != nil {
-			return fmt.Errorf("error setting auth type for %T: %v", msg, err)
+			return fmt.Errorf("error setting auth type for %T: %w", msg, err)
 		}
 	}
 

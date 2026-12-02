@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package query
 
 import (
@@ -7,12 +12,14 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
+
+	pgproxy "github.com/DataDog/pg-proxy"
 )
 
 // LeaderSwitchoverHint is appended to error messages that match IsSwitchoverSignature,
 // both when annotating a proxied ErrorResponse and when building a FATAL response to
-// the client directly (see closeErrorResponse in the app).
-const LeaderSwitchoverHint = " (A postgres leader switchover may be in progress, errors are expected to last between 10 to 30 seconds. Page OrgStore team otherwise)"
+// the client directly (see closeErrorResponse in pkg/session).
+const LeaderSwitchoverHint = " (a PostgreSQL leader switchover may be in progress; retry shortly)"
 
 // IsSwitchoverSignature matches the three switchover SQLSTATEs by code+message.
 // Message check is required: same code can mean different root causes (e.g. 57P03 "starting up" vs "shutting down").
@@ -41,9 +48,6 @@ type PgMessageAction struct {
 	// If ProxyMsgToClient is non-nil, the contained message will be proxied
 	// to the client connected to this Session.
 	ProxyMsgToClient pgproto3.BackendMessage
-	// Size of ProxyMsg in bytes, will be zero if it does not exist
-	// Used to determine the buffer size of PG messages that will be proxied to the client
-	ProxyMsgSize int
 	// If ResolveReplyExpectation is true, the next reply expectation on the
 	// SessionLink is now resolved.
 	ResolveReplyExpectation bool
@@ -66,11 +70,11 @@ type PgMessageAction struct {
 // DecidePgMessageAction returns the set of actions to take to handle a message received
 // from Postgres to a Session's linked connection. This function also requires the next
 // reply expectation, to determine if the message resolves the expectation or not.
-// (See PgMessageAction docs for the set of actions.)
+// (See PgMessageAction docs for the set of actions.) It does not record rows: a
+// caller that forwards ProxyMsgToClient reports it with traceState.AddForwarded.
 func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpectation, traceState *TraceState) (PgMessageAction, error) {
 	action := PgMessageAction{
 		ProxyMsgToClient: msg, // currently, we always transparently proxy the msg back to the client.
-		ProxyMsgSize:     getHeaderMessageByteSize(),
 	}
 	traceState.AddMessage(msg)
 
@@ -93,12 +97,14 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 	case *pgproto3.CloseComplete:
 		if expectation == CloseReply {
 			action.ResolveReplyExpectation = true
+		} else if expectation == ProxyCloseReply {
+			action.ResolveReplyExpectation = true
+			action.ProxyMsgToClient = nil
 		} else {
 			return PgMessageAction{}, fmt.Errorf("expected a %s, but received %#v", expectation, m)
 		}
 
 	case *pgproto3.CommandComplete:
-		action.ProxyMsgSize = getCommandCompleteByteSize(m)
 		if expectation == ExecuteReply {
 			action.ResolveReplyExpectation = true
 		} else if expectation == QueryReply {
@@ -122,7 +128,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 			traceState.FinishTrace()
 			traceState.StartTrace(DataRoundTrips)
 		}
-		action.ProxyMsgSize = getRowDescriptionByteSize(m)
 		if expectation == DescribeReply {
 			action.ResolveReplyExpectation = true
 		} else if expectation == QueryReply {
@@ -139,7 +144,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.ParameterDescription:
-		action.ProxyMsgSize = getParameterDescriptionByteSize(m)
 		if expectation == DescribeReply {
 			// don't clear expectation, this ParameterDescription is part of a larger DescribeReply
 		} else {
@@ -154,10 +158,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.DataRow:
-		msgSize := getDataRowByteSize(m)
-		action.ProxyMsgSize = msgSize
-		traceState.rowsSize += msgSize
-		traceState.rowsNumber++
 		if expectation == ExecuteReply || expectation == QueryReply {
 			// don't clear expectation, this DataRow is part of a larger ExecuteReply or QueryReply
 		} else {
@@ -165,7 +165,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.ReadyForQuery:
-		action.ProxyMsgSize = getReadyForQueryByteSize(m)
 		if expectation == QueryReply || expectation == SyncReply {
 			var err error
 			action.SetTxStatus, err = TxStatusFromByte(m.TxStatus)
@@ -180,24 +179,20 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 
 	case *pgproto3.NoticeResponse:
 		// A Notice can occur at any time. It is not part of any expectation. Proxy it on.
-		action.ProxyMsgSize = getNoticeResponseByteSize(m)
 
 	case *pgproto3.ParameterStatus:
 		// A ParameterStatus update can occur at any time, or as part of a side effect from a client's SET query.
 		// It is not part of any expectation. Proxy it on.
-		action.ProxyMsgSize = getParameterStatusByteSize(m)
 
 	case *pgproto3.ErrorResponse:
-		traceState.FinishTrace(fmt.Errorf("code %s: %s", m.Code, m.Message))
+		traceState.finishTrace(pgproxy.OperationBackendError, fmt.Errorf("code %s: %s", m.Code, m.Message))
 		if m.Severity == "FATAL" {
 			// FATAL always closes the session; annotation happens in closeErrorResponse()
 			// to avoid double-appending the hint when the error is forwarded to the client.
-			action.ProxyMsgSize = getErrorResponseByteSize(m)
 			return PgMessageAction{}, pgconn.ErrorResponseToPgError(m)
 		}
 		annotateIfSwitchoverError(m)
-		action.ProxyMsgSize = getErrorResponseByteSize(m)
-		if expectation == ParseReply || expectation == BindReply || expectation == DescribeReply || expectation == ExecuteReply || expectation == CloseReply {
+		if expectation == ParseReply || expectation == BindReply || expectation == DescribeReply || expectation == ExecuteReply || expectation == CloseReply || expectation == ProxyCloseReply {
 			// This error was in response to an Extended Query Mode message. Postgres will discard all messages until a sync
 			action.DiscardUntilSync = true
 		} else if expectation == QueryReply || expectation == SyncReply {
@@ -209,7 +204,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.CopyData:
-		action.ProxyMsgSize = getCopyDataByteSize(m)
 		if expectation == QueryReply {
 			// don't clear expectation, this CopyData is part of a larger QueryReply
 		} else {
@@ -224,7 +218,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.CopyInResponse:
-		action.ProxyMsgSize = getCopyInResponseByteSize(m)
 		if expectation == QueryReply {
 			action.ResolveReplyExpectation = true // must flush Query, so need to resolve expectation
 		} else {
@@ -232,7 +225,6 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.CopyOutResponse:
-		action.ProxyMsgSize = getCopyOutResponseByteSize(m)
 		if expectation == QueryReply {
 			// don't clear expectation, this CopyOutResponse is part of a larger QueryReply
 		} else {

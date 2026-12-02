@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package topology
 
 const (
@@ -32,6 +37,12 @@ type LogicalDatabase struct {
 // runtime.
 type RuntimeConfig struct {
 	PostgresMessageBufferSize int
+	// ClientDisconnectTimer selects session.Config.ClientDisconnectTimer for
+	// every session.
+	ClientDisconnectTimer bool
+	// ReplyBufferPool lends pooled buffers to replies that outgrow a session's
+	// reply buffer. See session.Config.ReplyBufferPool.
+	ReplyBufferPool bool
 }
 
 // NormalizedWeight returns weight, applying the default for an unset value.

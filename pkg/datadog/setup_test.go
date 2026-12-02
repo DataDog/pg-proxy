@@ -1,13 +1,26 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package datadog_test
 
 import (
 	"bytes"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/DataDog/datadog-go/v5/statsd"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/stretchr/testify/require"
@@ -132,4 +145,181 @@ func TestFailedTracerStartStopsOwnedTracer(t *testing.T) {
 	span.Finish()
 	require.NoError(t, shutdown())
 	require.False(t, metrics.closed)
+}
+
+func TestSingleSpanSamplingWarning(t *testing.T) {
+	const childOperation = "Forwarding to postgres"
+	var sampledChildSent atomic.Bool
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0.4/traces" {
+			body, err := io.ReadAll(r.Body)
+			if err == nil && bytes.Contains(body, []byte(childOperation)) && bytes.Contains(body, []byte("_dd.span_sampling.mechanism")) {
+				sampledChildSent.Store(true)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(agent.Close)
+	for key, value := range map[string]string{
+		"DD_TRACE_AGENT_URL": agent.URL, "DD_TRACE_AGENT_PROTOCOL_VERSION": "0.4",
+		"DD_TRACE_ENABLED": "true", "DD_TRACE_STARTUP_LOGS": "false",
+		"DD_REMOTE_CONFIGURATION_ENABLED": "false", "DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false",
+		"DD_APPSEC_ENABLED": "false", "DD_RUNTIME_METRICS_ENABLED": "false", "DD_RUNTIME_METRICS_V2_ENABLED": "false",
+		"DD_TRACE_STATS_COMPUTATION_ENABLED": "false",
+		"DD_SPAN_SAMPLING_RULES":             "", "DD_SPAN_SAMPLING_RULES_FILE": "", "OTEL_TRACES_EXPORTER": "",
+	} {
+		t.Setenv(key, value)
+	}
+	const ruleJSON = `[{"name":"Forwarding to postgres","sample_rate":1}]`
+	rulesFile := filepath.Join(t.TempDir(), "rules.json")
+	require.NoError(t, os.WriteFile(rulesFile, []byte(ruleJSON), 0o600))
+	spanRules := tracer.SpanSamplingRules(tracer.Rule{NameGlob: childOperation, Rate: 1})
+	traceRules := tracer.TraceSamplingRules(tracer.Rule{Rate: 1})
+	for _, tc := range []struct {
+		name        string
+		mode        proxydatadog.ChildSpanMode
+		env         map[string]string
+		rules       []tracer.SamplingRule
+		metrics     pgproxy.MetricsClient
+		wantSampled bool
+		warn        bool
+	}{
+		{name: "default with inline rule", env: map[string]string{"DD_SPAN_SAMPLING_RULES": ruleJSON}, wantSampled: true, warn: true},
+		{name: "default without metrics", metrics: &pgproxy.NoopMetrics{}, rules: spanRules},
+		{name: "sampled with rule file", mode: proxydatadog.ChildSpansSampled, env: map[string]string{"DD_SPAN_SAMPLING_RULES_FILE": rulesFile}, wantSampled: true, warn: true},
+		{name: "sampled with Go span rules", mode: proxydatadog.ChildSpansSampled, rules: spanRules, wantSampled: true, warn: true},
+		{name: "sampled with Go trace rules", mode: proxydatadog.ChildSpansSampled, rules: traceRules, wantSampled: true},
+		{name: "sampled with unrelated tracer options", mode: proxydatadog.ChildSpansSampled, wantSampled: true},
+		{name: "full with Go span rules", mode: proxydatadog.ChildSpansFull, rules: spanRules},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			var logs bytes.Buffer
+			sampledChildSent.Store(false)
+			metrics := tc.metrics
+			if metrics == nil {
+				metrics = &ownedMetrics{}
+			}
+			deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+				Dependencies:  pgproxy.Dependencies{Metrics: metrics},
+				ChildSpanMode: tc.mode,
+				TracerOptions: []tracer.StartOption{tracer.WithService("app")},
+				SamplingRules: tc.rules,
+				LogWriter:     &logs,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, shutdown()) })
+			const warning = "single-span sampling rules cannot keep child spans skipped in sampled mode"
+			if tc.warn {
+				require.Equal(t, 1, strings.Count(logs.String(), warning))
+				require.Contains(t, logs.String(), `"status":"WARN"`)
+				require.Contains(t, logs.String(), "Use full mode")
+			} else {
+				require.NotContains(t, logs.String(), warning)
+			}
+
+			root, _ := deps.Tracer.StartRoot("query", "SELECT 1")
+			root.SetTag(ext.ManualDrop, true)
+			require.False(t, root.(pgproxy.SamplingReporter).Sampled())
+			reporter, recordsOperations := root.(pgproxy.OperationMetricsReporter)
+			require.Equal(t, tc.wantSampled, recordsOperations)
+			if recordsOperations {
+				require.False(t, reporter.KeepChildSpans())
+			}
+			if !tc.wantSampled {
+				root.StartChild(childOperation).Finish(nil)
+			}
+			root.Finish(nil)
+			require.NoError(t, shutdown())
+			require.Equal(t, !tc.wantSampled, sampledChildSent.Load())
+		})
+	}
+}
+
+func TestNativeMetricsAggregateDistributionSamples(t *testing.T) {
+	const samples = 100
+	for _, tc := range []struct {
+		name  string
+		opts  []statsd.Option
+		lines int // lines for the metric context
+	}{
+		{name: "default aggregates in the client", lines: 1},
+		{name: "StatsdOptions can turn it off", opts: []statsd.Option{statsd.WithoutClientSideAggregation()}, lines: samples},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = agent.Close() })
+			_, port, err := net.SplitHostPort(agent.LocalAddr().String())
+			require.NoError(t, err)
+			t.Setenv("DD_AGENT_HOST", "")
+			t.Setenv("DD_DOGSTATSD_URL", "")
+			t.Setenv("DD_DOGSTATSD_PORT", port)
+
+			deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+				Dependencies:  pgproxy.Dependencies{Tracer: pgproxy.NoopTracer{}, LogHandler: slog.NewTextHandler(io.Discard, nil)},
+				StatsdOptions: tc.opts,
+			})
+			require.NoError(t, err)
+			for i := range samples {
+				require.NoError(t, deps.Metrics.Distribution("test.latency", float64(i), []string{"db:app_db"}, 1))
+			}
+			require.NoError(t, shutdown(), "closing the client flushes its aggregator")
+
+			var lines, values int
+			buf := make([]byte, 65536)
+			for {
+				require.NoError(t, agent.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+				n, _, err := agent.ReadFrom(buf)
+				if err != nil {
+					break // nothing more arrived
+				}
+				for _, line := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
+					head, _, found := strings.Cut(line, "|")
+					if !found || !strings.HasPrefix(head, "test.latency:") {
+						continue
+					}
+					lines++
+					values += strings.Count(head, ":")
+				}
+			}
+			require.Equal(t, tc.lines, lines)
+			require.Equal(t, samples, values, "every sample must reach the agent")
+		})
+	}
+}
+
+func TestOperationMetricsFlushBeforeDefaultInterval(t *testing.T) {
+	t.Setenv("DD_AGENT_HOST", "")
+	t.Setenv("DD_TRACE_ENABLED", "false")
+	t.Setenv("DD_SPAN_SAMPLING_RULES", "")
+	t.Setenv("DD_SPAN_SAMPLING_RULES_FILE", "")
+	t.Setenv("OTEL_TRACES_EXPORTER", "")
+
+	agent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = agent.Close() })
+	t.Setenv("DD_DOGSTATSD_URL", "udp://"+agent.LocalAddr().String())
+
+	deps, shutdown, err := proxydatadog.Start(proxydatadog.Options{
+		LogWriter:     io.Discard,
+		StatsdOptions: []statsd.Option{statsd.WithoutTelemetry()},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, shutdown()) })
+
+	const metric = "pg_proxy.trace_operations.latency_us"
+	require.NoError(t, agent.SetReadDeadline(time.Now().Add(1500*time.Millisecond)))
+	require.NoError(t, deps.Metrics.Distribution(metric, 42, []string{"operation:handling_messages"}, 1))
+	buf := make([]byte, 65536)
+	for {
+		n, _, err := agent.ReadFrom(buf)
+		require.NoError(t, err, "aggregated sample must arrive before the SDK's 2-second default")
+		if strings.Contains(string(buf[:n]), metric+":42|d") {
+			break
+		}
+	}
 }

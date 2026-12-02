@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package session
 
 import (
@@ -198,7 +203,7 @@ func TestDrainDoesNotStartNewTransactionAfterCurrentOneEnds(t *testing.T) {
 	errResp, ok := drainMsg.(*pgproto3.ErrorResponse)
 	assert.True(ok, "expected ErrorResponse but got %#v", drainMsg)
 	assert.Equal(pgerrcode.AdminShutdown, errResp.Code)
-	assert.True(strings.HasPrefix(errResp.Message, orgstoreClientDrainPrefix), errResp.Message)
+	assert.True(strings.HasPrefix(errResp.Message, clientDrainPrefix), errResp.Message)
 
 	// The session terminated cleanly via drain().
 	select {
@@ -309,7 +314,7 @@ func TestDrainWaitsForAutocommitQuery(t *testing.T) {
 			require.True(t, ok, "expected a drain error, got %T", msg)
 			require.Equal(t, "FATAL", drainError.Severity)
 			require.Equal(t, pgerrcode.AdminShutdown, drainError.Code)
-			require.True(t, strings.HasPrefix(drainError.Message, orgstoreClientDrainPrefix), drainError.Message)
+			require.True(t, strings.HasPrefix(drainError.Message, clientDrainPrefix), drainError.Message)
 
 			select {
 			case <-done:
@@ -493,6 +498,10 @@ func TestRIFSlotHeldExactlyForCheckoutDuration_TerminateMidCheckout(t *testing.T
 // liveness probe, and the underlying conn subsequently returning an error/EOF)
 // causes handleTransaction's inner loop to close the session, releasing the slot.
 func TestRIFSlotHeldExactlyForCheckoutDuration_ClientDisconnectMidCheckout(t *testing.T) {
+	forEachDisconnectMonitor(t, testRIFSlotHeldExactlyForCheckoutDurationClientDisconnectMidCheckout)
+}
+
+func testRIFSlotHeldExactlyForCheckoutDurationClientDisconnectMidCheckout(t *testing.T, timer bool) {
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -504,6 +513,7 @@ func TestRIFSlotHeldExactlyForCheckoutDuration_ClientDisconnectMidCheckout(t *te
 	backend.loadShedder = shedder
 	session := newPortableSession(context.Background(), pgproto3.NewBackend(clientConn, clientConn), clientConn, backend, func(cfg *Config) {
 		cfg.LivenessProbe = probe
+		cfg.ClientDisconnectTimer = timer
 	})
 
 	done := make(chan error, 1)
@@ -558,8 +568,12 @@ func TestRIFSlotHeldExactlyForCheckoutDuration_ClientDisconnectMidCheckout(t *te
 // loop force-releases the link (ending the checkout without dispatching the
 // triggering message), releasing the slot on the *old* state's shedder.
 func TestRIFSlotHeldExactlyForCheckoutDuration_StateRemapMidCheckout(t *testing.T) {
+	forEachDisconnectMonitor(t, testRIFSlotHeldExactlyForCheckoutDurationStateRemapMidCheckout)
+}
+
+func testRIFSlotHeldExactlyForCheckoutDurationStateRemapMidCheckout(t *testing.T, timer bool) {
 	assert := assert.New(t)
-	session, fakeClient, fakePg, backend, closer := newRunningTestSessionWithBackend(t)
+	session, fakeClient, fakePg, backend, closer := newRunningTestSessionWithBackend(t, withDisconnectTimer(timer))
 	session.SetLivenessProbe(&fakeLivenessProbe{})
 	defer closer()
 	oldShedder := backend.loadShedder

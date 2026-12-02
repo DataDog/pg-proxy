@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package listener
 
 import (
@@ -62,6 +67,9 @@ func TestStartupFailureSanitization(t *testing.T) {
 		cause         error
 	}{
 		{"resolve_startup", "startup_failure", errors.New(secret)},
+		{"resolve_startup", "logical_database_not_configured", ErrLogicalDatabaseNotConfigured},
+		{"resolve_startup", "backend_not_ready", ErrBackendNotReady},
+		{"resolve_startup", "startup_failure", StartupError(secret)},
 		{"authenticate", "startup_failure", errors.New(secret)},
 		{"authenticate", "authentication_failed", ErrAuthenticationFailed},
 		{"authenticate", "invalid_credentials", ErrInvalidCredentials},

@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package prepared
 
 import (
@@ -216,4 +221,19 @@ func (p *PreparedStatementsSuite) TestFindKnownNamedStmtFromClientName_AutoCache
 	// For the auto-cached statement, it should find the pending one
 	foundStmt = p.pStmtState.FindKnownNamedStmtFromClientName("")
 	assert.True(p.T(), PreparedStatementEquivalent(autoCachedPStmt, foundStmt))
+}
+
+func TestVerdictJudgedOnFirstCall(t *testing.T) {
+	stmt := CreatePreparedStatement("", "", "SET search_path = app", nil)
+	assert.False(t, Judged(stmt), "creating a statement scans nothing")
+	assert.True(t, stmt.MayChangeSession())
+	assert.True(t, Judged(stmt), "the verdict is cached")
+
+	clean := CreatePreparedStatement("", "", "SELECT 1", nil)
+	assert.False(t, clean.MayChangeSession())
+	assert.True(t, Judged(clean), "a clean verdict is cached too")
+
+	queued := createQueuedPreparedStmt(createQueuedPreparedStmt(stmt, true), false)
+	assert.Same(t, stmt, Unwrap(queued), "Unwrap removes every queue wrapper")
+	assert.True(t, Judged(queued))
 }

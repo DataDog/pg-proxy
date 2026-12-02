@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package session
 
 import (
@@ -27,6 +32,8 @@ var _ link.Link = (*testLink)(nil)
 
 type testLink struct {
 	calls                  testLinkCalls
+	marks                  link.SessionMarks
+	usesMarks              bool // UsesSessionMarks
 	send                   func(pgproto3.FrontendMessage, query.ReplyExpectation)
 	flush                  func() error
 	receive                func() (pgproto3.BackendMessage, error)
@@ -91,6 +98,12 @@ func (l *testLink) ResolveNextExpectation() {
 		l.resolveNextExpectation()
 	}
 }
+func (l *testLink) DiscardingUntilSync() bool { return false }
+func (l *testLink) MarkSession(marks link.SessionMarks) {
+	l.marks |= marks
+}
+func (l *testLink) UsesSessionMarks() bool { return l.usesMarks }
+
 func (l *testLink) DiscardUntilSync() {
 	l.calls.discardUntilSync++
 	if l.discardUntilSync != nil {
@@ -270,9 +283,9 @@ type fakeLivenessProbe struct {
 func (p *fakeLivenessProbe) IsDisconnected() bool { return p.disconnected.Load() }
 func (p *fakeLivenessProbe) triggerDisconnect()   { p.disconnected.Store(true) }
 
-func newRunningTestSession(t *testing.T) (*Session, *pgproto3.Frontend, *pgproto3.Backend, func()) {
+func newRunningTestSession(t *testing.T, configure ...func(*Config)) (*Session, *pgproto3.Frontend, *pgproto3.Backend, func()) {
 	t.Helper()
-	s, fakeClient, fakePG, _, closer := newRunningTestSessionWithBackend(t)
+	s, fakeClient, fakePG, _, closer := newRunningTestSessionWithBackend(t, configure...)
 	return s, fakeClient, fakePG, closer
 }
 
@@ -375,7 +388,7 @@ func TestClientEOFMarksClientDisconnectedAndCountsDestroyedBackend(t *testing.T)
 	assert.True(t, s.ClientDisconnected())
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{idle: 1, release: 1})
 }
 
@@ -401,7 +414,7 @@ func TestTerminateMarksClientDisconnectedAndCountsDestroyedBackend(t *testing.T)
 	assert.True(t, s.ClientDisconnected())
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{idle: 1, release: 1})
 }
 
@@ -420,7 +433,7 @@ func TestCloseDoesNotCountIdleBackendOnClientDisconnect(t *testing.T) {
 	s.Close(io.EOF)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Empty(t, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Empty(t, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{idle: 1, release: 1})
 }
 
@@ -436,7 +449,7 @@ func TestCloseDoesNotCountBackendEOFAsClientDisconnect(t *testing.T) {
 	s.Close(fmt.Errorf("backend receive failed: %w", io.EOF))
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Empty(t, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Empty(t, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{release: 1})
 }
 
@@ -472,7 +485,7 @@ func TestClientWriteFailureCountsDestroyedBackendBeforeMonitor(t *testing.T) {
 		s.Close(err)
 
 		tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-		assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+		assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 		backendLink.assertCalls(t, testLinkCalls{flush: 1, receive: 1, nextExpectation: 1, idle: 1, release: 1})
 	})
 }
@@ -501,7 +514,7 @@ func TestAfterFlushActionWriteFailureCountsDestroyedBackendBeforeMonitor(t *test
 		ProxyMsgToPg:  &pgproto3.Flush{},
 		FlushPostgres: true,
 		AfterFlushAction: &actions.ClientMessageAction{
-			ReplyMsgToClient: &pgproto3.CloseComplete{},
+			ReplyMsgsToClient: []pgproto3.BackendMessage{&pgproto3.CloseComplete{}},
 		},
 	})
 	assert.ErrorContains(t, err, "error flushing proxied msg(s) to client")
@@ -510,7 +523,7 @@ func TestAfterFlushActionWriteFailureCountsDestroyedBackendBeforeMonitor(t *test
 	s.Close(err)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{send: 1, flush: 1, nextExpectation: 1, idle: 1, release: 1})
 }
 
@@ -547,7 +560,7 @@ func TestSyntheticParseCompleteWriteFailureCountsDestroyedBackendBeforeMonitor(t
 	s.Close(err)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{send: 1, flush: 1, nextExpectation: 1, idle: 1, release: 1, hasExisting: 1})
 }
 
@@ -573,26 +586,39 @@ func TestCloseDoesNotDoubleCountBackendDestroyedByClientMonitor(t *testing.T) {
 	s.Close(io.EOF)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:force_close")
-	assert.Equal(t, []int64{1}, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Equal(t, []int64{1}, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 
 	releaseTags := append(s.MetricTags(), "reason:client_disconnect", "path:release")
-	assert.Empty(t, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", releaseTags))
+	assert.Empty(t, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", releaseTags))
 	backendLink.assertCalls(t, testLinkCalls{idle: 1, release: 1, forceClose: 1})
 }
 
 func TestFailedForceCloseDoesNotCountBackendDestroyed(t *testing.T) {
 	metrics := newLifecycleRecordingMetrics(t)
-	s := New(Config{
-		Context:    context.Background(),
-		Client:     &testClient{},
-		MetricTags: []string{"user:testuser", "database:testdatabase", "client_service_account:testclient"},
-	})
 	backendLink := &testLink{forceClose: func() bool { return false }}
+	s := New(Config{
+		Context:     context.Background(),
+		Client:      &testClient{},
+		InitialLink: backendLink,
+		MetricTags:  []string{"user:testuser", "database:testdatabase", "client_service_account:testclient"},
+	})
 	s.ForceCloseBackendOnClientDisconnect(backendLink)
 
 	tags := append(s.MetricTags(), "reason:client_disconnect", "path:force_close")
-	assert.Empty(t, metrics.countValues("dd.orgstore.pg_proxy.sessions.connections.destroyed", tags))
+	assert.Empty(t, metrics.countValues("datadog.pg_proxy.sessions.connections.destroyed", tags))
 	backendLink.assertCalls(t, testLinkCalls{forceClose: 1})
+}
+
+// TestForceCloseSkipsReleasedLink: once the session releases a link, forcing it
+// closed is a no-op, even for a link that does not fence itself.
+func TestForceCloseSkipsReleasedLink(t *testing.T) {
+	backendLink := &testLink{forceClose: func() bool { return true }}
+	s := New(Config{Context: context.Background(), Client: &testClient{}, InitialLink: backendLink})
+	s.releaseCurrentLink(false)
+
+	s.ForceCloseBackendOnClientDisconnect(backendLink)
+
+	backendLink.assertCalls(t, testLinkCalls{release: 1})
 }
 
 // TestFatal57P03_SessionReceivesSwitchoverHint verifies the end-to-end FATAL path:
@@ -637,14 +663,19 @@ func TestFatal57P03_SessionReceivesSwitchoverHint(t *testing.T) {
 }
 
 // TestClientMonitorConcurrentLinkAccess verifies that the monitor goroutine
-// and the session goroutine can concurrently access s.link without a data
-// race. The monitor reads s.link (under linkMu) to call ForceClose, while the
-// session goroutine writes s.link = nil (under linkMu) when releasing an
-// idle link. With race = "on" this test would fail if the mutex were missing.
+// and the session goroutine can force-close and release a link concurrently
+// without a data race. The monitor loads the link's AbortHandle to call
+// ForceClose, while the session goroutine marks that handle released and
+// clears the link when releasing an idle link. With race = "on" this test
+// would fail if that handoff were unsynchronized.
 func TestClientMonitorConcurrentLinkAccess(t *testing.T) {
+	forEachDisconnectMonitor(t, testClientMonitorConcurrentLinkAccess)
+}
+
+func testClientMonitorConcurrentLinkAccess(t *testing.T, timer bool) {
 	t.Run("reused_buffer", func(t *testing.T) {
 		probe := &fakeLivenessProbe{}
-		s, fakeClient, fakePG, closer := newRunningTestSession(t)
+		s, fakeClient, fakePG, closer := newRunningTestSession(t, withDisconnectTimer(timer))
 		s.SetLivenessProbe(probe)
 		defer closer()
 
@@ -657,16 +688,16 @@ func TestClientMonitorConcurrentLinkAccess(t *testing.T) {
 
 		// Trigger client disconnect and give the monitor time to poll (it ticks
 		// every 100ms). The session goroutine is blocked on link.Receive()
-		// waiting for PG, so the monitor will detect the disconnect, read s.link
-		// (under linkMu), and call ForceClose(). Since the test SessionLink has
-		// conn=nil, ForceClose is a no-op — we still need PG's response to unblock
-		// Receive().
+		// waiting for PG, so the monitor will detect the disconnect, load the
+		// link's AbortHandle, and call ForceClose() through it. Since the test
+		// SessionLink has conn=nil, ForceClose is a no-op — we still need PG's
+		// response to unblock Receive().
 		probe.triggerDisconnect()
 		time.Sleep(200 * time.Millisecond)
 
 		// PG responds with ReadyForQuery{I}. The session goroutine unblocks,
-		// acquires linkMu, and writes s.link = nil. If the mutex were missing,
-		// this would race with the monitor's read above.
+		// marks the AbortHandle released, and clears the link. Without that
+		// handoff, this would race with the monitor's force-close above.
 		fakePG.Send(&pgproto3.EmptyQueryResponse{})
 		fakePG.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		require.NoError(t, fakePG.Flush())

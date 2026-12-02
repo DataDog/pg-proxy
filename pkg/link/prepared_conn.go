@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package link
 
 import (
@@ -11,10 +16,15 @@ import (
 const (
 	customDataPreparedStmtsKey = "preparedStmts"
 	customDataStatsKey         = "preparedStmtsStats"
+	customDataAuditBaselineKey = "resetAuditBaseline" // an auditBaseline
+	// customDataResetSkippedKey is set while the connection's last release skipped
+	// the reset, so it may hold another checkout's unnamed statement, until the
+	// next link takes it over.
+	customDataResetSkippedKey = "resetSkipped"
 
-	connPreparedStmtDeallocatedCount = "dd.orgstore.pg_proxy.sessions.connections.prepared_stmt.deallocated.count"
-	connPreparedStmtCreatedCount     = "dd.orgstore.pg_proxy.sessions.connections.prepared_stmt.created.count"
-	connPreparedStmtMaxUsage         = "dd.orgstore.pg_proxy.sessions.connections.prepared_stmt.max_usage"
+	connPreparedStmtDeallocatedCount = "pg_proxy.sessions.connections.prepared_stmt.deallocated.count"
+	connPreparedStmtCreatedCount     = "pg_proxy.sessions.connections.prepared_stmt.created.count"
+	connPreparedStmtMaxUsage         = "pg_proxy.sessions.connections.prepared_stmt.max_usage"
 )
 
 // statistics associated with a connection

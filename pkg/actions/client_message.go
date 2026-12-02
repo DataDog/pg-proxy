@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package actions
 
 import (
@@ -6,15 +11,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/classifier"
+	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/prepared"
 	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
 // ClientMessageAction contains a set of actions the proxy will take to handle
@@ -27,10 +33,9 @@ type ClientMessageAction struct {
 	// will be added to the SessionLink. Once `FlushPostgres` is triggered, the
 	// Session will block until *all* reply expectations are resolved.
 	AddReplyExpectation query.ReplyExpectation
-	// If ReplyMsgToClient is non-nil, the contained message will be immediately
-	// flushed back to the client as a reply. (This action allows the proxy to intercept
-	// a message and create its own reply instead of proxying to the Postgres server).
-	ReplyMsgToClient pgproto3.BackendMessage
+	// ReplyMsgsToClient is sent in order and flushed back to the client as one reply.
+	// This allows the proxy to answer locally instead of proxying to Postgres.
+	ReplyMsgsToClient []pgproto3.BackendMessage
 	// If FlushPostgres is true, any buffered proxied messages are flushed on the
 	// SessionLink connection to Postgres, and then the Session enters a blocking loop
 	// to receive messages from the PostgresServer until *all* reply expectations are resolved.
@@ -39,7 +44,7 @@ type ClientMessageAction struct {
 	// with which read traffic is distributed or a replica pool of a state's cluster
 	HandleReadQuery bool
 	// If AfterFlushAction is not nil and FlushPostgres is true, it will first flush all buffered messages to PG and then execute this action.
-	// This is useful for cases such as sending a ReplyMsgToClient after processing all previously received messages.
+	// This is useful for sending ReplyMsgsToClient after processing all previously received messages.
 	AfterFlushAction *ClientMessageAction
 	// If DiscardUntilSync is true, the Session should proceed to discard all incoming messages from the client until a Sync is received.
 	DiscardUntilSync bool
@@ -49,12 +54,45 @@ type ClientMessageAction struct {
 	// If CheckExistingPreparedStmt is not nil, check that the SessionLink's connection has this prepared statement
 	// created, otherwise create it.
 	CheckExistingPreparedStmt prepared.PreparedStatement
+	// If EnsureUnnamedPreparedStmt is true, the client's unnamed prepared statement is re-created on the
+	// SessionLink's connection before the message is proxied, if that connection does not have it.
+	EnsureUnnamedPreparedStmt bool
+	// If InvalidateUnnamedPreparedStmt is true, the message destroys the client's unnamed prepared
+	// statement in PostgreSQL: a simple Query, including one the proxy answers locally, or a Close
+	// of the unnamed statement. The Session must forget it before replying or proxying the message.
+	InvalidateUnnamedPreparedStmt bool
 	// If DeallocatePreparedStmt is not nil, deallocate the prepared statement with the given client name.
 	DeallocatePreparedStmt prepared.PreparedStatement
 	// If UpdateAutoCachedUnnamedPreparedStmt is not nil, update the prepared statement in the Session's state.
 	// This is only valid for replacing auto-cached unnamed prepared statements, as named prepared statements must be deallocated
 	// before the name can be reused.
 	UpdateAutoCachedUnnamedPreparedStmt prepared.PreparedStatement
+}
+
+// SessionMarks returns what proxying the action's message may do to session state:
+// running a simple Query's text, or the statement a Bind names. Judging scans SQL
+// text, which only some reset modes need, so the session calls it just before
+// sending, and only for a link that uses the marks. stmts and unnamed are the
+// session's prepared statements and its confirmed unnamed statement then.
+func (action *ClientMessageAction) SessionMarks(stmts prepared.PreparedStatementState, unnamed prepared.PreparedStatement) link.SessionMarks {
+	switch m := action.ProxyMsgToPg.(type) {
+	case *pgproto3.Query:
+		return sessionMarks(sessionsql.ScanEither(m.String), link.MarkClientSQL)
+	case *pgproto3.Bind:
+		if action.EnsureUnnamedPreparedStmt {
+			return bindSessionMarks(stmts, unnamed)
+		}
+		// DecideClientMessageAction renamed the Bind to the statement's proxy name.
+		stmt := action.CheckExistingPreparedStmt
+		if stmt == nil && m.PreparedStatement != "" {
+			stmt = stmts.FindPendingNamedStmtFromProxyName(m.PreparedStatement)
+		}
+		if stmt == nil {
+			return link.MarkPreparedStmt // the proxy cannot tell what it runs
+		}
+		return sessionMarks(stmt.MayChangeSession(), link.MarkPreparedStmt)
+	}
+	return 0
 }
 
 // PGQueryProtocolType represents the Postgres query protocol used by a client message.
@@ -77,6 +115,12 @@ type State struct {
 	PreparedStatements       prepared.PreparedStatementState
 }
 
+// UsesUnnamedStmt reports whether name denotes the session's plain unnamed
+// statement, which is neither named nor auto-cached under a proxy name.
+func (s State) UsesUnnamedStmt(name string) bool {
+	return !prepared.IsNamedPreparedStmt(name) && !s.AutoPreparedStmtsEnabled
+}
+
 // Hooks keeps embedder-specific observability outside the decision engine.
 // Every callback is optional.
 type Hooks struct {
@@ -86,8 +130,10 @@ type Hooks struct {
 	QueryClassificationFailed func(string, PGQueryProtocolType, error)
 	QueryParseFinished        func(string, PGQueryProtocolType, time.Duration)
 	NamedPreparedStmtObserved func(string, string)
-	BindParametersObserved    func(string)
-	ErrorActionCreated        func(*pgproto3.ErrorResponse, error)
+	// Deprecated: never called. Sessions record Bind values as db.parameters.N
+	// root-span tags instead.
+	BindParametersObserved func(string)
+	ErrorActionCreated     func(*pgproto3.ErrorResponse, error)
 }
 
 // DecideClientMessageAction returns the set of actions to take to handle a message received
@@ -101,8 +147,8 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		// There is nothing to flush to Postgres (no session link). Send
 		// ReadyForQuery directly to the client and clear the discard flag.
 		return ClientMessageAction{
-			ReplyMsgToClient: &pgproto3.ReadyForQuery{TxStatus: 'I'},
-			DiscardUntilSync: false,
+			ReplyMsgsToClient: []pgproto3.BackendMessage{&pgproto3.ReadyForQuery{TxStatus: 'I'}},
+			DiscardUntilSync:  false,
 		}, nil
 	}
 
@@ -117,7 +163,9 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 			AddReplyExpectation: query.QueryReply,
 			FlushPostgres:       true,
 		}
-		return handleClientQuery(m.String, SimpleQueryProtocol, action, state, hooks)
+		action, err := handleClientQuery(m, m.String, SimpleQueryProtocol, action, state, hooks)
+		action.InvalidateUnnamedPreparedStmt = true
+		return action, err
 
 	case *pgproto3.Parse:
 		clientName := m.Name
@@ -130,10 +178,10 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 
 		// handle unnamed prepared statements (and that are not autocached)
-		if !prepared.IsNamedPreparedStmt(m.Name) && !state.AutoPreparedStmtsEnabled {
-			// TODO: https://datadoghq.atlassian.net/browse/ORGSTORE-1124
-			// Update in Phase 2
-			return handleClientQuery(m.Query, ExtendedQueryProtocol, action, state, hooks)
+		if state.UsesUnnamedStmt(m.Name) {
+			// TODO: track unnamed prepared statements across backend releases
+			// instead of treating them as one-off queries.
+			return handleClientQuery(m, m.Query, ExtendedQueryProtocol, action, state, hooks)
 		}
 		if hooks.NamedPreparedStmtObserved != nil {
 			hooks.NamedPreparedStmtObserved(m.Name, m.Query)
@@ -156,7 +204,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 				ProxyMsgToPg:  &pgproto3.Flush{},
 				FlushPostgres: true,
 				AfterFlushAction: &ClientMessageAction{
-					ReplyMsgToClient: &pgproto3.ParseComplete{},
+					ReplyMsgsToClient: []pgproto3.BackendMessage{&pgproto3.ParseComplete{}},
 				},
 			}
 			// if it's an auto-cached unnamed prepared statement, it's valid to reuse its name
@@ -176,7 +224,11 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		// if attempting to describe an unnamed statement or a named portal, no action needed
 		// portals only exist for the duration of the transaction, so there is no risk of conflict
 		clientName := m.Name
-		if m.ObjectType == 'P' || (!prepared.IsNamedPreparedStmt(clientName) && !state.AutoPreparedStmtsEnabled) {
+		if m.ObjectType == 'P' {
+			return action, nil
+		}
+		if state.UsesUnnamedStmt(clientName) {
+			action.EnsureUnnamedPreparedStmt = true
 			return action, nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
@@ -191,29 +243,28 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 	case *pgproto3.Close:
 		// It is not an error to issue Close against a nonexistent statement or portal name, so do not need to check
 		clientName := m.Name
-		if (prepared.IsNamedPreparedStmt(clientName) || state.AutoPreparedStmtsEnabled) && m.ObjectType == 'S' { // named prepared statement
+		if !state.UsesUnnamedStmt(clientName) && m.ObjectType == 'S' { // named prepared statement
 			return ClientMessageAction{
 				ProxyMsgToPg:  &pgproto3.Flush{},
 				FlushPostgres: true,
 				AfterFlushAction: &ClientMessageAction{
-					ReplyMsgToClient:       &pgproto3.CloseComplete{},
+					ReplyMsgsToClient:      []pgproto3.BackendMessage{&pgproto3.CloseComplete{}},
 					DeallocatePreparedStmt: state.PreparedStatements.FindKnownNamedStmtFromClientName(clientName),
 				},
 			}, nil
 		}
-		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.CloseReply}, nil
+		return ClientMessageAction{
+			ProxyMsgToPg:                  m,
+			AddReplyExpectation:           query.CloseReply,
+			InvalidateUnnamedPreparedStmt: m.ObjectType == 'S' && clientName == "",
+		}, nil
 
 	case *pgproto3.Bind:
-		// TODO handle tracing named prepared statements
-		if hooks.BindParametersObserved != nil {
-			if params := GetParameterString(m); params != "" {
-				hooks.BindParametersObserved(params)
-			}
-		}
 		action := ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.BindReply}
 		// handle unnamed prepared statements with no auto-caching
 		clientName := m.PreparedStatement
-		if !prepared.IsNamedPreparedStmt(clientName) && !state.AutoPreparedStmtsEnabled {
+		if state.UsesUnnamedStmt(clientName) {
+			action.EnsureUnnamedPreparedStmt = true
 			return action, nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
@@ -258,18 +309,15 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 
 // handleClientQuery processes a sql string received as either a Query or Parse FrontendMessage.
 // Classification failures still return the original action so the query is forwarded.
-func handleClientQuery(sql string, protocol PGQueryProtocolType, action ClientMessageAction, state State, hooks Hooks) (ClientMessageAction, error) {
+func handleClientQuery(msg pgproto3.FrontendMessage, sql string, protocol PGQueryProtocolType, action ClientMessageAction, state State, hooks Hooks) (ClientMessageAction, error) {
 	if hooks.QueryObserved != nil {
 		hooks.QueryObserved(sql, protocol)
 	}
-	if IsPGXPing(sql) {
-		// don't propagate pings from pgx clients to postgres since pgx also sends pings from the proxy itself
-		// i.e. for each query sent from a pgx client, postgres would receive three pings
-		// by intercepting this pgx client ping, postgres should receive one ping per query
-		// the pgx client only sends pings using the simple protocol with a Query message
-		// there is an assumption here that the proxy has no buffered messages that it needs to send to the Proxy at this time
-		// otherwise, we would need to flush them first and then determine if we should send this back
-		return ClientMessageAction{ReplyMsgToClient: &pgproto3.ReadyForQuery{TxStatus: 'I'}}, nil
+	if IsIdlePGXPing(msg, state) {
+		return ClientMessageAction{ReplyMsgsToClient: []pgproto3.BackendMessage{
+			&pgproto3.EmptyQueryResponse{},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		}}, nil
 	}
 	// Only parse the query if dynamic routing is enabled, as we only use the parsing result
 	// to determine if it's a read query for routing purposes
@@ -299,6 +347,33 @@ func handleClientQuery(sql string, protocol PGQueryProtocolType, action ClientMe
 	return action, nil
 }
 
+// sessionMarks converts a scanner verdict to the marks a link records. source is
+// the mark for a possible session change.
+func sessionMarks(mayChangeSession bool, source link.SessionMarks) link.SessionMarks {
+	if mayChangeSession {
+		return source
+	}
+	return 0
+}
+
+// bindSessionMarks returns the marks for a Bind of the unnamed statement, which the
+// proxy does not keep in the prepared statement state once confirmed. One still
+// pending in this pipeline, including the copy the session re-creates on a new link,
+// is the one the Bind refers to, so it wins over unnamed, the client's confirmed
+// one. A confirmed entry for "" is one auto-caching left before it was turned
+// off, which this Bind does not run. A Bind the proxy cannot match to a Parse may
+// run anything.
+func bindSessionMarks(stmts prepared.PreparedStatementState, unnamed prepared.PreparedStatement) link.SessionMarks {
+	stmt := stmts.FindPendingNamedStmtFromClientName("")
+	if stmt == nil {
+		stmt = unnamed
+	}
+	if stmt == nil {
+		return link.MarkPreparedStmt
+	}
+	return sessionMarks(stmt.MayChangeSession(), link.MarkPreparedStmt)
+}
+
 // ShouldDiscardUntilSync reports whether the proxy should skip the message.
 // When an error occurs, the proxy will discard all future messages until a Sync is properly handled.
 func ShouldDiscardUntilSync(discard bool, msg pgproto3.FrontendMessage) bool {
@@ -319,13 +394,35 @@ func CreateProxyPreparedStmt(clientName, sql string, parameterOIDs []uint32, aut
 
 // CreateProxyPreparedStmtName returns the stable proxy name for a SQL/OID pair.
 func CreateProxyPreparedStmtName(sql string, parameterOIDs []uint32) string {
-	var oids strings.Builder
-	for _, oid := range parameterOIDs {
-		oids.WriteString(strconv.FormatUint(uint64(oid), 10))
+	// Build the hashed bytes in one buffer, on the stack for typical SQL.
+	var stack [512]byte
+	key := append(stack[:0], sql...)
+	if len(parameterOIDs) > 0 {
+		// SQL cannot contain NUL, and each OID ends with a comma, so different
+		// SQL/OID pairs cannot write the same bytes. Statements without
+		// declared types keep their earlier names.
+		key = append(key, 0)
+		for _, oid := range parameterOIDs {
+			key = strconv.AppendUint(key, uint64(oid), 10)
+			key = append(key, ',')
+		}
 	}
 	// create hash of query + oids to have pseudo-unique name
-	sum := sha256.Sum256([]byte(sql + oids.String()))
+	sum := sha256.Sum256(key)
 	return hex.EncodeToString(sum[:])
+}
+
+// LookupPreparedStatement returns the statement a client name denotes: its
+// latest pending Parse, else its confirmed statement, else nil. confirmed
+// reports which one it is.
+func LookupPreparedStatement(clientName string, state prepared.PreparedStatementState) (stmt prepared.PreparedStatement, confirmed bool) {
+	if stmt := state.FindPendingNamedStmtFromClientName(clientName); stmt != nil {
+		return stmt, false
+	}
+	if stmt := state.FindConfirmedNamedStmtFromClientName(clientName); stmt != nil {
+		return stmt, true
+	}
+	return nil, false
 }
 
 // FindPotentiallyExistingPreparedStatement checks if a prepared statement with the given client name
@@ -333,19 +430,23 @@ func CreateProxyPreparedStmtName(sql string, parameterOIDs []uint32) string {
 // It returns the proxy name and the prepared statement if it was confirmed already.
 // It returns a non-nil error action if the prepared statement does not exist.
 func FindPotentiallyExistingPreparedStatement(clientName string, state prepared.PreparedStatementState) (string, prepared.PreparedStatement, *ClientMessageAction) {
-	if stmt := state.FindPendingNamedStmtFromClientName(clientName); stmt != nil {
-		return stmt.GetProxyName(), nil, nil
+	stmt, confirmed := LookupPreparedStatement(clientName, state)
+	if stmt == nil {
+		action := NewFlushErrorAction(BuildPreparedStatementDoesNotExistErrorResponse(clientName))
+		return "", nil, &action
 	}
-	if stmt := state.FindConfirmedNamedStmtFromClientName(clientName); stmt != nil {
+	if !confirmed {
 		// we only want to check if the stmt is confirmed
 		// since if its pending we already checked that the underlying connection does not have the prepared statement
-		return stmt.GetProxyName(), stmt, nil
+		return stmt.GetProxyName(), nil, nil
 	}
-	action := NewFlushErrorAction(BuildPreparedStatementDoesNotExistErrorResponse(clientName))
-	return "", nil, &action
+	return stmt.GetProxyName(), stmt, nil
 }
 
 // GetParameterString formats Bind parameters for optional diagnostics.
+//
+// Deprecated: sessions record Bind values as db.parameters.N root-span tags
+// instead; nothing in this module calls it.
 func GetParameterString(msg *pgproto3.Bind) string {
 	return string(bytes.Join(msg.Parameters, []byte(",")))
 }
@@ -357,8 +458,8 @@ func NewFlushErrorAction(response *pgproto3.ErrorResponse) ClientMessageAction {
 		ProxyMsgToPg:  &pgproto3.Flush{},
 		FlushPostgres: true,
 		AfterFlushAction: &ClientMessageAction{
-			ReplyMsgToClient: response,
-			DiscardUntilSync: true,
+			ReplyMsgsToClient: []pgproto3.BackendMessage{response},
+			DiscardUntilSync:  true,
 		},
 	}
 }
@@ -374,10 +475,10 @@ func newObservedFlushErrorAction(response *pgproto3.ErrorResponse, err error, ho
 }
 
 func observeErrorAction(action *ClientMessageAction, hooks Hooks) {
-	if action == nil || action.AfterFlushAction == nil {
+	if action == nil || action.AfterFlushAction == nil || len(action.AfterFlushAction.ReplyMsgsToClient) == 0 {
 		return
 	}
-	response, _ := action.AfterFlushAction.ReplyMsgToClient.(*pgproto3.ErrorResponse)
+	response, _ := action.AfterFlushAction.ReplyMsgsToClient[0].(*pgproto3.ErrorResponse)
 	if response != nil {
 		if hooks.ErrorActionCreated != nil {
 			hooks.ErrorActionCreated(response, nil)
@@ -411,3 +512,16 @@ func BuildPreparedStatementDoesNotExistErrorResponse(name string) *pgproto3.Erro
 
 // IsPGXPing reports whether sql is pgx's health-check query.
 func IsPGXPing(sql string) bool { return sql == "-- ping" }
+
+// IsIdlePGXPing reports whether msg is a pgx health-check ping that the proxy
+// answers locally. Only pings at an idle boundary qualify: a held link may have
+// an active/failed transaction or buffered extended-protocol work, so those
+// pings go to Postgres in order and report its transaction state; during error
+// recovery pings are discarded until Sync.
+//
+// Session uses this to bypass the load shedder, and DecideClientMessageAction
+// uses it to reply locally, so the two decisions cannot drift apart.
+func IsIdlePGXPing(msg pgproto3.FrontendMessage, state State) bool {
+	q, ok := msg.(*pgproto3.Query)
+	return ok && !state.HasLink && !state.DiscardUntilSync && IsPGXPing(q.String)
+}

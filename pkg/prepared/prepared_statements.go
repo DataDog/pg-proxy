@@ -1,19 +1,26 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package prepared
 
 import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	pgproxy "github.com/DataDog/pg-proxy"
+	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
 const (
 	// UnnamedStmtName is the Postgres empty prepared-statement name.
 	UnnamedStmtName = ""
 
-	confirmedCountMetric = "dd.orgstore.pg_proxy.session.prepared_stmt.confirmed.size"
-	enqueuedCountMetric  = "dd.orgstore.pg_proxy.session.prepared_stmt.enqueued.size"
+	confirmedCountMetric = "pg_proxy.session.prepared_stmt.confirmed.size"
+	enqueuedCountMetric  = "pg_proxy.session.prepared_stmt.enqueued.size"
 
 	preparedStmtNamedTrue       = "named:true"
 	preparedStmtNamedFalse      = "named:false"
@@ -48,6 +55,11 @@ type PreparedStatement interface {
 	GetParamOIDs() []uint32
 	GetErrorTags() []string
 	GetMetricTags() []string
+	// MayChangeSession reports whether running the statement may change session
+	// state, judged from its text under either value of standard_conforming_strings,
+	// so the verdict holds on any later connection. The text is scanned on the first
+	// call, which only reset modes that use session marks make.
+	MayChangeSession() bool
 }
 
 func PreparedStatementEquivalent(a, b PreparedStatement) bool {
@@ -72,43 +84,85 @@ func CreatePreparedStatement(clientName string, proxyName string, sql string, pa
 	}
 }
 
+// Values of proxyPreparedStmt.verdict.
+const (
+	verdictUnjudged uint32 = iota
+	verdictClean
+	verdictChanges
+)
+
+// Unwrap returns the statement that a pending-queue entry wraps, or stmt itself.
+// The plain statement keeps its cached verdict.
+func Unwrap(stmt PreparedStatement) PreparedStatement {
+	for {
+		queued, ok := stmt.(queuedPreparedStmt)
+		if !ok {
+			return stmt
+		}
+		stmt = queued.PreparedStatement
+	}
+}
+
+// Judged reports whether stmt's text has already been scanned for
+// MayChangeSession. Tests use it to check that a reset mode that does not use
+// session marks scans nothing.
+func Judged(stmt PreparedStatement) bool {
+	p, ok := Unwrap(stmt).(*proxyPreparedStmt)
+	return ok && p.verdict.Load() != verdictUnjudged
+}
+
 // contains the client name and the corresponding prepared statement created between the proxy and PG
 type proxyPreparedStmt struct {
 	clientName string
 	proxyName  string
 	sql        string
 	paramOIDs  []uint32
+	// verdict caches MayChangeSession: verdictUnjudged until the first call. It is
+	// atomic because a mirror worker can hold the statement too.
+	verdict atomic.Uint32
 }
 
-func (p proxyPreparedStmt) IsClientNamedPreparedStmt() bool {
+func (p *proxyPreparedStmt) MayChangeSession() bool {
+	verdict := p.verdict.Load()
+	if verdict == verdictUnjudged {
+		verdict = verdictClean
+		if sessionsql.ScanEither(p.sql) {
+			verdict = verdictChanges
+		}
+		p.verdict.Store(verdict)
+	}
+	return verdict == verdictChanges
+}
+
+func (p *proxyPreparedStmt) IsClientNamedPreparedStmt() bool {
 	return IsNamedPreparedStmt(p.clientName)
 }
 
-func (p proxyPreparedStmt) IsProxyNamedPreparedStmt() bool {
+func (p *proxyPreparedStmt) IsProxyNamedPreparedStmt() bool {
 	return IsNamedPreparedStmt(p.proxyName)
 }
 
-func (p proxyPreparedStmt) IsAutoCachedStmt() bool {
+func (p *proxyPreparedStmt) IsAutoCachedStmt() bool {
 	return !IsNamedPreparedStmt(p.clientName) && IsNamedPreparedStmt(p.proxyName)
 }
 
-func (p proxyPreparedStmt) GetClientName() string {
+func (p *proxyPreparedStmt) GetClientName() string {
 	return p.clientName
 }
 
-func (p proxyPreparedStmt) GetProxyName() string {
+func (p *proxyPreparedStmt) GetProxyName() string {
 	return p.proxyName
 }
 
-func (p proxyPreparedStmt) GetSQLQuery() string {
+func (p *proxyPreparedStmt) GetSQLQuery() string {
 	return p.sql
 }
 
-func (p proxyPreparedStmt) GetParamOIDs() []uint32 {
+func (p *proxyPreparedStmt) GetParamOIDs() []uint32 {
 	return p.paramOIDs
 }
 
-func (p proxyPreparedStmt) GetErrorTags() []string {
+func (p *proxyPreparedStmt) GetErrorTags() []string {
 	return append(p.GetMetricTags(),
 		fmt.Sprintf("client_name:%s", p.clientName),
 		fmt.Sprintf("proxy_name:%s", p.proxyName),
@@ -117,7 +171,7 @@ func (p proxyPreparedStmt) GetErrorTags() []string {
 }
 
 // GetMetricTags gets non-high-cardinality tags intended for metrics.
-func (p proxyPreparedStmt) GetMetricTags() []string {
+func (p *proxyPreparedStmt) GetMetricTags() []string {
 	return []string{preparedStmtNamedTag(p.IsClientNamedPreparedStmt()), preparedStmtAutocachedTag(p.IsAutoCachedStmt())}
 }
 
@@ -234,6 +288,9 @@ type PreparedStatementState interface {
 	// DeallocateNamedStmtFromClientName deletes the named prepared statement associated with the client name
 	// from the PreparedStatementState confirmed named statements. It is a no-op if it does not exist.
 	DeallocateNamedStmtFromClientName(clientName string)
+
+	// ListConfirmedNamedStmts returns every confirmed named prepared statement, in no particular order.
+	ListConfirmedNamedStmts() []PreparedStatement
 }
 
 func CreateProxyPreparedStmtsState(metricTags []string) PreparedStatementState {
@@ -275,24 +332,25 @@ func (p *proxyPreparedStmtsState) AddConfirmedNamedStmt(preparedStmt PreparedSta
 		return fmt.Errorf("attempting to add a confirmed named prepared statement that already exists in the map %s", strings.Join(append(preparedStmt.GetErrorTags(), p.metricTags...), " "))
 	}
 	p.confirmedNamedPreparedStmtsMap[clientName] = preparedStmt
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.session.prepared_stmt.confirmed_added", p.metricTags, 1)
+	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.confirmed_added", p.metricTags, 1)
 	_ = pgproxy.Metrics().Gauge(confirmedCountMetric, float64(len(p.confirmedNamedPreparedStmtsMap)), p.metricTags, 1)
 	return nil
 }
 
 func (p *proxyPreparedStmtsState) EnqueuePendingStmt(pendingPreparedStmt PreparedStatement, existing bool) {
-	p.allPendingPreparedStmtsQueue = append(p.allPendingPreparedStmtsQueue, createQueuedPreparedStmt(pendingPreparedStmt, existing))
+	// Unwrap a statement that comes back from the queue, so wrappers do not nest.
+	p.allPendingPreparedStmtsQueue = append(p.allPendingPreparedStmtsQueue, createQueuedPreparedStmt(Unwrap(pendingPreparedStmt), existing))
 
 	tags := append(p.metricTags, pendingPreparedStmt.GetMetricTags()...)
 	tags = append(tags, preparedStmtExistingTag(existing))
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.session.prepared_stmt.enqueued", tags, 1)
+	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.enqueued", tags, 1)
 	_ = pgproxy.Metrics().Gauge(enqueuedCountMetric, float64(len(p.allPendingPreparedStmtsQueue)), p.metricTags, 1)
 }
 
 func (p *proxyPreparedStmtsState) ConfirmPendingStmt() QueuedPreparedStatement {
 	if len(p.allPendingPreparedStmtsQueue) == 0 {
 		// this signifies a bug in the code
-		pgproxy.Logger().Error("unexpectedly attempted to confirm pending prepared stmt when there are no known pending stmts, please contact OrgStore")
+		pgproxy.Logger().Error("unexpectedly attempted to confirm pending prepared stmt when there are no known pending stmts; this is a pg-proxy bug")
 		return nil
 	}
 	successfulStmt := p.allPendingPreparedStmtsQueue[0]
@@ -303,14 +361,14 @@ func (p *proxyPreparedStmtsState) ConfirmPendingStmt() QueuedPreparedStatement {
 		p.confirmedNamedPreparedStmtsMap[successfulStmt.GetClientName()] = successfulStmt
 	}
 	p.allPendingPreparedStmtsQueue = slices.Delete(p.allPendingPreparedStmtsQueue, 0, 1)
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.session.prepared_stmt.confirmed_enqueued", append(p.metricTags, successfulStmt.GetMetricTags()...), 1)
+	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.confirmed_enqueued", append(p.metricTags, successfulStmt.GetMetricTags()...), 1)
 	_ = pgproxy.Metrics().Gauge(confirmedCountMetric, float64(len(p.confirmedNamedPreparedStmtsMap)), p.metricTags, 1)
 	return successfulStmt
 }
 
 func (p *proxyPreparedStmtsState) InvalidatePendingStmts(fromError bool) {
 	p.allPendingPreparedStmtsQueue = nil
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.session.prepared_stmt.invalidated", append(p.metricTags, preparedStmtFromErrorTag(fromError)), 1)
+	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.invalidated", append(p.metricTags, preparedStmtFromErrorTag(fromError)), 1)
 	_ = pgproxy.Metrics().Gauge(enqueuedCountMetric, float64(len(p.allPendingPreparedStmtsQueue)), p.metricTags, 1)
 }
 
@@ -359,6 +417,14 @@ func (p *proxyPreparedStmtsState) DeallocateNamedStmtFromClientName(clientName s
 	if existed {
 		tags = append(tags, preparedStmt.GetMetricTags()...)
 	}
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.session.prepared_stmt.deallocated", tags, 1)
+	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.deallocated", tags, 1)
 	_ = pgproxy.Metrics().Gauge(confirmedCountMetric, float64(len(p.confirmedNamedPreparedStmtsMap)), p.metricTags, 1)
+}
+
+func (p *proxyPreparedStmtsState) ListConfirmedNamedStmts() []PreparedStatement {
+	stmts := make([]PreparedStatement, 0, len(p.confirmedNamedPreparedStmtsMap))
+	for _, preparedStmt := range p.confirmedNamedPreparedStmtsMap {
+		stmts = append(stmts, preparedStmt)
+	}
+	return stmts
 }

@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package pool
 
 import (
@@ -17,6 +22,7 @@ const (
 	SQLHealthCheckAcquireStage    SQLHealthCheckStage = "acquire"
 	SQLHealthCheckQueryStage      SQLHealthCheckStage = "query"
 
+	sqlHealthCheckAdminShutdown    = "57P01"
 	sqlHealthCheckCrashShutdown    = "57P02"
 	sqlHealthCheckCannotConnectNow = "57P03"
 	sqlHealthCheckInvalidPassword  = "28P01"
@@ -32,10 +38,14 @@ type SQLHealthCheckStage string
 
 // SQLHealthCheckResult is one instance's SQL health result.
 type SQLHealthCheckResult struct {
-	IP         string
-	InRecovery bool
-	Err        error
-	Stage      SQLHealthCheckStage
+	// The interval covers this IP's probe, including retries. It is not the
+	// credential round's completion time, which may wait for other IPs.
+	StartedAt   time.Time
+	CompletedAt time.Time
+	IP          string
+	InRecovery  bool
+	Err         error
+	Stage       SQLHealthCheckStage
 }
 
 // HealthyPrimary reports whether the probe conclusively observed a writable primary.
@@ -45,14 +55,19 @@ func (r SQLHealthCheckResult) HealthyPrimary() bool {
 
 // SQLHealthCheckOutcome is one complete concurrent cluster snapshot.
 type SQLHealthCheckOutcome struct {
+	// StartedAt is captured before probing. When combining credential snapshots,
+	// retain the earliest start time of all included evidence. A zero value cannot
+	// establish freshness after Patroni restores a hybrid route.
+	StartedAt  time.Time
 	Results    []SQLHealthCheckResult
 	PrimaryIPs []string
 }
 
-// sqlHealthCheckAggregation summarizes one host-wide round across every credential target. Health
-// is optimistic per address: one conclusive primary result wins over another credential's standby
-// or error result. Outcome retains every raw result so a later routing policy can still treat
-// timeouts, conflicting roles, or multiple primary addresses conservatively.
+// sqlHealthCheckAggregation summarizes completed SQL evidence across credential targets.
+// Proven older successful roles are removed first. Health is then optimistic per
+// address; Outcome keeps errors and overlapping/unknown-time roles so routing can
+// reject unresolved conflicts. Each credential's SQLHealthResultsSnapshot retains
+// all raw results for diagnosis.
 type sqlHealthCheckAggregation struct {
 	Outcome SQLHealthCheckOutcome
 	Health  map[string]bool
@@ -60,13 +75,22 @@ type sqlHealthCheckAggregation struct {
 
 func aggregateSQLHealthCheckOutcomes(outcomes []SQLHealthCheckOutcome) sqlHealthCheckAggregation {
 	results := make([]SQLHealthCheckResult, 0)
-	for _, outcome := range outcomes {
+	var startedAt time.Time
+	for i, outcome := range outcomes {
 		results = append(results, outcome.Results...)
+		// Unknown start times must remain unknown; later evidence cannot make
+		// an older credential snapshot fresh enough to supersede recovery.
+		if i == 0 || outcome.StartedAt.Before(startedAt) {
+			startedAt = outcome.StartedAt
+		}
 	}
-	return aggregateSQLHealthCheckResults(results)
+	aggregation := aggregateSQLHealthCheckResults(results)
+	aggregation.Outcome.StartedAt = startedAt
+	return aggregation
 }
 
 func aggregateSQLHealthCheckResults(results []SQLHealthCheckResult) sqlHealthCheckAggregation {
+	results = filterSupersededSQLRoles(results)
 	aggregation := sqlHealthCheckAggregation{
 		Outcome: SQLHealthCheckOutcome{Results: slices.Clone(results)},
 		Health:  make(map[string]bool),
@@ -76,10 +100,10 @@ func aggregateSQLHealthCheckResults(results []SQLHealthCheckResult) sqlHealthChe
 		if result.HealthyPrimary() {
 			aggregation.Health[result.IP] = true
 			primaryIPs[result.IP] = struct{}{}
-		} else if sqlHealthTimeoutType(result.Err) == SQLHealthTimeoutNone {
+		} else if result.Err == nil || isConclusiveSQLUnroutableError(result.Err) {
 			// A completed determinate result is enough to classify the address as non-primary.
-			// Timeout-classified results remain unknown unless another credential supplies a
-			// determinate result for the same address before the comparison cutoff.
+			// Indeterminate results remain unknown unless another credential supplies
+			// determinate evidence for the same address.
 			if _, recorded := aggregation.Health[result.IP]; recorded {
 				continue
 			}
@@ -89,6 +113,41 @@ func aggregateSQLHealthCheckResults(results []SQLHealthCheckResult) sqlHealthChe
 	aggregation.Outcome.PrimaryIPs = slices.Collect(maps.Keys(primaryIPs))
 	slices.Sort(aggregation.Outcome.PrimaryIPs)
 	return aggregation
+}
+
+// filterSupersededSQLRoles drops a successful role only when another successful
+// probe of the same IP started strictly after it finished. Arrival order and
+// whole-credential timestamps cannot establish that ordering. Keep all errors,
+// and keep observations with missing or invalid timing conservatively.
+// The input is never modified; raw credential snapshots remain unchanged.
+func filterSupersededSQLRoles(results []SQLHealthCheckResult) []SQLHealthCheckResult {
+	latestStarts := make(map[string]time.Time)
+	for _, result := range results {
+		if result.Err == nil && result.hasProbeInterval() && result.StartedAt.After(latestStarts[result.IP]) {
+			latestStarts[result.IP] = result.StartedAt
+		}
+	}
+	var filtered []SQLHealthCheckResult
+	for i, result := range results {
+		if result.Err == nil && result.hasProbeInterval() && latestStarts[result.IP].After(result.CompletedAt) {
+			if filtered == nil {
+				filtered = make([]SQLHealthCheckResult, 0, len(results)-1)
+				filtered = append(filtered, results[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, result)
+		}
+	}
+	if filtered == nil {
+		return results
+	}
+	return filtered
+}
+
+func (r SQLHealthCheckResult) hasProbeInterval() bool {
+	return !r.StartedAt.IsZero() && !r.CompletedAt.IsZero() && !r.CompletedAt.Before(r.StartedAt)
 }
 
 // SQLHealthCheckRunner applies embedding-application retry policy around one instance probe.
@@ -212,6 +271,7 @@ func (c *SQLHealthChecker) Check(
 	tags []string,
 	onResult func(SQLHealthCheckResult),
 ) SQLHealthCheckOutcome {
+	startedAt := time.Now()
 	tags = append(slices.Clone(tags), "pool_role:primary")
 	results := make([]SQLHealthCheckResult, len(ips))
 	var wg sync.WaitGroup
@@ -235,7 +295,7 @@ func (c *SQLHealthChecker) Check(
 	if len(primaryIPs) > 1 && c.hooks.MultiplePrimaries != nil {
 		c.hooks.MultiplePrimaries(primaryIPs, tags)
 	}
-	return SQLHealthCheckOutcome{Results: results, PrimaryIPs: primaryIPs}
+	return SQLHealthCheckOutcome{StartedAt: startedAt, Results: results, PrimaryIPs: primaryIPs}
 }
 
 func (c *SQLHealthChecker) checkIP(
@@ -259,10 +319,12 @@ func (c *SQLHealthChecker) checkIP(
 		err = c.runWithRetry(ctx, metricTags, attempt)
 	}
 	result := SQLHealthCheckResult{
-		IP:         ip,
-		InRecovery: inRecovery,
-		Err:        err,
-		Stage:      sqlHealthCheckResultStage(err),
+		StartedAt:   start,
+		CompletedAt: time.Now(),
+		IP:          ip,
+		InRecovery:  inRecovery,
+		Err:         err,
+		Stage:       sqlHealthCheckResultStage(err),
 	}
 	if c.hooks.ProbeFinished != nil {
 		c.hooks.ProbeFinished(result, patroniHealthy, time.Since(start), metricTags)
@@ -302,13 +364,28 @@ func IsSQLHealthCheckPasswordAuthenticationError(err error) bool {
 }
 
 // IsSQLHealthCheckRetriable reports whether retrying an error can provide new information.
-// PostgreSQL crash-shutdown, cannot-connect-now, and invalid-password responses are conclusive for
-// the iteration.
+// Administrative/crash-shutdown, cannot-connect-now, and invalid-password responses
+// stop retries. Preserve shutdown evidence for the banlist instead of allowing a
+// later attempt to replace it with a timeout or successful role.
 func IsSQLHealthCheckRetriable(err error) bool {
+	// A joined connection error can contain several PostgreSQL causes. Any
+	// non-retriable cause must stop retries, regardless of its position.
+	switch wrapped := err.(type) { //nolint:errorlint // manual walk peels wrappers; the leaf check uses errors.As
+	case interface{ Unwrap() []error }:
+		for _, cause := range wrapped.Unwrap() {
+			if !IsSQLHealthCheckRetriable(cause) {
+				return false
+			}
+		}
+	case interface{ Unwrap() error }:
+		if !IsSQLHealthCheckRetriable(wrapped.Unwrap()) {
+			return false
+		}
+	}
 	var sqlStateErr sqlHealthCheckSQLStateError
 	if errors.As(err, &sqlStateErr) {
 		switch sqlStateErr.SQLState() {
-		case sqlHealthCheckCrashShutdown, sqlHealthCheckCannotConnectNow, sqlHealthCheckInvalidPassword:
+		case sqlHealthCheckAdminShutdown, sqlHealthCheckCrashShutdown, sqlHealthCheckCannotConnectNow, sqlHealthCheckInvalidPassword:
 			return false
 		}
 	}

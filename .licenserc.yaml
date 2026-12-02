@@ -1,0 +1,30 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
+
+header:
+  license:
+    spdx-id: Apache-2.0
+    content: |
+      Unless explicitly stated otherwise all files in this repository are licensed
+      under the Apache-2.0 License.
+      This product includes software developed at Datadog (https://www.datadoghq.com/)
+      Copyright 2026-Present Datadog, Inc.
+  paths:
+    - '**/*.go'
+    # Documentation site sources. JSON files and images cannot hold comments.
+    - 'docs/site/.gitignore'
+    - 'docs/site/*.md'
+    - 'docs/site/**/*.mjs'
+    - 'docs/site/**/*.ts'
+    - 'docs/site/**/*.css'
+    # Pages hold the header as YAML comments in the frontmatter, so it never renders.
+    - 'docs/site/src/content/docs/**/*.md'
+  paths-ignore:
+    - 'vendor/**'
+    - 'docs/site/node_modules/**'
+    - 'docs/site/dist/**'
+    - 'docs/site/dist-static/**'
+    - 'docs/site/.astro/**'
+  comment: never

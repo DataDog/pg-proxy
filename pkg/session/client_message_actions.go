@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package session
 
 import (
@@ -25,24 +30,19 @@ const (
 // DecideClientMessageAction returns the set of actions to take to handle a message received
 // from a client to their Session. (See ClientMessageAction docs for the set of actions.)
 func (s *Session) DecideClientMessageAction(msg pgproto3.FrontendMessage) (ClientMessageAction, error) {
-	var observeParameters func(string)
-	if s.enableTraceParameters {
-		observeParameters = func(params string) {
-			s.obsVals.traceState.SetTag("db.parameters", params)
-		}
-	}
-	return actions.DecideClientMessageAction(msg, actions.State{
-		DiscardUntilSync:         s.discardUntilSync,
-		HasLink:                  s.link != nil,
-		DynamicRoutingEnabled:    s.dynamicRoutingEnabled,
-		AutoPreparedStmtsEnabled: s.autoPreparedStatementsEnabled(),
-		PreparedStatements:       s.pStmtState,
-	}, actions.Hooks{
+	// The parameter observer resolves statements from the same state the
+	// decision uses, so both agree on how a name maps to a statement.
+	state := s.actionState()
+	return actions.DecideClientMessageAction(msg, state, actions.Hooks{
 		MessageObserved: func(msg pgproto3.FrontendMessage) {
 			s.obsVals.traceState.AddMessage(msg)
+			if s.enableTraceParameters && observesClientMessage(msg) {
+				s.observeClientMessage(msg, state)
+			}
 			if s.hooks.FrontendMessage != nil {
 				s.hooks.FrontendMessage(msg)
 			}
+			s.notifyFrontendMessage(msg)
 		},
 		QueryObserved: func(_ string, _ actions.PGQueryProtocolType) {
 			s.recordQueryObserved()
@@ -59,13 +59,19 @@ func (s *Session) DecideClientMessageAction(msg pgproto3.FrontendMessage) (Clien
 		NamedPreparedStmtObserved: func(name, sql string) {
 			recordNamedPreparedStatement(name, sql, s.obsVals.traceState, s.obsVals.clientServiceAccount)
 		},
-		BindParametersObserved: observeParameters,
-		ErrorActionCreated:     logFlushError,
+		ErrorActionCreated: logFlushError,
 	})
 }
 
-func isPgxPing(sql string) bool {
-	return actions.IsPGXPing(sql)
+// actionState snapshots the session state the actions layer decides on.
+func (s *Session) actionState() actions.State {
+	return actions.State{
+		DiscardUntilSync:         s.discardUntilSync,
+		HasLink:                  s.link.held(),
+		DynamicRoutingEnabled:    s.dynamicRoutingEnabled,
+		AutoPreparedStmtsEnabled: s.autoPreparedStatementsEnabled(),
+		PreparedStatements:       s.pStmtState,
+	}
 }
 
 // NewFlushErrorAction returns a ClientMessageAction that ensures PostgreSQL flushes pending messages

@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 // Package backend owns portable within-cluster backend routing and connection checkout.
 package backend
 
@@ -5,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,11 +50,24 @@ type RoleSessionFactory func(roleName string) link.RoleSession
 // LinkFactory wraps an acquired connection as a session link.
 type LinkFactory func(*pgxpool.Conn, link.Options) (link.Link, error)
 
+// CheckoutAnnotator attaches an optional embedder-defined value to each
+// checkout's CheckoutMeta. It receives only value metadata (including the exact
+// pool selected, after any replica fallback, and the effective Postgres role)
+// and never receives the link or underlying connection.
+// A nil annotator leaves CheckoutMeta.Annotation nil.
+//
+// It runs on the session goroutine at every checkout and must be fast and free
+// of side effects: nothing pairs it with a release, and the deprecated Acquire
+// runs it and discards the result.
+type CheckoutAnnotator func(session.CheckoutMeta) any
+
 // LinkDecorator wraps a link after checkout with the pool that supplied the
 // connection. Callers that later need another connection to the same backend
 // (for example DBM replay) use that pool instead of routing again.
 // Nil leaves the link unchanged. The backend calls this only when
 // request.DecorateLink is true, independently of session notification hooks.
+//
+// Deprecated: use CheckoutAnnotator with session.Observer instead.
 type LinkDecorator func(link.Link, pool.Pool, *pgxpool.Conn, session.LinkRequest) link.Link
 
 // Config configures one logical cluster backend.
@@ -61,7 +80,13 @@ type Config struct {
 	LoadShedder         session.LoadShedder
 	RoleSessionFactory  RoleSessionFactory
 	LinkFactory         LinkFactory
+	CheckoutAnnotator   CheckoutAnnotator
 	LinkDecorator       LinkDecorator
+	// PrimaryReset and ReplicaResets select how links from each pool reset their
+	// connection when it returns to the pool. ReplicaResets is in Replicas order.
+	// A missing entry, like the zero ResetPolicy, resets on every release.
+	PrimaryReset  link.ResetPolicy
+	ReplicaResets []link.ResetPolicy
 }
 
 // Runtime owns routing and connection checkout for one logical database cluster.
@@ -72,15 +97,22 @@ type Runtime struct {
 	primaryDatabaseName string
 	sessionsWaiting     atomic.Int32
 	stopExportStats     chan struct{}
+	startStatsOnce      sync.Once
 	closeOnce           sync.Once
 	fallbackRateLimiter *rate.Limiter
 	loadShedder         session.LoadShedder
 	roleSessionFactory  RoleSessionFactory
 	linkFactory         LinkFactory
+	checkoutAnnotator   CheckoutAnnotator
 	linkDecorator       LinkDecorator
+	primaryReset        link.ResetPolicy
+	replicaResets       []link.ResetPolicy
 }
 
-var _ session.Backend = (*Runtime)(nil)
+var (
+	_ session.Backend         = (*Runtime)(nil)
+	_ session.CheckoutBackend = (*Runtime)(nil)
+)
 
 // PoolSelector selects the primary or a replica pool for a checkout.
 type PoolSelector struct {
@@ -115,8 +147,23 @@ func New(cfg Config) *Runtime {
 		loadShedder:         loadShedder,
 		roleSessionFactory:  cfg.RoleSessionFactory,
 		linkFactory:         linkFactory,
+		checkoutAnnotator:   cfg.CheckoutAnnotator,
 		linkDecorator:       cfg.LinkDecorator,
+		primaryReset:        cfg.PrimaryReset,
+		replicaResets:       append([]link.ResetPolicy(nil), cfg.ReplicaResets...),
 	}
+}
+
+// resetPolicy returns the reset policy of the replica at index replica, or of
+// the primary when replica is negative.
+func (r *Runtime) resetPolicy(replica int) link.ResetPolicy {
+	if replica < 0 {
+		return r.primaryReset
+	}
+	if replica < len(r.replicaResets) {
+		return r.replicaResets[replica]
+	}
+	return link.ResetPolicy{}
 }
 
 // PrimaryPool returns the primary pool for app-owned lifecycle integrations such as probers.
@@ -142,8 +189,20 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 	return false
 }
 
-// Acquire implements session.Backend by acquiring a pool connection and constructing a link.
+// Acquire implements session.Backend by delegating to Checkout.
+//
+// Deprecated: use Checkout directly.
 func (r *Runtime) Acquire(ctx context.Context, request session.LinkRequest) (link.Link, error) {
+	acquired, err := r.Checkout(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return acquired.Link, nil
+}
+
+// Checkout implements session.CheckoutBackend by acquiring a pool connection,
+// constructing a link, and returning typed checkout metadata alongside it.
+func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (session.AcquiredLink, error) {
 	start := time.Now()
 
 	// Own the tags: link setup appends cluster/routing information, while the
@@ -152,12 +211,13 @@ func (r *Runtime) Acquire(ctx context.Context, request session.LinkRequest) (lin
 
 	// Note that if dynamic routing acquires a replica conn for a qualified parse,
 	// then all subsequent queries in the tx will be forwarded to the replica
-	conn, selectedPool, rerouted, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
+	conn, replica, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
+	rerouted := replica >= 0
 	// Emitting the metric before the error check to maintain existing behaviour
 	// and to have observability on the number of connections that are rerouted
 	// even if they fail
 	if rerouted {
-		_ = pgproxy.Metrics().Count("dd.orgstore.pg_proxy.sessions.connections.rerouted", 1, sessionLinkTags, 1)
+		_ = pgproxy.Metrics().Count("pg_proxy.sessions.connections.rerouted", 1, sessionLinkTags, 1)
 	}
 	// Same for the tag, as we want the trace to be marked as rerouted whether it failed or not
 	if request.TraceState != nil {
@@ -172,28 +232,75 @@ func (r *Runtime) Acquire(ctx context.Context, request session.LinkRequest) (lin
 			// reasons in the future that we'd want visibility into.
 			outcome = "ctx_cancelled"
 		}
-		_ = pgproxy.Metrics().Count("dd.orgstore.pg_proxy.sessions.connections", 1, append(sessionLinkTags, "outcome:"+outcome), 1)
-		return nil, err
+		_ = pgproxy.Metrics().Count("pg_proxy.sessions.connections", 1, append(sessionLinkTags, "outcome:"+outcome), 1)
+		return session.AcquiredLink{}, err
 	}
 
-	_ = pgproxy.Metrics().Count("dd.orgstore.pg_proxy.sessions.connections", 1, append(sessionLinkTags, "outcome:successful"), 1)
+	_ = pgproxy.Metrics().Count("pg_proxy.sessions.connections", 1, append(sessionLinkTags, "outcome:successful"), 1)
 	_ = pgproxy.Metrics().Distribution(pgproxy.MetricConnectWait, float64(time.Since(start).Microseconds()), sessionLinkTags, 1)
 
 	opts := link.Options{
 		MaxPreparedStmts: request.MaxPreparedStmts,
 		MetricTags:       sessionLinkTags,
+		Reset:            r.resetPolicy(replica),
 	}
 	if request.PassthroughRoleName != "" && r.roleSessionFactory != nil {
 		opts.Role = r.roleSessionFactory(request.PassthroughRoleName)
 	}
 	backendLink, err := r.linkFactory(conn, opts)
 	if err != nil {
-		return nil, err
+		return session.AcquiredLink{}, err
 	}
+	selectedPool := r.selector.pool(replica)
 	if r.linkDecorator != nil && request.DecorateLink {
 		backendLink = r.linkDecorator(backendLink, selectedPool, conn, request)
 	}
-	return backendLink, nil
+	meta := session.CheckoutMeta{
+		ClusterName:   r.clusterName,
+		Pool:          selectedPool,
+		EffectiveRole: effectiveRoleForCheckout(request.PassthroughRoleName, opts.Role, conn),
+		Rerouted:      rerouted,
+		ForReadQuery:  request.ForReadQuery,
+	}
+	if r.checkoutAnnotator != nil {
+		meta.Annotation = r.runCheckoutAnnotator(meta, sessionLinkTags)
+	}
+	return session.AcquiredLink{Link: backendLink, Meta: meta}, nil
+}
+
+const customDataConnUserKey = "pgProxyConnUser"
+
+func effectiveRoleForCheckout(passthroughRole string, role link.RoleSession, conn *pgxpool.Conn) string {
+	if role != nil {
+		return passthroughRole
+	}
+	if conn == nil {
+		return ""
+	}
+	// Cache the connection's configured user in pgconn.CustomData once per
+	// physical connection: pgx's Conn.Config() deep-copies ConnConfig,
+	// RuntimeParams, TLS config, and Fallbacks on every call.
+	pgxConn := conn.Conn()
+	customData := pgxConn.PgConn().CustomData()
+	if user, ok := customData[customDataConnUserKey].(string); ok {
+		return user
+	}
+	user := pgxConn.Config().User
+	if customData != nil { // nil for a PgConn rebuilt from a hijacked one without CustomData
+		customData[customDataConnUserKey] = user
+	}
+	return user
+}
+
+func (r *Runtime) runCheckoutAnnotator(meta session.CheckoutMeta, tags []string) (annotation any) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = pgproxy.Metrics().Count("pg_proxy.backend.checkout_annotator_panic", 1, tags, 1)
+			pgproxy.Logger().Error("checkout annotator panicked",
+				"cluster", r.clusterName, "panic", recovered, "stack", string(debug.Stack()))
+		}
+	}()
+	return r.checkoutAnnotator(meta)
 }
 
 func buildSessionLinkMetricTags(baseTags []string, clusterName string, forRead bool) []string {
@@ -205,33 +312,33 @@ func buildSessionLinkMetricTags(baseTags []string, clusterName string, forRead b
 
 // AcquireConnection returns a connection and whether it came from a replica pool.
 func (r *Runtime) AcquireConnection(ctx context.Context, replicaReroutingEligible bool, sessionLastWrite time.Time) (*pgxpool.Conn, bool, error) {
-	conn, _, rerouted, err := r.acquireConnection(ctx, replicaReroutingEligible, sessionLastWrite)
-	return conn, rerouted, err
+	conn, replica, err := r.acquireConnection(ctx, replicaReroutingEligible, sessionLastWrite)
+	return conn, replica >= 0, err
 }
 
-func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligible bool, sessionLastWrite time.Time) (*pgxpool.Conn, pool.Pool, bool, error) {
+// acquireConnection returns a connection and, when it came from a replica, that
+// replica's index in the replicas. -1 means the primary, including a fallback
+// to it after a replica failed.
+func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligible bool, sessionLastWrite time.Time) (*pgxpool.Conn, int, error) {
 	r.sessionsWaiting.Add(1)
 	defer r.decrementSessionsWaiting()
 
 	if replicaReroutingEligible {
-		selected, rerouted := r.selector.selectPool(sessionLastWrite)
-		if rerouted {
+		if replica := r.selector.selectReplica(sessionLastWrite); replica >= 0 {
 			replicaCtx, cancel := context.WithTimeout(ctx, replicaAcquireConnectionTimeout)
 			defer cancel()
-			conn, err := selected.Acquire(replicaCtx)
+			conn, err := r.selector.replicas[replica].Acquire(replicaCtx)
 			if err != nil {
 				pgproxy.Logger().Error(fmt.Sprintf("failed to acquire connection from replica pool: %v", err))
 				conn, err = r.fallbackToPrimary(ctx)
-				return conn, r.selector.primary, false, err
+				return conn, -1, err
 			}
-			return conn, selected, true, nil
+			return conn, replica, nil
 		}
-		conn, err := selected.Acquire(ctx)
-		return conn, selected, rerouted, err
 	}
 
 	conn, err := r.selector.primary.Acquire(ctx)
-	return conn, r.selector.primary, false, err
+	return conn, -1, err
 }
 
 func (r *Runtime) decrementSessionsWaiting() {
@@ -247,7 +354,7 @@ func (r *Runtime) decrementSessionsWaiting() {
 func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) {
 	// Check rate limiter before falling back to primary
 	if !r.fallbackRateLimiter.Allow() {
-		_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.replica_acquire_fallback",
+		_ = pgproxy.Metrics().Incr("pg_proxy.replica_acquire_fallback",
 			[]string{
 				fmt.Sprintf("database:%s", r.primaryDatabaseName),
 				fmt.Sprintf("database_cluster:%s", r.clusterName),
@@ -256,7 +363,7 @@ func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) 
 		return nil, fmt.Errorf("primary database fallback rate limit exceeded for cluster:%s", r.clusterName)
 	}
 
-	_ = pgproxy.Metrics().Incr("dd.orgstore.pg_proxy.replica_acquire_fallback",
+	_ = pgproxy.Metrics().Incr("pg_proxy.replica_acquire_fallback",
 		[]string{
 			fmt.Sprintf("database:%s", r.primaryDatabaseName),
 			fmt.Sprintf("database_cluster:%s", r.clusterName),
@@ -281,49 +388,61 @@ func isReadAfterWrite(sessionLastWrite time.Time) bool {
 		time.Since(sessionLastWrite) < readAfterWriteThreshold
 }
 
-// roundRobinSelect returns the next replica pool to query
-// replicaPools is guaranteed to be non-empty by the caller
-func (p *PoolSelector) roundRobinSelect(replicaPools []pool.Pool) pool.Pool {
-	if len(replicaPools) == 1 {
-		return replicaPools[0]
+// roundRobinIndex returns the index of the next replica pool to query
+// p.replicas is guaranteed to be non-empty by the caller
+func (p *PoolSelector) roundRobinIndex() int {
+	if len(p.replicas) == 1 {
+		return 0
 	}
-	idx := p.roundRobin.Next(len(replicaPools))
+	idx := p.roundRobin.Next(len(p.replicas))
 	// This should never happen since we check the length of the list before calling Next,
 	// but it's good to have the check here to ensure that we don't panic
 	if idx == pool.InvalidIndex {
 		pgproxy.Logger().Warn("round robin counter returned -1, returning first replica pool")
-		return replicaPools[0]
+		return 0
 	}
-	return replicaPools[idx]
+	return idx
 }
 
-// selectPool returns a primary or replica pool to query and if the query will be rerouted to a replica pool
-func (p *PoolSelector) selectPool(sessionLastWrite time.Time) (pool.Pool, bool) {
+// selectReplica returns the index in p.replicas of the replica to reroute a
+// query to, or -1 to keep it on the primary.
+func (p *PoolSelector) selectReplica(sessionLastWrite time.Time) int {
 	if p.shouldReroute(sessionLastWrite) {
-		return p.roundRobinSelect(p.replicas), true
+		return p.roundRobinIndex()
 	}
-	return p.primary, false
+	return -1
+}
+
+// pool returns the replica at index replica, or the primary when it is negative.
+func (p *PoolSelector) pool(replica int) pool.Pool {
+	if replica < 0 {
+		return p.primary
+	}
+	return p.replicas[replica]
 }
 
 // StartStats starts exporting sessions-waiting and primary pool stats every two seconds.
+// Later calls are no-ops, and Close stops the export.
 func (r *Runtime) StartStats() {
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		tags := []string{
-			fmt.Sprintf("database:%s", r.primaryDatabaseName),
-			fmt.Sprintf("database_cluster:%s", r.clusterName),
+	r.startStatsOnce.Do(func() { go r.exportStats() })
+}
+
+func (r *Runtime) exportStats() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	tags := []string{
+		fmt.Sprintf("database:%s", r.primaryDatabaseName),
+		fmt.Sprintf("database_cluster:%s", r.clusterName),
+	}
+	for {
+		select {
+		case <-ticker.C:
+			_ = pgproxy.Metrics().Gauge("pg_proxy.sessions.waiting", float64(r.SessionsWaiting()), tags, 1)
+			r.selector.primary.ExportStats(tags)
+		case <-r.stopExportStats:
+			return
 		}
-		for {
-			select {
-			case <-ticker.C:
-				_ = pgproxy.Metrics().Gauge("dd.orgstore.pg_proxy.sessions.waiting", float64(r.SessionsWaiting()), tags, 1)
-				r.selector.primary.ExportStats(tags)
-			case <-r.stopExportStats:
-				return
-			}
-		}
-	}()
+	}
 }
 
 // Close stops stats export and closes all pools.

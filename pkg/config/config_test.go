@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package config
 
 import (
@@ -88,6 +93,34 @@ func TestReadJSONPreservesUnsetAndZero(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "private-value") {
 			t.Fatal("missing or unsafe error", err)
 		}
+	}
+}
+
+func TestClientDisconnectTimerSetting(t *testing.T) {
+	fromYAML, err := ReadYAML(strings.NewReader("proxy:\n  client_disconnect_timer: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromJSON, err := ReadJSON(strings.NewReader(`{"proxy":{"clientDisconnectTimer":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fromYAML.Proxy.ClientDisconnectTimer || fromYAML.Proxy != fromJSON.Proxy {
+		t.Fatalf("YAML and JSON must both enable the timer: %+v, %+v", fromYAML.Proxy, fromJSON.Proxy)
+	}
+	omitted, err := ReadYAML(strings.NewReader("proxy:\n  listener_address: 127.0.0.1:5432\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if omitted.Proxy.ClientDisconnectTimer {
+		t.Fatal("a file without the field must keep the goroutine monitor")
+	}
+	data, err := json.Marshal(omitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "clientDisconnectTimer") {
+		t.Fatalf("an unset field must not appear in serialized config: %s", data)
 	}
 }
 

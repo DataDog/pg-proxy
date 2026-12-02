@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package session
 
 import (
@@ -90,10 +95,11 @@ func (*flushPostgresTestLink) RecordNewNamedPreparedStmt(prepared.PreparedStatem
 
 type writeRecordingConn struct {
 	net.Conn
-	writes   int
-	written  []byte
-	writeErr error
-	events   *[]string
+	writes    int
+	written   []byte
+	writeLens []int // length of each successful write
+	writeErr  error
+	events    *[]string
 }
 
 func (c *writeRecordingConn) Write(p []byte) (int, error) {
@@ -105,6 +111,7 @@ func (c *writeRecordingConn) Write(p []byte) (int, error) {
 		return 0, c.writeErr
 	}
 	c.written = append(c.written, p...)
+	c.writeLens = append(c.writeLens, len(p))
 	return len(p), nil
 }
 
@@ -125,8 +132,8 @@ func (c *blockingWriteConn) Write(p []byte) (int, error) {
 }
 
 // Keep this literal independent of drainMessage to catch changes to the
-// prefix that deployed OrgStore clients recognize.
-const orgstoreClientDrainPrefix = "Pg-proxy session has been terminated"
+// prefix that deployed clients recognize.
+const clientDrainPrefix = "Pg-proxy session has been terminated"
 
 func TestRunDrainsCanceledIdleSession(t *testing.T) {
 	metrics := &recordingMetrics{}
@@ -149,7 +156,7 @@ func TestRunDrainsCanceledIdleSession(t *testing.T) {
 
 	require.NoError(t, s.Run())
 	require.Equal(t, []metricCall{{
-		name:  "dd.orgstore.pg_proxy.sessions.drained_connections",
+		name:  "datadog.pg_proxy.sessions.drained_connections",
 		value: 1,
 		tags:  []string{"user:user", "database:database", "client_service_account:service", "passthrough_user:false"},
 	}}, metrics.counts)
@@ -160,7 +167,7 @@ func TestRunDrainsCanceledIdleSession(t *testing.T) {
 	response, ok := client.sent[0].(*pgproto3.ErrorResponse)
 	require.True(t, ok)
 	require.Equal(t, "57P01", response.Code)
-	require.True(t, strings.HasPrefix(response.Message, orgstoreClientDrainPrefix), response.Message)
+	require.True(t, strings.HasPrefix(response.Message, clientDrainPrefix), response.Message)
 }
 
 func TestProtocolErrorResponsesRemainStable(t *testing.T) {
@@ -179,15 +186,15 @@ func TestSessionHooksObserveSuccessfulClientDelivery(t *testing.T) {
 			want      []string
 			wantError bool
 		}{
-			{name: "success", want: []string{"observe", "send", "flush", "flush_succeeded"}},
-			{name: "failure", flushErr: flushErr, want: []string{"observe", "send", "flush"}, wantError: true},
+			{name: "success", want: []string{"observe", "send", "observe", "send", "flush", "flush_succeeded"}},
+			{name: "failure", flushErr: flushErr, want: []string{"observe", "send", "observe", "send", "flush"}, wantError: true},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				var events []string
 				client := &testClient{events: &events, flushErr: test.flushErr}
 				hooks := flushRecordingHooks{events: &events}.hooks()
 				session := New(Config{Client: client, Hooks: hooks})
-				err := session.handleAction(ClientMessageAction{ReplyMsgToClient: &pgproto3.ReadyForQuery{TxStatus: 'I'}})
+				err := session.handleAction(ClientMessageAction{ReplyMsgsToClient: []pgproto3.BackendMessage{&pgproto3.EmptyQueryResponse{}, &pgproto3.ReadyForQuery{TxStatus: 'I'}}})
 				require.Equal(t, test.wantError, err != nil)
 				require.Equal(t, test.want, events)
 			})
@@ -343,6 +350,59 @@ func TestSessionHooksObserveSuccessfulClientDelivery(t *testing.T) {
 		require.Zero(t, clientConn.writes)
 		require.Zero(t, flushSucceeded)
 	})
+}
+
+// flushPostgres writes the reply to the client as soon as it buffers
+// PostgresMsgBufferSize encoded bytes, and writes the rest when the reply ends.
+func TestFlushPostgresWritesAtBufferSize(t *testing.T) {
+	reply := []pgproto3.BackendMessage{
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("id")}}},
+		&pgproto3.DataRow{Values: [][]byte{[]byte("1")}},
+		&pgproto3.DataRow{Values: [][]byte{[]byte("2")}},
+		&pgproto3.CommandComplete{CommandTag: []byte("SELECT 2")},
+		&pgproto3.ReadyForQuery{TxStatus: 'I'},
+	}
+	var encoded []byte
+	var ends []int // ends[i] is the length of the encoded reply through reply[i]
+	for _, msg := range reply {
+		var err error
+		encoded, err = msg.Encode(encoded)
+		require.NoError(t, err)
+		ends = append(ends, len(encoded))
+	}
+	total := len(encoded)
+
+	for _, test := range []struct {
+		name       string
+		bufferSize int
+		wantWrites []int
+	}{
+		{name: "buffer reached", bufferSize: ends[1], wantWrites: []int{ends[1], total - ends[1]}},
+		{name: "buffer one byte short", bufferSize: ends[1] + 1, wantWrites: []int{ends[2], total - ends[2]}},
+		{name: "buffer larger than reply", bufferSize: total + 1, wantWrites: []int{total}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := 0
+			backendLink := &testLink{
+				nextExpectation: func() query.ReplyExpectation { return query.QueryReply },
+				receive: func() (pgproto3.BackendMessage, error) {
+					msg := reply[next]
+					next++
+					return msg, nil
+				},
+			}
+			clientConn := &writeRecordingConn{}
+			s := New(Config{
+				Client: &testClient{}, ClientConn: clientConn, InitialLink: backendLink,
+				PostgresMsgBufferSize: test.bufferSize,
+			})
+
+			_, err := s.flushPostgres()
+			require.NoError(t, err)
+			require.Equal(t, test.wantWrites, clientConn.writeLens)
+			require.Equal(t, encoded, clientConn.written)
+		})
+	}
 }
 
 func TestSessionDecorationIsIndependentOfRouteNotification(t *testing.T) {

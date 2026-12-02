@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 // Package datadog connects the proxy to the public Datadog SDKs.
 package datadog
 
@@ -19,6 +24,10 @@ func options() []tracer.StartSpanOption {
 }
 
 func (Tracer) StartRoot(operation, sql string) (pgproxy.Span, bool) {
+	return startRoot(operation, sql)
+}
+
+func startRoot(operation, sql string) (span, bool) {
 	opts := append(options(), tracer.Tag(ext.DBStatement, sql))
 	propagated := false
 	if sql != "" {
@@ -55,4 +64,15 @@ func (s span) Finish(err error) {
 	} else {
 		s.span.Finish(tracer.WithError(err))
 	}
+}
+
+// Sampled reads the priority the tracer chose when the root started, or the
+// one inherited from the SQL comment. An undecided priority counts as kept. A
+// nil span means the Datadog tracer is not running, so nothing is recorded.
+func (s span) Sampled() bool {
+	if s.span == nil {
+		return false
+	}
+	priority, ok := s.span.Context().SamplingPriority()
+	return !ok || priority > 0
 }

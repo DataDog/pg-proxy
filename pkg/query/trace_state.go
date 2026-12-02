@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package query
 
 import (
@@ -5,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	pgproxy "github.com/DataDog/pg-proxy"
+	"github.com/DataDog/pg-proxy/pkg/bindparams"
 )
 
 type RequestType = string
@@ -36,17 +43,28 @@ type TraceState struct {
 	isBatch              bool
 	trace                pgproxy.Span
 	rootTrace            pgproxy.Span
+	operationMetrics     pgproxy.OperationMetricsReporter
+	operation            string
+	operationStarted     time.Time
+	keepChildSpans       bool
 	rowsNumber           int
 	rowsSize             int
 	// Fixed-size buffer for messages - keeps first MaxTrackedMessages messages
 	messages     [MaxTrackedMessages]string
 	messageCount int // Number of messages currently stored
+	// The root trace's Bind values, rendered on the root span when it finishes.
+	// It is allocated on the first sampled capture, so sessions without
+	// parameter capture do not carry it.
+	bindParams *bindparams.Capture
 }
 
 // AddMessage records msg in the trace's message buffer, so it can be attached to
 // the span when the trace finishes. Data-bearing messages (DataRow, CopyData) are
 // skipped — their volume would swamp MaxTrackedMessages for no diagnostic value.
 func (t *TraceState) AddMessage(msg interface{}) {
+	if t.operationMetrics != nil && !t.keepChildSpans {
+		return
+	}
 	// Skip data messages
 	switch msg.(type) {
 	case *pgproto3.DataRow, *pgproto3.CopyData:
@@ -58,6 +76,19 @@ func (t *TraceState) AddMessage(msg interface{}) {
 		t.messageCount++
 	} else {
 		t.SetTag("messages_truncated", true)
+	}
+}
+
+// AddForwarded records msg, encoded as n bytes, as forwarded to the client.
+// Only DataRows count toward the trace's rowsReturned/Affected and
+// rowsTotalSize tags.
+func (t *TraceState) AddForwarded(msg pgproto3.BackendMessage, n int) {
+	if t.operationMetrics != nil && !t.keepChildSpans {
+		return
+	}
+	if _, ok := msg.(*pgproto3.DataRow); ok {
+		t.rowsNumber++
+		t.rowsSize += n
 	}
 }
 
@@ -220,6 +251,10 @@ func (t *TraceState) StartRootTrace(msg pgproto3.FrontendMessage) {
 
 	t.rootQuery = query
 	t.rootTrace, t.usingFullPropagation = pgproxy.Tracing().StartRoot(TransactionOpName, query)
+	t.operationMetrics, _ = t.rootTrace.(pgproxy.OperationMetricsReporter)
+	if t.operationMetrics != nil {
+		t.keepChildSpans = t.operationMetrics.KeepChildSpans()
+	}
 
 	t.StartTrace(HandlingMessagesOpName)
 }
@@ -229,12 +264,19 @@ func (t *TraceState) StartTrace(operationName string) {
 	if operationName == QueryExecutionAndProxying && t.isBatch {
 		operationName = BatchExecutionAndProxying
 	}
-	if t.trace != nil {
+	if t.trace != nil || t.operation != "" {
 		pgproxy.Logger().Debug("previous trace did not complete before starting a new trace", "operation", operationName)
 		t.FinishTrace()
 	}
 	if t.rootTrace == nil {
 		return
+	}
+	if t.operationMetrics != nil {
+		t.operation = operationName
+		t.operationStarted = time.Now()
+		if !t.keepChildSpans {
+			return
+		}
 	}
 	t.trace = t.rootTrace.StartChild(operationName)
 }
@@ -242,14 +284,64 @@ func (t *TraceState) StartTrace(operationName string) {
 func (t *TraceState) SetTag(key string, value interface{}) {
 	if trace := t.trace; trace != nil {
 		trace.SetTag(key, value)
-	} else {
+	} else if t.operation == "" {
 		pgproxy.Logger().Debug("trace not started, unable to set tag", "tag", key, "value", value)
 	}
 }
 
+// Sampled reports whether the current root trace will be kept, so callers can
+// skip building tag values the tracer would drop. Roots that do not implement
+// pgproxy.SamplingReporter are treated as kept.
+func (t *TraceState) Sampled() bool {
+	if t.rootTrace == nil {
+		return false
+	}
+	reporter, ok := t.rootTrace.(pgproxy.SamplingReporter)
+	return !ok || reporter.Sampled()
+}
+
+// WantsBindParameters reports whether RecordBindParameters would keep a Bind:
+// the root trace is sampled, since the tracer would drop an unsampled trace's
+// tags, and none of its Binds was recorded yet.
+func (t *TraceState) WantsBindParameters() bool {
+	return !t.bindParams.Recorded() && t.Sampled()
+}
+
+// RecordBindParameters copies b's values to render as db.parameters.N tags on
+// the root span when it finishes. It ignores b unless WantsBindParameters, so
+// only a sampled root's first Bind with parameters is kept; a Bind with none,
+// such as SELECT 1's, leaves the slot to a later one. Callers may check
+// WantsBindParameters first to skip gathering parseOIDs and describedOIDs.
+func (t *TraceState) RecordBindParameters(b *pgproto3.Bind, parseOIDs, describedOIDs []uint32) {
+	if len(b.Parameters) == 0 || !t.WantsBindParameters() {
+		return
+	}
+	if t.bindParams == nil {
+		t.bindParams = &bindparams.Capture{}
+	}
+	t.bindParams.Record(b, parseOIDs, describedOIDs)
+}
+
 func (t *TraceState) FinishTrace(errs ...error) {
+	t.finishTrace(pgproxy.OperationProxyError, errs...)
+}
+
+func (t *TraceState) finishTrace(failure pgproxy.OperationOutcome, errs ...error) {
+	var elapsed time.Duration
+	if t.operation != "" {
+		elapsed = time.Since(t.operationStarted)
+	}
 	messages := t.getMessages()
 	t.trace = finishSpan(t.trace, messages, t.rowsNumber, t.rowsSize, errs...)
+	if t.operation != "" {
+		outcome := pgproxy.OperationSucceeded
+		if !containsOnlyBenignEOF(errs...) && errors.Join(errs...) != nil {
+			outcome = failure
+		}
+		t.operationMetrics.RecordOperation(t.operation, elapsed, outcome)
+		t.operation = ""
+		t.operationStarted = time.Time{}
+	}
 	t.clearMessages()
 	t.rowsSize = 0
 	t.rowsNumber = 0
@@ -257,7 +349,12 @@ func (t *TraceState) FinishTrace(errs ...error) {
 
 func (t *TraceState) FinishRootTrace(errs ...error) {
 	t.FinishTrace(errs...) // Ensure trace is cleaned up first
+	// RecordBindParameters keeps a Bind only under a sampled root.
+	if t.bindParams.Recorded() {
+		t.bindParams.Render(t.rootTrace.SetTag)
+	}
 	t.rootTrace = finishSpan(t.rootTrace, nil, 0, 0, errs...)
+	t.operationMetrics = nil
 
 	t.rootQuery = ""
 	t.isBatch = false

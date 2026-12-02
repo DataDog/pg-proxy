@@ -1,3 +1,8 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
 package query
 
 // A ReplyExpectation is an internal pg-proxy concept to keep track of replies that are expected from
@@ -14,6 +19,9 @@ const (
 	ExecuteReply
 	CloseReply
 	SyncReply
+	// ProxyCloseReply expects the CloseComplete for a Close the proxy sent on its
+	// own. It is not forwarded to the client.
+	ProxyCloseReply
 )
 
 func (e ReplyExpectation) String() string {
@@ -34,6 +42,8 @@ func (e ReplyExpectation) String() string {
 		return "CloseReply"
 	case SyncReply:
 		return "SyncReply"
+	case ProxyCloseReply:
+		return "ProxyCloseReply"
 	default:
 		return "UnknownExpectation"
 	}
