@@ -314,11 +314,11 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 
 type rawRowsTestLink struct {
 	*testLink
-	receiveRawRows func(int) (pgproto3.BackendMessage, []byte, int, error)
+	receiveMessageOrDataRows func(int) (pgproto3.BackendMessage, []byte, int, error)
 }
 
-func (l *rawRowsTestLink) ReceiveRawRows(budget int) (pgproto3.BackendMessage, []byte, int, error) {
-	return l.receiveRawRows(budget)
+func (l *rawRowsTestLink) ReceiveMessageOrDataRows(budget int) (pgproto3.BackendMessage, []byte, int, error) {
+	return l.receiveMessageOrDataRows(budget)
 }
 
 type rowObserver struct {
@@ -342,7 +342,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			typed, _ := reusableReplyLink(reply)
 			observer := &rowObserver{}
 			rawCalls := 0
-			backend := &rawRowsTestLink{testLink: typed, receiveRawRows: func(budget int) (pgproto3.BackendMessage, []byte, int, error) {
+			backend := &rawRowsTestLink{testLink: typed, receiveMessageOrDataRows: func(budget int) (pgproto3.BackendMessage, []byte, int, error) {
 				rawCalls++
 				require.Positive(t, budget)
 				switch rawCalls {

@@ -1574,9 +1574,9 @@ func (s *Session) flushPostgres() (bool, error) {
 		return nil
 	}
 
-	var rawRowsReceiver link.RawRowsReceiver
+	var replyReceiver link.MessageOrDataRowsReceiver
 	if s.rawBackendForwarding && s.hooks.BackendMessage == nil && len(s.observers) == 0 {
-		rawRowsReceiver, _ = s.link.linkProtocol.(link.RawRowsReceiver)
+		replyReceiver, _ = s.link.linkProtocol.(link.MessageOrDataRowsReceiver)
 	}
 
 	s.obsVals.traceState.StartTrace(query.QueryExecutionAndProxying)
@@ -1589,8 +1589,8 @@ func (s *Session) flushPostgres() (bool, error) {
 		var msg pgproto3.BackendMessage
 		var rows []byte
 		var count int
-		if rawRowsReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
-			msg, rows, count, err = rawRowsReceiver.ReceiveRawRows(s.postgresMsgBufferSize - len(replyBuf))
+		if replyReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
+			msg, rows, count, err = replyReceiver.ReceiveMessageOrDataRows(s.postgresMsgBufferSize - len(replyBuf))
 		} else {
 			msg, err = s.link.Receive()
 		}

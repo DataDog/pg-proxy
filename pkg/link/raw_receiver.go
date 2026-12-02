@@ -7,27 +7,27 @@ package link
 
 import "github.com/jackc/pgx/v5/pgproto3"
 
-// RawRowsReceiver is an optional capability on a Link. It returns either a
+// MessageOrDataRowsReceiver is an optional capability on a Link. It returns either a
 // typed backend message or consecutive encoded DataRows. The raw bytes are
 // valid until the next receive.
-type RawRowsReceiver interface {
-	ReceiveRawRows(maxBytes int) (msg pgproto3.BackendMessage, rows []byte, count int, err error)
+type MessageOrDataRowsReceiver interface {
+	ReceiveMessageOrDataRows(maxBytes int) (msg pgproto3.BackendMessage, rows []byte, count int, err error)
 }
 
-// ReceiveRawRows reads a DataRow batch or decodes the next control message.
-func (link *SessionLink) ReceiveRawRows(maxBytes int) (pgproto3.BackendMessage, []byte, int, error) {
-	frame, count, err := link.pgConn.ReceiveRawBatch('D', maxBytes)
+// ReceiveMessageOrDataRows returns a typed backend message or a batch of encoded DataRows.
+func (link *SessionLink) ReceiveMessageOrDataRows(maxBytes int) (pgproto3.BackendMessage, []byte, int, error) {
+	raw, count, err := link.pgConn.ReceiveRawBatch('D', maxBytes)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if frame == nil {
+	if raw == nil {
 		msg, err := link.Receive()
 		return msg, nil, 0, err
 	}
-	if frame[0] == 'D' {
-		return nil, frame, count, nil
+	if raw[0] == 'D' {
+		return nil, raw, count, nil
 	}
-	msg, err := link.pgConn.DecodeRaw(frame)
+	msg, err := link.pgConn.DecodeRawMessage(raw)
 	if _, ok := msg.(*pgproto3.ParameterStatus); ok {
 		link.marks |= MarkParameterStatus
 	}
