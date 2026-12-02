@@ -44,22 +44,21 @@ const (
 
 // config holds validated startup settings for the OSS binary.
 type config struct {
-	validateOnly         bool
-	telemetry            telemetryConfig
-	telemetryWarnings    []string
-	listenAddress        string
-	messageBufferSize    int
-	rawBackendForwarding bool
-	replyBufferPool      bool // see pgconfig.ProxySettings.ReplyBufferPool
-	shutdownGracePeriod  time.Duration
-	sessionLimits        limiter.Params
-	tlsConfig            *tls.Config
-	requireTLS           bool
-	authenticate         authenticationHook
-	databases            map[string]*pgxpool.Config
-	resets               map[string]link.ResetPolicy // by database name
-	clusters             map[string]pgconfig.Cluster // Primary and replica database names.
-	logicalDatabases     map[string]topology.LogicalDatabase
+	validateOnly        bool
+	telemetry           telemetryConfig
+	telemetryWarnings   []string
+	listenAddress       string
+	messageBufferSize   int
+	replyBufferPool     bool // see pgconfig.ProxySettings.ReplyBufferPool
+	shutdownGracePeriod time.Duration
+	sessionLimits       limiter.Params
+	tlsConfig           *tls.Config
+	requireTLS          bool
+	authenticate        authenticationHook
+	databases           map[string]*pgxpool.Config
+	resets              map[string]link.ResetPolicy // by database name
+	clusters            map[string]pgconfig.Cluster // Primary and replica database names.
+	logicalDatabases    map[string]topology.LogicalDatabase
 
 	clientDisconnectTimer bool // see pgconfig.ProxySettings.ClientDisconnectTimer
 }
@@ -312,7 +311,6 @@ func newProxy(ctx context.Context, cfg config) (*localProxy, error) {
 				PostgresMessageBufferSize: cfg.messageBufferSize,
 				ClientDisconnectTimer:     cfg.clientDisconnectTimer,
 				ReplyBufferPool:           cfg.replyBufferPool,
-				RawBackendForwarding:      cfg.rawBackendForwarding,
 			},
 		},
 	})

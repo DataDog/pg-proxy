@@ -67,11 +67,7 @@ func TestBufferBoundaries(t *testing.T) {
 
 func TestRawBackendForwarding(t *testing.T) {
 	cfg := proxyConfig()
-	cfg.Proxy.RawBackendForwarding = true
 	cfg.Proxy.ReplyBufferPool = true
-	for i := range cfg.Databases {
-		cfg.Databases[i].BackendReadBufferSize = 32 << 10
-	}
 	runProtocolCases(t, itest.MustStartProxy(t, cfg), []protocolCase{
 		{
 			name: "rows span several flushes and the session stays usable",

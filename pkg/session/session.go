@@ -158,8 +158,7 @@ type Session struct {
 	dynamicRoutingEnabled        bool
 	lastWrite                    time.Time // If dynamic routing is enabled, denotes when this session last received a write query
 	postgresMsgBufferSize        int       // The number of bytes the proxy buffers from PG before flushing to the client
-	rawBackendForwarding         bool
-	replyBufferPool              bool // replies that outgrow clientReplyBuf use replyBufPool; see Config.ReplyBufferPool
+	replyBufferPool              bool      // replies that outgrow clientReplyBuf use replyBufPool; see Config.ReplyBufferPool
 	passthroughUser              bool
 	priority                     Priority
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
@@ -346,9 +345,7 @@ type Config struct {
 	// replyBufPool. The pool is shared by all sessions. Off by default: then each
 	// reply larger than maxRetainedReplyBufCap grows its own buffer.
 	ReplyBufferPool bool
-	// RawBackendForwarding forwards eligible DataRows directly from the backend wire buffer.
-	RawBackendForwarding bool
-	PassthroughUser      bool
+	PassthroughUser bool
 	// Priority is the query-level workload priority for backend load shedding.
 	Priority                     Priority
 	AutoPreparedStmtsEnabled     bool
@@ -415,7 +412,6 @@ func New(cfg Config) *Session {
 		backend:        cfg.Backend, readStates: readStates,
 		readStatesFunc: cfg.ReadStatesFunc, randomInt: randomInt, dynamicRoutingEnabled: cfg.DynamicRoutingEnabled,
 		postgresMsgBufferSize: cfg.PostgresMsgBufferSize, replyBufferPool: cfg.ReplyBufferPool,
-		rawBackendForwarding:         cfg.RawBackendForwarding,
 		passthroughUser:              cfg.PassthroughUser,
 		priority:                     cfg.Priority,
 		discardUntilSync:             cfg.InitialDiscardUntilSync,
@@ -1575,7 +1571,7 @@ func (s *Session) flushPostgres() (bool, error) {
 	}
 
 	var replyReceiver link.MessageOrDataRowsReceiver
-	if s.rawBackendForwarding && s.hooks.BackendMessage == nil && len(s.observers) == 0 {
+	if s.hooks.BackendMessage == nil && len(s.observers) == 0 {
 		replyReceiver, _ = s.link.linkProtocol.(link.MessageOrDataRowsReceiver)
 	}
 

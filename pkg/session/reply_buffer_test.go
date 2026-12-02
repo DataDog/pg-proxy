@@ -360,7 +360,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 				}
 			}}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
-				PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: true, RawBackendForwarding: true}
+				PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: true}
 			switch name {
 			case "hook":
 				cfg.Hooks.BackendMessage = observer.OnBackendMessage
@@ -375,6 +375,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
 			if name == "raw" {
 				require.Equal(t, 4, rawCalls)
+				require.Zero(t, typed.calls.receive)
 			} else {
 				require.Zero(t, rawCalls)
 				require.Equal(t, 2, observer.rows)

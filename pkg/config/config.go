@@ -41,8 +41,6 @@ type DatabaseSettings struct {
 	// LoadBalancedServers allows the proxy to load-balance traffic to individual nodes in
 	// CSP replica pools
 	LoadBalancedServers []LoadBalancedServer `mapstructure:"load_balanced_servers" json:"loadBalancedServers" yaml:"load_balanced_servers"`
-	// BackendReadBufferSize sets the initial PostgreSQL read buffer in bytes. Zero uses the driver default.
-	BackendReadBufferSize int32 `mapstructure:"backend_read_buffer_size" json:"backendReadBufferSize,omitempty" yaml:"backend_read_buffer_size,omitempty"`
 	// ConnectionOptions is a map of connection options to be passed to the Postgres driver
 	// as libpq options (-c key=value). Nil inherits PGOPTIONS; an empty map clears it.
 	ConnectionOptions map[string]string `mapstructure:"connection_options" json:"connectionOptions" yaml:"connection_options"`
@@ -114,8 +112,6 @@ type ProxySettings struct {
 	// a pool that all sessions share, so that replies of many rows do not grow a
 	// new buffer each time. Off by default.
 	ReplyBufferPool bool `mapstructure:"reply_buffer_pool" json:"replyBufferPool,omitempty" yaml:"reply_buffer_pool,omitempty"`
-	// RawBackendForwarding enables forwarding encoded DataRows on eligible sessions.
-	RawBackendForwarding bool `mapstructure:"raw_backend_forwarding" json:"rawBackendForwarding,omitempty" yaml:"raw_backend_forwarding,omitempty"`
 }
 
 // Proxy contains listener settings and TLS certificate file paths.

@@ -358,7 +358,6 @@ func (cfg config) withSharedConfig(shared pgconfig.Config) (config, error) {
 	}
 	cfg.clientDisconnectTimer = shared.Proxy.ClientDisconnectTimer
 	cfg.replyBufferPool = shared.Proxy.ReplyBufferPool
-	cfg.rawBackendForwarding = shared.Proxy.RawBackendForwarding
 	issues = append(issues, cfg.validateSettings())
 	// A TLS load error already explains the missing certificate. Still check the
 	// listener address, using the requested authentication policy to avoid cascades.

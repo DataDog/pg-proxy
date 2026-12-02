@@ -8,12 +8,10 @@ package pool
 import (
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/DataDog/pg-proxy/pkg/config"
@@ -43,7 +41,6 @@ func PGXConfig(database config.Database) (*pgxpool.Config, error) {
 		negative bool
 	}{
 		{"max_conns", database.MaxConns < 0}, {"min_conns", database.MinConns < 0}, {"min_idle_conns", database.MinIdleConns < 0},
-		{"backend_read_buffer_size", database.BackendReadBufferSize < 0},
 		{"max_conn_lifetime", database.MaxConnLifetime < 0}, {"max_conn_lifetime_jitter", database.MaxConnLifetimeJitter < 0},
 	} {
 		if field.negative {
@@ -88,12 +85,6 @@ func PGXConfig(database config.Database) (*pgxpool.Config, error) {
 	if err != nil {
 		// Parser errors may contain credentials or other input values.
 		return nil, errors.New("invalid database connection configuration: check PG* environment settings and backend TLS files")
-	}
-	if database.BackendReadBufferSize > 0 {
-		size := int(database.BackendReadBufferSize)
-		cfg.ConnConfig.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
-			return pgproto3.NewFrontendWithReadBufferSize(r, w, size)
-		}
 	}
 	for key, value := range connectionRuntimeParams(database.ConnectionOptions) {
 		cfg.ConnConfig.RuntimeParams[key] = value
