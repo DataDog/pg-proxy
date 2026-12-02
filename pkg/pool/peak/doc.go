@@ -19,6 +19,9 @@
 // Only connections handed out by pgxpool.Pool.Acquire are counted.
 // Connections the pool takes for its own housekeeping, such as
 // pgxpool.Pool.AcquireAllIdle and pgx's background health check, are not.
+// So the current count can be lower than pgxpool.Stat.AcquiredConns, which
+// also counts those housekeeping holds and connections pgx pings before it
+// hands them out.
 // pgxpool.Conn.Hijack does not trace a release, so a hijacked connection
 // stays counted.
 package peak
