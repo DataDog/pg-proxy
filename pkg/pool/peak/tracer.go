@@ -19,7 +19,15 @@ import (
 // pgxpool reads the acquire and release tracers from the pool's
 // configuration when the pool is created, so set the tracer before calling
 // pgxpool.NewWithConfig. If underlying is itself a Tracer of another Tracker,
-// it is replaced, not nested, so a pool is counted by one Tracker.
+// it is replaced, not nested, so a pool is counted by one Tracker; the other
+// Tracker does not count this pool's connections.
+//
+// The returned tracer must stay the outermost tracer in the pool's
+// configuration. A tracer that wraps it hides the Tracker from [FromConfig]
+// and [FromPool], and stops the count unless it forwards
+// pgxpool.AcquireTracer and pgxpool.ReleaseTracer. Wrapping the tracer of a
+// single connection's configuration, as a BeforeConnect hook can, does not
+// affect the count.
 func (t *Tracker) Tracer(underlying pgx.QueryTracer) pgx.QueryTracer {
 	if existing, ok := underlying.(*tracer); ok {
 		if existing.tracker == t {

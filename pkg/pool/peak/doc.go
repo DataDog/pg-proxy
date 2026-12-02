@@ -23,5 +23,7 @@
 // also counts those housekeeping holds and connections pgx pings before it
 // hands them out.
 // pgxpool.Conn.Hijack does not trace a release, so a hijacked connection
-// stays counted.
+// stays counted, and a Snapshot's Current and Peak stay that much higher for
+// as long as the Tracker is used. Do not hijack connections from a pool a
+// Tracker counts.
 package peak
