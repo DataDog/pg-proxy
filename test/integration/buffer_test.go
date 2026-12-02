@@ -64,3 +64,33 @@ func TestBufferBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestRawBackendForwarding(t *testing.T) {
+	cfg := proxyConfig()
+	cfg.Proxy.RawBackendForwarding = true
+	cfg.Proxy.ReplyBufferPool = true
+	for i := range cfg.Databases {
+		cfg.Databases[i].BackendReadBufferSize = 32 << 10
+	}
+	runProtocolCases(t, itest.MustStartProxy(t, cfg), []protocolCase{
+		{
+			name: "rows span several flushes and the session stays usable",
+			steps: []step{
+				ready(&pgproto3.Query{String: "SELECT i, repeat('x', 64) FROM generate_series(1, 500) AS i"}),
+				ready(&pgproto3.Query{String: "SELECT 1"}),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				rows := 0
+				for _, message := range replies[0] {
+					if row, ok := message.(*pgproto3.DataRow); ok {
+						rows++
+						require.Equal(t, strconv.Itoa(rows), string(row.Values[0]))
+						require.Len(t, row.Values[1], 64)
+					}
+				}
+				require.Equal(t, 500, rows)
+				require.Equal(t, "1", dataRowValue(t, replies[1]))
+			},
+		},
+	})
+}

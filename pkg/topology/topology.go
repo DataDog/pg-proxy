@@ -43,6 +43,8 @@ type RuntimeConfig struct {
 	// ReplyBufferPool lends pooled buffers to replies that outgrow a session's
 	// reply buffer. See session.Config.ReplyBufferPool.
 	ReplyBufferPool bool
+	// RawBackendForwarding selects raw DataRow forwarding for eligible sessions.
+	RawBackendForwarding bool
 }
 
 // NormalizedWeight returns weight, applying the default for an unset value.

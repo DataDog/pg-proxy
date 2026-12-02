@@ -188,6 +188,7 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		PostgresMsgBufferSize:    r.cfg.Settings.PostgresMessageBufferSize,
 		ClientDisconnectTimer:    r.cfg.Settings.ClientDisconnectTimer,
 		ReplyBufferPool:          r.cfg.Settings.ReplyBufferPool,
+		RawBackendForwarding:     r.cfg.Settings.RawBackendForwarding,
 		PassthroughUser:          cfg.Request.Options.PassthroughUser,
 		Priority:                 cfg.Request.Options.Priority,
 		ReadStates:               readStates,

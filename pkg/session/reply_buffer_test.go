@@ -311,3 +311,74 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 		}
 	}
 }
+
+type rawRowsTestLink struct {
+	*testLink
+	receiveRawRows func(int) (pgproto3.BackendMessage, []byte, int, error)
+}
+
+func (l *rawRowsTestLink) ReceiveRawRows(budget int) (pgproto3.BackendMessage, []byte, int, error) {
+	return l.receiveRawRows(budget)
+}
+
+type rowObserver struct {
+	NoopObserver
+	rows int
+}
+
+func (o *rowObserver) OnBackendMessage(msg pgproto3.BackendMessage) {
+	if _, ok := msg.(*pgproto3.DataRow); ok {
+		o.rows++
+	}
+}
+
+func TestFlushPostgresRawRows(t *testing.T) {
+	reply := rangeScanReply(2, 1024)
+	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
+	want, _ := encodeReply(t, reply, testReplyFlushSize)
+	for _, name := range []string{"raw", "hook", "observer"} {
+		t.Run(name, func(t *testing.T) {
+			client := &writeRecordingConn{}
+			typed, _ := reusableReplyLink(reply)
+			observer := &rowObserver{}
+			rawCalls := 0
+			backend := &rawRowsTestLink{testLink: typed, receiveRawRows: func(budget int) (pgproto3.BackendMessage, []byte, int, error) {
+				rawCalls++
+				require.Positive(t, budget)
+				switch rawCalls {
+				case 1:
+					return reply[0], nil, 0, nil
+				case 2:
+					return nil, rowBytes, 2, nil
+				case 3:
+					return reply[3], nil, 0, nil
+				case 4:
+					return reply[4], nil, 0, nil
+				default:
+					t.Fatal("received past end of reply")
+					return nil, nil, 0, nil
+				}
+			}}
+			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
+				PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: true, RawBackendForwarding: true}
+			switch name {
+			case "hook":
+				cfg.Hooks.BackendMessage = observer.OnBackendMessage
+			case "observer":
+				cfg.Observers = []Observer{observer}
+			}
+			s := New(cfg)
+
+			_, err := s.flushPostgres()
+			require.NoError(t, err)
+			require.Equal(t, want, client.written)
+			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
+			if name == "raw" {
+				require.Equal(t, 4, rawCalls)
+			} else {
+				require.Zero(t, rawCalls)
+				require.Equal(t, 2, observer.rows)
+			}
+		})
+	}
+}
