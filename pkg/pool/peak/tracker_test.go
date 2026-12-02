@@ -195,20 +195,6 @@ func TestConnectionCountedByAnotherTrackerIsNotReleasedHere(t *testing.T) {
 	assert.Equal(t, int64(0), second.Snapshot().Current)
 }
 
-func TestDelta(t *testing.T) {
-	tracker := New()
-	poolA, poolB := new(int), new(int)
-
-	assert.Equal(t, int64(5), tracker.Delta(poolA, "canceled", 5), "first call returns the whole value")
-	assert.Equal(t, int64(0), tracker.Delta(poolA, "canceled", 5))
-	assert.Equal(t, int64(3), tracker.Delta(poolA, "canceled", 8))
-	assert.Equal(t, int64(4), tracker.Delta(poolA, "waits", 4), "counters are independent")
-
-	assert.Equal(t, int64(2), tracker.Delta(poolB, "canceled", 2), "a new source starts from zero")
-	assert.Equal(t, int64(8), tracker.Delta(poolA, "canceled", 8), "a dropped source starts again from zero")
-	assert.Equal(t, int64(1), tracker.Delta(poolA, "canceled", 1), "a restarted counter returns its whole value")
-}
-
 // TestConcurrentAcquireReleaseAcrossBuckets runs acquires and releases while
 // the clock crosses bucket and slot-reuse boundaries. Run it with -race.
 func TestConcurrentAcquireReleaseAcrossBuckets(t *testing.T) {

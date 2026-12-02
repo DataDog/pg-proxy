@@ -7,7 +7,6 @@ package peak
 
 import (
 	"math"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -44,10 +43,6 @@ type Tracker struct {
 	// Epochs start at 1, so a zero slot was never written.
 	slots   [Buckets]atomic.Uint64
 	elapsed func() time.Duration
-
-	countersMu     sync.Mutex
-	countersSource any
-	countersLast   map[string]int64
 }
 
 // Snapshot is a Tracker's state at one moment.
@@ -86,30 +81,6 @@ func (t *Tracker) Snapshot() Snapshot {
 		snapshot.Peak = max(snapshot.Peak, int64(value))
 	}
 	return snapshot
-}
-
-// Delta returns how much the cumulative counter name grew since the previous
-// call with the same source. source identifies what the counter is read from,
-// such as the pool whose statistics hold it. When source changes, the values
-// stored for the previous source are dropped and the first call for the new
-// source returns its whole cumulative value. A value lower than the previous
-// one means the counter restarted, so Delta returns it whole.
-//
-// A Tracker keeps the values of one source at a time. Callers that export
-// several live pools sharing a Tracker must keep their own previous values.
-func (t *Tracker) Delta(source any, name string, cumulative int64) int64 {
-	t.countersMu.Lock()
-	defer t.countersMu.Unlock()
-	if t.countersLast == nil || t.countersSource != source {
-		t.countersSource = source
-		t.countersLast = make(map[string]int64)
-	}
-	last, seen := t.countersLast[name]
-	t.countersLast[name] = cumulative
-	if !seen || cumulative < last {
-		return cumulative
-	}
-	return cumulative - last
 }
 
 // acquired counts the connection whose pgconn.CustomData is data, unless this
