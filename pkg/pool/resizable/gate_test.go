@@ -174,6 +174,39 @@ func TestResizableGateCapturedSignalPreventsLostWake(t *testing.T) {
 	require.NoError(t, gate.wait(ctx, signal))
 }
 
+func TestResizableGateWaitsReadNeverShowsMoreCancellationsThanWaits(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	stop := make(chan struct{})
+	var writers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				gate.recordWaitStarted()
+				gate.recordCanceledWait()
+			}
+		}()
+	}
+
+	for i := 0; i < 100000; i++ {
+		waits := gate.getWaits()
+		if waits.Canceled > waits.Acquires {
+			close(stop)
+			writers.Wait()
+			t.Fatalf("read %+v with more cancellations than waits", waits)
+		}
+	}
+	close(stop)
+	writers.Wait()
+}
+
 func channelClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
