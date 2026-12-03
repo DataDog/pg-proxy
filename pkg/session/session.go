@@ -1586,7 +1586,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		var rows []byte
 		var count int
 		if replyReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
-			msg, rows, count, err = replyReceiver.ReceiveMessageOrDataRows(s.postgresMsgBufferSize - len(replyBuf))
+			msg, rows, count, err = replyReceiver.ReceiveMessage(s.postgresMsgBufferSize - len(replyBuf))
 		} else {
 			msg, err = s.link.Receive()
 		}

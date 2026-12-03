@@ -11,11 +11,11 @@ import "github.com/jackc/pgx/v5/pgproto3"
 // typed backend message or consecutive encoded DataRows. The raw bytes are
 // valid until the next receive.
 type MessageOrDataRowsReceiver interface {
-	ReceiveMessageOrDataRows(maxBytes int) (msg pgproto3.BackendMessage, rows []byte, count int, err error)
+	ReceiveMessage(maxBytes int) (msg pgproto3.BackendMessage, rows []byte, count int, err error)
 }
 
-// ReceiveMessageOrDataRows returns a typed backend message or a batch of encoded DataRows.
-func (link *SessionLink) ReceiveMessageOrDataRows(maxBytes int) (pgproto3.BackendMessage, []byte, int, error) {
+// ReceiveMessage returns a typed backend message or a batch of encoded DataRows.
+func (link *SessionLink) ReceiveMessage(maxBytes int) (pgproto3.BackendMessage, []byte, int, error) {
 	raw, count, err := link.pgConn.ReceiveRawBatch('D', maxBytes)
 	if err != nil {
 		return nil, nil, 0, err
