@@ -18,9 +18,9 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 	return link.pgConn.PeekMessageType()
 }
 
-// ReceiveMessageBatch reads consecutive raw DataRows. A nil batch and nil error
+// ReceiveMessageBatch reads consecutive *pgproto3.RawDataRow messages. A nil batch and nil error
 // leaves the pending message for Receive. The batch borrows storage until the
 // next call that reads or peeks at the backend.
 func (link *SessionLink) ReceiveMessageBatch(maxBytes int) ([]pgproto3.BackendMessage, error) {
-	return link.pgConn.ReceiveRawBatch('D', maxBytes)
+	return link.pgConn.ReceiveRawBatch(pgproto3.DataRowMessageType, maxBytes)
 }

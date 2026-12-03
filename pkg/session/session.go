@@ -1587,7 +1587,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		if batchReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
 			var kind byte
 			kind, err = batchReceiver.PeekMessageType()
-			if err == nil && kind == 'D' {
+			if err == nil && kind == pgproto3.DataRowMessageType {
 				messages, err = batchReceiver.ReceiveMessageBatch(s.postgresMsgBufferSize - len(replyBuf))
 			}
 		}
@@ -1639,7 +1639,7 @@ func (s *Session) flushPostgres() (bool, error) {
 				var rawSize int
 				if rawRows {
 					for _, row := range messages {
-						rawSize += row.(*pgproto3.RawBackendMessage).WireSize()
+						rawSize += row.(*pgproto3.RawDataRow).WireSize()
 					}
 				}
 				if len(replyBuf) >= maxRetainedReplyBufCap/2 || rawSize > maxRetainedReplyBufCap-len(replyBuf) {

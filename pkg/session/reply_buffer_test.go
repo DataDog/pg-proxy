@@ -342,7 +342,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 	reply := rangeScanReply(2, 1024)
 	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
 	frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
-	rawRows, err := frontend.ReceiveRawBatch('D', len(rowBytes))
+	rawRows, err := frontend.ReceiveRawBatch(pgproto3.DataRowMessageType, len(rowBytes))
 	require.NoError(t, err)
 	require.Len(t, rawRows, 2)
 	want, _ := encodeReply(t, reply, testReplyFlushSize)
@@ -350,7 +350,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client := &writeRecordingConn{}
 			observer := &rowObserver{}
-			messageTypes := []byte{'T', 'D', 'D', 'C', 'Z'}
+			messageTypes := []byte{'T', pgproto3.DataRowMessageType, pgproto3.DataRowMessageType, 'C', 'Z'}
 			next := 0
 			rawCalls, peekCalls := 0, 0
 			typed := &testLink{
@@ -370,7 +370,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 				receiveBatch: func(budget int) ([]pgproto3.BackendMessage, error) {
 					rawCalls++
 					require.Positive(t, budget)
-					require.Equal(t, byte('D'), messageTypes[next])
+					require.Equal(t, pgproto3.DataRowMessageType, messageTypes[next])
 					if name == "batch defers" {
 						return nil, nil
 					}
