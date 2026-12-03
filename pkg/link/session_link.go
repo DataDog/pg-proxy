@@ -39,10 +39,11 @@ import (
 // ForceClose calls go through its embedded AbortHandle, which serializes them
 // against Release so they never touch a connection returned to the pool.
 type SessionLink struct {
-	conn     *pgxpool.Conn
-	pgConn   *pgproto3.Frontend // type is Frontend as the pg-proxy is acting as the "frontend" for this pg conn
-	txStatus query.TxStatus
-	abort    AbortHandle
+	conn       *pgxpool.Conn
+	pgConn     *pgproto3.Frontend // type is Frontend as the pg-proxy is acting as the "frontend" for this pg conn
+	txStatus   query.TxStatus
+	abort      AbortHandle
+	typedReply [1]pgproto3.BackendMessage
 
 	replyExpectations   []query.ReplyExpectation // expected replies from the linked pg conn
 	discardingUntilSync bool                     // if true, in an extended query error state where all messages will be discarded until a Sync

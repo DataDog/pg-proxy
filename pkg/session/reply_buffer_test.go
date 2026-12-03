@@ -8,6 +8,7 @@ package session
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -314,11 +315,15 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 
 type rawRowsTestLink struct {
 	*testLink
-	receiveMessage func(int) (pgproto3.BackendMessage, []byte, int, error)
+	receiveMessage func(int) ([]pgproto3.BackendMessage, error)
 }
 
-func (l *rawRowsTestLink) ReceiveMessage(budget int) (pgproto3.BackendMessage, []byte, int, error) {
-	return l.receiveMessage(budget)
+func (l *rawRowsTestLink) ReceiveMessage(budget int, allowRawRows bool) ([]pgproto3.BackendMessage, error) {
+	if allowRawRows {
+		return l.receiveMessage(budget)
+	}
+	msg, err := l.Receive()
+	return []pgproto3.BackendMessage{msg}, err
 }
 
 type rowObserver struct {
@@ -335,6 +340,10 @@ func (o *rowObserver) OnBackendMessage(msg pgproto3.BackendMessage) {
 func TestFlushPostgresRawRows(t *testing.T) {
 	reply := rangeScanReply(2, 1024)
 	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
+	frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
+	rawRows, err := frontend.ReceiveRawBatch('D', len(rowBytes))
+	require.NoError(t, err)
+	require.Len(t, rawRows, 2)
 	want, _ := encodeReply(t, reply, testReplyFlushSize)
 	for _, name := range []string{"raw", "hook", "observer"} {
 		t.Run(name, func(t *testing.T) {
@@ -342,21 +351,21 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			typed, _ := reusableReplyLink(reply)
 			observer := &rowObserver{}
 			rawCalls := 0
-			backend := &rawRowsTestLink{testLink: typed, receiveMessage: func(budget int) (pgproto3.BackendMessage, []byte, int, error) {
+			backend := &rawRowsTestLink{testLink: typed, receiveMessage: func(budget int) ([]pgproto3.BackendMessage, error) {
 				rawCalls++
 				require.Positive(t, budget)
 				switch rawCalls {
 				case 1:
-					return reply[0], nil, 0, nil
+					return []pgproto3.BackendMessage{reply[0]}, nil
 				case 2:
-					return nil, rowBytes, 2, nil
+					return rawRows, nil
 				case 3:
-					return reply[3], nil, 0, nil
+					return []pgproto3.BackendMessage{reply[3]}, nil
 				case 4:
-					return reply[4], nil, 0, nil
+					return []pgproto3.BackendMessage{reply[4]}, nil
 				default:
 					t.Fatal("received past end of reply")
-					return nil, nil, 0, nil
+					return nil, nil
 				}
 			}}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
