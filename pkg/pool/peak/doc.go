@@ -12,6 +12,14 @@
 // end between samples. A Tracker sees every acquire and release, so the peak
 // it reports covers those bursts.
 //
+// The peak is sure to cover every burst if [Window] is at least the interval
+// over which the metrics pipeline keeps only the last value of the gauge, plus
+// the interval between reads of the Tracker. A DogStatsD agent's 10-second
+// flush with reads every 2 seconds meets this. A pipeline that keeps one value
+// per longer interval, such as the default 60-second OpenTelemetry metric
+// export, misses bursts that end more than [Window] before the last read in
+// that interval.
+//
 // Install a Tracker with [Tracker.Tracer] as the pool's
 // pgx.ConnConfig.Tracer, and read it with [Tracker.Snapshot]. [FromPool] and
 // [FromConfig] find the Tracker installed in a pool or its configuration.

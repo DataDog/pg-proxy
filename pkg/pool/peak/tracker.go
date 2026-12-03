@@ -18,8 +18,9 @@ const (
 	// current, partly elapsed one.
 	Buckets = 8
 	// Window is the shortest span a peak covers: the full buckets before the
-	// current one. It is longer than the 10-second flush interval of a
-	// DogStatsD agent, so every flush sees each burst at least once.
+	// current one. It is at least the 10-second flush interval of a DogStatsD
+	// agent plus a 2-second interval between reads, so some flush sees each
+	// burst.
 	Window = (Buckets - 1) * BucketWidth
 )
 
