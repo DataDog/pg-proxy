@@ -20,7 +20,7 @@ import (
 type ReplicaPoolHooks struct {
 	SwapFailed   func(string, error)
 	SwapFinished func(string)
-	ExportStats  func(*pgxpool.Stat)
+	ExportStats  func(PoolStats)
 	Close        func()
 }
 
@@ -39,7 +39,12 @@ type ReplicaPoolConfig struct {
 	StartSnapshotRefresh  bool
 }
 
-type physicalPoolRef struct{ pool ConnectionPool }
+// physicalPoolRef holds one physical pool and, under ReplicaPool.exportMu,
+// the counters of its last export.
+type physicalPoolRef struct {
+	pool     ConnectionPool
+	counters poolCounters
+}
 
 // ReplicaPool owns the portable shared-pool and health-snapshot lifecycle.
 type ReplicaPool struct {
@@ -58,6 +63,13 @@ type ReplicaPool struct {
 
 	healthyMu sync.RWMutex
 	healthy   map[string]bool
+
+	// exportMu serializes exports with swaps. draining holds the replaced
+	// pools whose Close has not yet returned, mapped to whether it has; an
+	// export reads them, so their connections and counters are not lost,
+	// and drops those that have closed.
+	exportMu sync.Mutex
+	draining map[*physicalPoolRef]bool
 }
 
 // NewReplicaPool creates a shared replica runtime and its initial pgx pool.
@@ -76,6 +88,7 @@ func NewReplicaPool(cfg ReplicaPoolConfig) (*ReplicaPool, error) {
 		hooks:            cfg.Hooks,
 		cancel:           cancel,
 		healthy:          make(map[string]bool),
+		draining:         make(map[*physicalPoolRef]bool),
 	}
 	if cfg.IsResizable {
 		pool.resizableVirtualLimit = cfg.ResizableVirtualLimit
@@ -177,21 +190,61 @@ func (p *ReplicaPool) Swap(source string) {
 			return
 		}
 	}
+	p.exportMu.Lock()
 	previous := p.basePool.Swap(&physicalPoolRef{pool: next})
+	if previous != nil && previous.pool != nil {
+		p.draining[previous] = false
+	}
+	p.exportMu.Unlock()
 	p.mu.Unlock()
 	if previous != nil && previous.pool != nil {
-		go previous.pool.Close()
+		go p.closeReplaced(previous)
 	}
 	if p.hooks.SwapFinished != nil {
 		p.hooks.SwapFinished(source)
 	}
 }
 
-// ExportDirectPoolStats exports stats from the current shared pool.
+// closeReplaced closes a pool replaced by Swap. pgxpool's Close returns once
+// every connection handed out has come back. Without an ExportStats hook no
+// export will drop the closed pool, so it is dropped here.
+func (p *ReplicaPool) closeReplaced(ref *physicalPoolRef) {
+	ref.pool.Close()
+	p.exportMu.Lock()
+	defer p.exportMu.Unlock()
+	if p.hooks.ExportStats == nil {
+		delete(p.draining, ref)
+		return
+	}
+	p.draining[ref] = true
+}
+
+// ExportDirectPoolStats exports stats from the current shared pool. Counter
+// changes include the replaced pools still closing, and so does
+// Tracked.AcquiredConns when they report to the current pool's tracker.
 func (p *ReplicaPool) ExportDirectPoolStats() {
 	if p.hooks.ExportStats != nil {
-		p.hooks.ExportStats(p.basePool.Load().pool.Stat())
+		p.hooks.ExportStats(p.poolStats())
 	}
+}
+
+func (p *ReplicaPool) poolStats() PoolStats {
+	p.exportMu.Lock()
+	defer p.exportMu.Unlock()
+	current := p.basePool.Load()
+	stats, tracker := readPoolStats(current.pool, current.pool.Stat(), &current.counters)
+	for ref, closed := range p.draining {
+		stat := ref.pool.Stat()
+		replaced, replacedTracker := readPoolStats(ref.pool, stat, &ref.counters)
+		stats.Changes.add(replaced.Changes)
+		if tracker != nil && replacedTracker == tracker {
+			stats.Tracked.AcquiredConns += stat.AcquiredConns()
+		}
+		if closed {
+			delete(p.draining, ref)
+		}
+	}
+	return stats
 }
 
 // Reset resets the current shared pool.

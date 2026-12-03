@@ -53,20 +53,31 @@ Message measurements add a `message` tag to the session's base tags.
 
 The body-size metric can omit trailing padding accepted by the decoder and does not enforce a size limit. See [Client-message size limitations](../limitations.md#client-messages-have-no-configured-size-limit).
 
-## Connection-pool gauges
+## Connection-pool metrics
 
-`pool.ExportPoolStats` emits these gauges from a `pgxpool.Stat`. It adds `direct_pool:true` or `direct_pool:false` to the supplied tags. All names have the prefix `datadog.pg_proxy.connections.`.
+`pool.ExportPoolStats` emits these metrics from one export of a pool, a `pool.PoolStats`. It adds `direct_pool:true` or `direct_pool:false` to the supplied tags. All names have the prefix `datadog.pg_proxy.connections.`.
 
-| Name after prefix | Value |
-| --- | --- |
-| `pool_total` | Total connections. |
-| `pool_acquired` | Currently acquired connections. |
-| `pool_acquired_total` | Cumulative successful acquisitions, emitted as a gauge. |
-| `pool_idle` | Idle connections. |
-| `pool_constructing` | Connections being created. |
-| `pool_max` | Maximum connections. |
+| Name after prefix | Type | Value |
+| --- | --- | --- |
+| `pool_total` | Gauge | Total connections. |
+| `pool_acquired` | Gauge | Currently acquired connections. |
+| `pool_acquired_total` | Gauge | Cumulative successful acquisitions, emitted as a gauge. |
+| `pool_idle` | Gauge | Idle connections. |
+| `pool_constructing` | Gauge | Connections being created. |
+| `pool_max` | Gauge | Maximum connections. For a `resizable.Resizable` this is the physical ceiling, not the virtual limit. |
+| `pool_acquire_canceled` | Count | Acquisitions since the previous export that ended because their context ended. For a `resizable.Resizable` it includes those canceled while waiting for capacity. |
+| `pool_acquired_peak` | Gauge | Highest number of connections handed out over at least the last 14 seconds, from a `peak.Tracker`. Only for tracked pools. |
+| `pool_acquired_tracked_drift` | Gauge | The tracker's count of connections handed out minus pgxpool's `AcquiredConns`. Only for tracked pools. |
+| `pool_virtual_limit_waits` | Count | Acquisitions since the previous export that waited because a `resizable.Resizable` virtual limit left no capacity. |
+| `pool_virtual_limit_wait_ms` | Count | Milliseconds those acquisitions spent waiting for capacity. |
 
-When a metrics backend is configured, the `pg-proxy` binary exports these gauges and `sessions.waiting` every 2 seconds for each cluster's primary pool, tagged `database:<dbname>` and `database_cluster:<cluster>`. It stops at shutdown. Library embedders start the same collection with `backend.Runtime.StartStats`, which `Runtime.Close` stops. Supplying a metric client does not start collection by itself.
+Counts report growth since the previous export of the same pool; a pool's first export reports its whole count. A `ReplicaPool` export includes the replaced pools that are still closing after a swap, so their connections and counts are not lost; growth in the last moments before a direct instance is removed is.
+
+Drift is normally zero. pgx's own housekeeping, such as its health check and the `Resizable` retirement sweep, takes idle connections without an acquisition the tracker sees, so drift can be briefly negative. Only a drift that lasts while the pool is at rest points at a counting problem.
+
+A direct instance that does not expose its pool through a `Pool() pool.ConnectionPool` method, as `*pool.Instance` does, reports only the gauges from its `Stat`, with `pool_acquire_canceled` always 0. `pool_acquire_canceled` also does not count an acquisition from a `Resizable` whose context had already ended when it started, which pgxpool counts for a plain pool, nor a context that ends during pgx's checks of a connection before handing it out.
+
+When a metrics backend is configured, the `pg-proxy` binary exports these metrics and `sessions.waiting` every 2 seconds for each cluster's primary pool, tagged `database:<dbname>` and `database_cluster:<cluster>`. It stops at shutdown. Library embedders start the same collection with `backend.Runtime.StartStats`, which `Runtime.Close` stops. Supplying a metric client does not start collection by itself.
 
 ## Pool waits and connection reuse
 
@@ -74,7 +85,7 @@ These names use the prefix `datadog.pg_proxy.` and are emitted through the proce
 
 | Name after prefix | Type | Meaning |
 | --- | --- | --- |
-| `sessions.waiting` | Gauge | Sessions currently waiting for backend checkout, exported every 2 seconds with the [connection-pool gauges](#connection-pool-gauges). |
+| `sessions.waiting` | Gauge | Sessions currently waiting for backend checkout, exported every 2 seconds with the [connection-pool gauges](#connection-pool-metrics). |
 | `sessions.connect_wait_us` | Distribution | Time through a successful backend acquisition, in microseconds. Failed acquisitions are not included. |
 | `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse; includes a `state` tag. |
 | `sessions.connections.guc_reset_failure` | Count | Failed resets before connection reuse. The reset runs `RESET ALL`; without role management it first runs `RESET SESSION AUTHORIZATION` and `RESET ROLE`. |
@@ -147,7 +158,7 @@ flushes on shutdown. Use a receiver with a metrics pipeline, then run queries
 and look for `datadog.pg_proxy.messages.queries` and
 `datadog.pg_proxy.messages`.
 
-The binary also collects [connection-pool gauges](#connection-pool-gauges) every 2 seconds. The exporter sends the latest values at each export interval.
+The binary also collects [connection-pool gauges](#connection-pool-metrics) every 2 seconds. The exporter sends the latest values at each export interval.
 See the [telemetry configuration](index.md) for endpoint settings.
 Embedders supply a metric client through `pgproxy.Dependencies.Metrics`, described
 in [Go library configuration](../configuration/library.md).

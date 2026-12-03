@@ -23,7 +23,7 @@ type DirectAcquireRunner func(
 type DirectRuntimeHooks struct {
 	AcquireFinished func(error, int)
 	HealthyUpdated  func([]string)
-	ExportStats     func(string, *pgxpool.Stat)
+	ExportStats     func(string, PoolStats)
 }
 
 // DirectRuntimeConfig configures a multi-instance direct pool.
@@ -43,6 +43,21 @@ type DirectRuntime struct {
 	hooks        DirectRuntimeHooks
 	done         chan struct{}
 	closeOnce    sync.Once
+
+	// exportMu serializes exports; exported holds, by address, the counters
+	// of the pool last exported there.
+	exportMu sync.Mutex
+	exported map[string]*directExport
+}
+
+type directExport struct {
+	pool     ConnectionPool
+	counters poolCounters
+}
+
+type addressStats struct {
+	address string
+	stats   PoolStats
 }
 
 // NewDirectRuntime creates an empty direct-pool runtime.
@@ -57,6 +72,7 @@ func NewDirectRuntime(cfg DirectRuntimeConfig) *DirectRuntime {
 		acquire:      cfg.Acquire,
 		hooks:        cfg.Hooks,
 		done:         make(chan struct{}),
+		exported:     make(map[string]*directExport),
 	}
 }
 
@@ -117,12 +133,53 @@ func (r *DirectRuntime) ExportDirectPoolStats() {
 	if r.hooks.ExportStats == nil {
 		return
 	}
+	for _, exported := range r.poolStats() {
+		r.hooks.ExportStats(exported.address, exported.stats)
+	}
+}
+
+// poolStats reads every initialized instance. Only an instance with a
+// Pool() ConnectionPool method, as *Instance has, reports its tracker and
+// counter changes; any other reports only its Stat. A new instance at an
+// address, or an instance's new pool, starts from zero, and addresses no
+// longer present are forgotten.
+func (r *DirectRuntime) poolStats() []addressStats {
+	r.exportMu.Lock()
+	defer r.exportMu.Unlock()
+	var all []addressStats
+	seen := make(map[string]struct{})
 	r.state.Range(func(address string, instance PostgresInstance) bool {
-		if stats := instance.Stat(); stats != nil {
-			r.hooks.ExportStats(address, stats)
+		withPool, ok := instance.(interface{ Pool() ConnectionPool })
+		if !ok {
+			if stat := instance.Stat(); stat != nil {
+				all = append(all, addressStats{address: address, stats: PoolStats{Stat: stat}})
+			}
+			return true
 		}
+		pool := withPool.Pool()
+		if pool == nil {
+			return true
+		}
+		seen[address] = struct{}{}
+		stat := pool.Stat()
+		if stat == nil {
+			return true
+		}
+		exported := r.exported[address]
+		if exported == nil || exported.pool != pool {
+			exported = &directExport{pool: pool}
+			r.exported[address] = exported
+		}
+		stats, _ := readPoolStats(pool, stat, &exported.counters)
+		all = append(all, addressStats{address: address, stats: stats})
 		return true
 	})
+	for address := range r.exported {
+		if _, ok := seen[address]; !ok {
+			delete(r.exported, address)
+		}
+	}
+	return all
 }
 
 // ClosePools closes every instance and stops background workers.

@@ -8,29 +8,32 @@ package pool
 import (
 	"fmt"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	pgproxy "github.com/DataDog/pg-proxy"
 )
 
-// ExportPoolStats emits the standard connection-pool gauges for a pgxpool.Stat.
-func ExportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool) {
-	exportPoolStats(stats, tags, isDirectPool, stats.MaxConns())
-}
-
-// ExportResizablePoolStats preserves pool_max as the enforced limit, not the physical ceiling.
-func ExportResizablePoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, virtualLimit int32) {
-	exportPoolStats(stats, tags, isDirectPool, virtualLimit)
-}
-
-func exportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, maxConns int32) {
+// ExportPoolStats emits the standard connection-pool metrics for one export
+// of a pool: gauges from stats.Stat, peak and drift gauges when stats.Tracked
+// is set, and counts of stats.Changes.
+func ExportPoolStats(stats PoolStats, tags []string, isDirectPool bool) {
 	tags = append(tags, fmt.Sprintf("direct_pool:%t", isDirectPool))
 	metrics := pgproxy.Metrics()
+	stat := stats.Stat
 
-	_ = metrics.Gauge("pg_proxy.connections.pool_total", float64(stats.TotalConns()), tags, 1)
-	_ = metrics.Gauge("pg_proxy.connections.pool_acquired", float64(stats.AcquiredConns()), tags, 1)
-	_ = metrics.Gauge("pg_proxy.connections.pool_acquired_total", float64(stats.AcquireCount()), tags, 1)
-	_ = metrics.Gauge("pg_proxy.connections.pool_idle", float64(stats.IdleConns()), tags, 1)
-	_ = metrics.Gauge("pg_proxy.connections.pool_constructing", float64(stats.ConstructingConns()), tags, 1)
-	_ = metrics.Gauge("pg_proxy.connections.pool_max", float64(maxConns), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_total", float64(stat.TotalConns()), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_acquired", float64(stat.AcquiredConns()), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_acquired_total", float64(stat.AcquireCount()), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_idle", float64(stat.IdleConns()), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_constructing", float64(stat.ConstructingConns()), tags, 1)
+	_ = metrics.Gauge("pg_proxy.connections.pool_max", float64(stat.MaxConns()), tags, 1)
+
+	if tracked := stats.Tracked; tracked != nil {
+		_ = metrics.Gauge("pg_proxy.connections.pool_acquired_peak", float64(tracked.Peak), tags, 1)
+		drift := tracked.Current - int64(tracked.AcquiredConns)
+		_ = metrics.Gauge("pg_proxy.connections.pool_acquired_tracked_drift", float64(drift), tags, 1)
+	}
+	_ = metrics.Count("pg_proxy.connections.pool_acquire_canceled", stats.Changes.CanceledAcquires, tags, 1)
+	if waits := stats.Changes.GateWaits; waits != nil {
+		_ = metrics.Count("pg_proxy.connections.pool_virtual_limit_waits", waits.Acquires, tags, 1)
+		_ = metrics.Count("pg_proxy.connections.pool_virtual_limit_wait_ms", waits.WaitTime.Milliseconds(), tags, 1)
+	}
 }

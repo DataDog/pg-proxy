@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,6 +22,9 @@ type PGXHooks struct {
 type PGXPool struct {
 	pool  ConnectionPool
 	hooks PGXHooks
+
+	exportMu sync.Mutex
+	counters poolCounters
 }
 
 // NewPGXPool wraps an initialized pgx pool.
@@ -49,7 +53,10 @@ func (p *PGXPool) Acquire(ctx context.Context) (conn *pgxpool.Conn, err error) {
 
 // ExportStats exports the current pgx statistics.
 func (p *PGXPool) ExportStats(tags []string) {
-	ExportPoolStats(p.pool.Stat(), tags, false)
+	p.exportMu.Lock()
+	stats, _ := readPoolStats(p.pool, p.pool.Stat(), &p.counters)
+	p.exportMu.Unlock()
+	ExportPoolStats(stats, tags, false)
 }
 
 // Close closes the pgx pool.

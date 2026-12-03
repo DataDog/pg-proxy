@@ -89,7 +89,7 @@ An endpoint configures where data goes; it does not enable export.
 
 ### Export timing and sampling
 
-Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. The binary collects [connection-pool gauges](metrics.md#connection-pool-gauges) every 2 seconds. Each export sends their latest values.
+Metrics export every 60 seconds by default. For local development, set `OTEL_METRIC_EXPORT_INTERVAL=1000` to export every second. The binary collects [connection-pool metrics](metrics.md#connection-pool-metrics) every 2 seconds. Each export sends their latest values.
 
 The default trace sampler follows an incoming parent's sampling decision and samples new root traces. Application trace context comes from [SQL comments](tracing.md#propagation).
 

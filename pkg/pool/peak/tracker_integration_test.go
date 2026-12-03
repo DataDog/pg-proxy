@@ -89,6 +89,57 @@ func TestTrackerAgainstPostgres(t *testing.T) {
 		assert.Equal(t, int64(0), tracker.Snapshot().Current)
 	})
 
+	t.Run("connect failure is not counted", func(t *testing.T) {
+		pool, tracker := newTrackedPool(t, url, func(config *pgxpool.Config) {
+			config.ConnConfig.Password = "wrong"
+			config.ConnConfig.User = "nobody"
+		})
+		_, err := pool.Acquire(ctx)
+		require.Error(t, err)
+		assert.Equal(t, peak.Snapshot{}, tracker.Snapshot())
+		assert.Equal(t, int32(0), pool.Stat().AcquiredConns())
+	})
+
+	t.Run("expired connection release is counted", func(t *testing.T) {
+		pool, tracker := newTrackedPool(t, url, func(config *pgxpool.Config) {
+			config.MaxConnLifetime = 50 * time.Millisecond
+			config.MaxConnLifetimeJitter = 0
+		})
+		conn := acquireN(t, pool, 1)[0]
+		time.Sleep(100 * time.Millisecond)
+		conn.Release()
+		assert.Equal(t, peak.Snapshot{Current: 0, Peak: 1}, tracker.Snapshot())
+		require.Eventually(t, func() bool { return pool.Stat().TotalConns() == 0 },
+			5*time.Second, 10*time.Millisecond, "pgx must have destroyed the expired connection")
+		assert.Equal(t, int32(0), pool.Stat().AcquiredConns())
+	})
+
+	t.Run("reset while handed out", func(t *testing.T) {
+		pool, tracker := newTrackedPool(t, url, nil)
+		conns := acquireN(t, pool, 2)
+		pool.Reset()
+		releaseAll(conns)
+		assert.Equal(t, peak.Snapshot{Current: 0, Peak: 2}, tracker.Snapshot())
+		require.Eventually(t, func() bool { return pool.Stat().TotalConns() == 0 },
+			5*time.Second, 10*time.Millisecond, "pgx must have destroyed the reset connections")
+		assert.Equal(t, int32(0), pool.Stat().AcquiredConns())
+	})
+
+	t.Run("close while handed out", func(t *testing.T) {
+		pool, tracker := newTrackedPool(t, url, nil)
+		conn := acquireN(t, pool, 1)[0]
+		closed := make(chan struct{})
+		go func() { pool.Close(); close(closed) }()
+		conn.Release()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close must return once the connection comes back")
+		}
+		assert.Equal(t, peak.Snapshot{Current: 0, Peak: 1}, tracker.Snapshot())
+		assert.Equal(t, int32(0), pool.Stat().AcquiredConns())
+	})
+
 	t.Run("broken connection release is counted", func(t *testing.T) {
 		pool, tracker := newTrackedPool(t, url, nil)
 		conn := acquireN(t, pool, 1)[0]
