@@ -386,26 +386,24 @@ func (s *PoolHealth) currentSQLComparisonGeneration(target *sqlHealthTarget) uin
 	return target.sqlComparisonGeneration
 }
 
-func (s *PoolHealth) beginSQLChecksEvaluation(target *sqlHealthTarget) (uint64, uint64) {
+func (s *PoolHealth) beginSQLChecksEvaluation(target *sqlHealthTarget) uint64 {
 	s.sqlComparisonMu.Lock()
 	defer s.sqlComparisonMu.Unlock()
 	target.sqlChecksEvaluationIssued++
-	return target.sqlComparisonGeneration, target.sqlChecksEvaluationIssued
+	return target.sqlChecksEvaluationIssued
 }
 
-// reserveSQLComparisonPoll validates the lifecycle captured before flag evaluation. Its final
-// result distinguishes a stale evaluation from a current tick that finds an active SQL round.
-// Disabling and reservation are atomic so an older enabled evaluation cannot adopt a new lifecycle.
+// Evaluation order determines the checks flag. The returned generation fences probe
+// completions across disables, independently of when flag evaluations started.
 func (s *PoolHealth) reserveSQLComparisonPoll(
 	target *sqlHealthTarget,
 	scheduledAt time.Time,
-	expectedGeneration uint64,
 	enabled bool,
 	evaluationSequence uint64,
 ) (generation uint64, started bool, current bool) {
 	s.sqlComparisonMu.Lock()
 	defer s.sqlComparisonMu.Unlock()
-	if !target.acceptsSQLRoundLocked(expectedGeneration) || evaluationSequence < target.sqlChecksEvaluationApplied {
+	if target.sqlComparisonRetired || evaluationSequence < target.sqlChecksEvaluationApplied {
 		return 0, false, false
 	}
 	target.sqlChecksEvaluationApplied = evaluationSequence
@@ -756,6 +754,7 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 			}
 		}
 		target.refcount++
+		poolHealth.subscriptionTargets[subscription] = target
 		poolHealth.sqlMu.Unlock()
 	}
 	poolHealth.mu.Lock()
@@ -763,11 +762,6 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 	poolHealth.subscribers[subscription] = updates
 	subscriptionCount := poolHealth.refcount
 	poolHealth.mu.Unlock()
-	if target != nil {
-		poolHealth.sqlMu.Lock()
-		poolHealth.subscriptionTargets[subscription] = target
-		poolHealth.sqlMu.Unlock()
-	}
 	w.subscriptions[subscription] = &healthSubscription{poolHealth: poolHealth, sqlTarget: target}
 	w.mu.Unlock()
 	if refreshRouting {
@@ -943,23 +937,30 @@ func (s *PoolHealth) reconcileSQLRoutingModeLocked() hybridRoutingDecision {
 	return hybridRoutingDecision{routingEnabled: enabled, routingBanChanges: changes, routingGeneration: s.routingGeneration}
 }
 
-// SQL-check evaluations are accepted under sqlComparisonMu. Read their current
-// values under the same lock so a slower scheduler cannot undo a newer disable.
-func (w *HealthWorker) syncSQLChecksRoutingMode(group sqlHealthGroup) uint64 {
-	s := group.poolHealth
-	s.sqlComparisonMu.Lock()
+// The caller holds sqlMu and sqlComparisonMu so membership and accepted checks
+// flags describe the same instant. A scheduled group may already be out of date.
+func (s *PoolHealth) reconcileSQLTargetsLocked() (hybridRoutingDecision, uint64) {
 	enabled := false
-	for _, target := range group.targets {
-		if !target.sqlComparisonRetired && target.sqlChecksEnabled {
+	for _, target := range s.subscriptionTargets {
+		if target.sqlChecksEnabled {
 			enabled = true
+			break
 		}
 	}
 	s.routingMu.Lock()
+	defer s.routingMu.Unlock()
+	s.routingTargetsAbsent = len(s.subscriptionTargets) == 0
 	s.sqlChecksDisabled = !enabled
 	decision := s.reconcileSQLRoutingModeLocked()
-	generation := s.routingGeneration
-	s.routingMu.Unlock()
+	return decision, s.routingGeneration
+}
+
+func (w *HealthWorker) syncSQLChecksRoutingMode(s *PoolHealth) uint64 {
+	s.sqlMu.RLock()
+	s.sqlComparisonMu.Lock()
+	decision, generation := s.reconcileSQLTargetsLocked()
 	s.sqlComparisonMu.Unlock()
+	s.sqlMu.RUnlock()
 	w.reportHybridDecision(s, decision, false)
 	return generation
 }
@@ -1168,13 +1169,13 @@ func (w *HealthWorker) runSQLHealthGroup(
 	startedPlans := make([]sqlHealthCheckPlan, 0, len(group.targets))
 	checksEnabled := false
 	for _, target := range group.targets {
-		generation, sequence := group.poolHealth.beginSQLChecksEvaluation(target)
+		sequence := group.poolHealth.beginSQLChecksEvaluation(target)
 		evaluation := SQLHealthFeatureFlagEvaluation{Enabled: true, Valid: true}
 		if target.checksEnabled != nil {
 			evaluation = target.checksEnabled(ctx)
 		}
 		enabled := evaluation.Enabled
-		generation, started, current := group.poolHealth.reserveSQLComparisonPoll(target, scheduledAt, generation, enabled, sequence)
+		generation, started, current := group.poolHealth.reserveSQLComparisonPoll(target, scheduledAt, enabled, sequence)
 		if !current {
 			continue
 		}
@@ -1201,7 +1202,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 		}
 		startedPlans = append(startedPlans, plan)
 	}
-	routingGeneration := w.syncSQLChecksRoutingMode(group)
+	routingGeneration := w.syncSQLChecksRoutingMode(group.poolHealth)
 	if len(startedPlans) == 0 {
 		return
 	}
@@ -1578,12 +1579,7 @@ func (s *PoolHealth) removeSQLTarget(target *sqlHealthTarget, subscription Healt
 		delete(s.sqlComparisonLatest, target)
 		delete(s.sqlRoutingLatest, target)
 		delete(s.sqlBanLatest, target)
-		if len(s.subscriptionTargets) == 0 {
-			s.routingMu.Lock()
-			s.routingTargetsAbsent = true
-			decision = s.reconcileSQLRoutingModeLocked()
-			s.routingMu.Unlock()
-		}
+		decision, _ = s.reconcileSQLTargetsLocked()
 		s.sqlComparisonMu.Unlock()
 	}
 	s.sqlMu.Unlock()

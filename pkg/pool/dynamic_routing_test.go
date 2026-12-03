@@ -45,6 +45,8 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 	}
 	var checks [2]atomic.Bool
 	var health *PoolHealth
+	var first HealthUpdates
+	var earlyGroup sqlHealthGroup
 	for i, credential := range []string{"first", "second"} {
 		checks[i].Store(true)
 		sub := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
@@ -55,6 +57,10 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 		})
 		health = receivePoolHealth(t, sub)
+		if i == 0 {
+			first = sub
+			earlyGroup = w.sqlHealthGroups()[0]
+		}
 		t.Cleanup(func() { w.Unsubscribe(sub) })
 	}
 	w.RefreshSQL()
@@ -62,6 +68,10 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 	checks[0].Store(false)
 	w.RefreshSQL()
 	assert.True(t, health.sqlRoutingActive, "another enabled credential can continue routing")
+	generation := health.routingGeneration
+	w.checkSQLHealthGroup(earlyGroup, time.Now())
+	assert.True(t, health.IsHealthy("B"), "an older group cannot disable its enabled sibling")
+	assert.Equal(t, generation, health.routingGeneration)
 	checks[1].Store(false)
 	w.RefreshSQL()
 	assert.True(t, health.IsHealthy("A"), "no enabled checks restores Patroni")
@@ -69,20 +79,72 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 	checks[0].Store(true)
 	w.RefreshSQL()
 	assert.True(t, health.IsHealthy("B"), "fresh enabled checks can restore SQL ownership")
+	w.Unsubscribe(first)
+	assert.True(t, health.IsHealthy("A"), "retiring the only enabled target immediately restores Patroni")
+	assert.False(t, health.IsHealthy("B"))
 }
 
 func TestDynamicRoutingIgnoresOlderChecksDisable(t *testing.T) {
 	w, s, _ := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: s}
-	generation, older := s.beginSQLChecksEvaluation(target)
-	_, newer := s.beginSQLChecksEvaluation(target)
-	_, _, current := s.reserveSQLComparisonPoll(target, time.Now(), generation, true, newer)
+	older := s.beginSQLChecksEvaluation(target)
+	newer := s.beginSQLChecksEvaluation(target)
+	_, _, current := s.reserveSQLComparisonPoll(target, time.Now(), true, newer)
 	require.True(t, current)
-	_, _, current = s.reserveSQLComparisonPoll(target, time.Now(), generation, false, older)
+	_, _, current = s.reserveSQLComparisonPoll(target, time.Now(), false, older)
 	assert.False(t, current, "an older checks disable cannot invalidate a newer enable")
-	w.syncSQLChecksRoutingMode(sqlHealthGroup{poolHealth: s, targets: []*sqlHealthTarget{target}})
+	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
+	w.syncSQLChecksRoutingMode(s)
 	assert.True(t, s.hybridPolicy.isRoutingEnabled())
 	assert.Zero(t, s.routingGeneration, "the stale evaluation must not reset routing or timing")
+}
+
+func TestDynamicRoutingAcceptsNewerChecksEnableAfterDisable(t *testing.T) {
+	w, s, _ := newDynamicRoutingHealth(t)
+	target := &sqlHealthTarget{poolHealth: s}
+	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
+	at := time.Now()
+	oldGeneration, started, _ := s.reserveSQLComparisonPoll(target, at, true, s.beginSQLChecksEvaluation(target))
+	require.True(t, started)
+	older := s.beginSQLChecksEvaluation(target)
+	newer := s.beginSQLChecksEvaluation(target)
+	_, _, current := s.reserveSQLComparisonPoll(target, at, false, older)
+	require.True(t, current)
+	w.syncSQLChecksRoutingMode(s)
+	require.False(t, s.hybridPolicy.isRoutingEnabled())
+	newGeneration, started, current := s.reserveSQLComparisonPoll(target, at, true, newer)
+	require.True(t, current)
+	assert.False(t, started, "the old probe is still running")
+	assert.NotEqual(t, oldGeneration, newGeneration)
+	w.syncSQLChecksRoutingMode(s)
+	assert.True(t, s.hybridPolicy.isRoutingEnabled())
+	assert.Nil(t, s.recordSQLComparisonPoll(false, target, oldGeneration, at, at, nil, SQLHealthCheckOutcome{}))
+}
+
+func TestSQLTargetRegisteredBeforeSubscriberNotification(t *testing.T) {
+	w := newTestWorker(newMockProber(map[string][]string{"db.example.com": {"A"}}, "A"))
+	created := make(chan struct{})
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		close(created)
+		return newTestSQLHealthChecker(t, &fakeSQLHealthProber{}, 1, SQLHealthCheckHooks{})
+	}
+	patroni := w.Subscribe("db.example.com", false, "db", nil, nil)
+	defer w.Unsubscribe(patroni)
+	s := receivePoolHealth(t, patroni)
+	result := make(chan HealthUpdates, 1)
+	// A concurrent retirement must see the new target even if subscriber
+	// registration is blocked.
+	s.mu.Lock()
+	go func() {
+		result <- w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(ip string) string { return ip },
+		})
+	}()
+	<-created
+	targets := s.sqlTargetValues()
+	s.mu.Unlock()
+	defer w.Unsubscribe(<-result)
+	require.Len(t, targets, 1)
 }
 
 func TestDynamicRoutingOrdersConcurrentFlagEvaluations(t *testing.T) {
