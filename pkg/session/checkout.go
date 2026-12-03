@@ -54,7 +54,6 @@ var (
 type checkout struct {
 	linkProtocol
 	linkSender
-	typedReply [1]pgproto3.BackendMessage
 }
 
 func newCheckout(backendLink link.Link, tap *mirror.Tap) checkout {
@@ -62,21 +61,9 @@ func newCheckout(backendLink link.Link, tap *mirror.Tap) checkout {
 		return checkout{} // no link: no tap either, so held and tap agree
 	}
 	if tap == nil { // a nil *Tap stored in linkSender would not be a nil interface
-		return checkout{linkProtocol: backendLink, linkSender: backendLink}
+		return checkout{backendLink, backendLink}
 	}
-	return checkout{linkProtocol: backendLink, linkSender: tap}
-}
-
-func (c *checkout) ReceiveMessage(maxBytes int, allowRawRows bool) ([]pgproto3.BackendMessage, error) {
-	if receiver, ok := c.linkProtocol.(link.MessageOrDataRowsReceiver); ok {
-		return receiver.ReceiveMessage(maxBytes, allowRawRows)
-	}
-	msg, err := c.Receive()
-	if err != nil {
-		return nil, err
-	}
-	c.typedReply[0] = msg
-	return c.typedReply[:], nil
+	return checkout{backendLink, tap}
 }
 
 // held reports whether the session holds a link.

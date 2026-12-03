@@ -7,31 +7,20 @@ package link
 
 import "github.com/jackc/pgx/v5/pgproto3"
 
-// MessageOrDataRowsReceiver returns one typed message or a batch of raw DataRows.
-// The slice and its messages are valid until the next receive or peek on the link.
-type MessageOrDataRowsReceiver interface {
-	ReceiveMessage(maxBytes int, allowRawRows bool) ([]pgproto3.BackendMessage, error)
+// DataRowBatchReceiver is an optional link capability for reading raw DataRows.
+type DataRowBatchReceiver interface {
+	PeekMessageType() (byte, error)
+	ReceiveMessageBatch(maxBytes int) ([]pgproto3.BackendMessage, error)
 }
 
-// ReceiveMessage reads one typed backend message or, when allowed, a batch of raw DataRows.
-func (link *SessionLink) ReceiveMessage(maxBytes int, allowRawRows bool) ([]pgproto3.BackendMessage, error) {
-	if allowRawRows {
-		kind, err := link.pgConn.PeekMessageType()
-		if err != nil {
-			return nil, err
-		}
-		if kind == 'D' {
-			messages, err := link.pgConn.ReceiveRawBatch(kind, maxBytes)
-			if messages != nil || err != nil {
-				return messages, err
-			}
-		}
-	}
+// PeekMessageType returns the next backend message type without consuming the message.
+func (link *SessionLink) PeekMessageType() (byte, error) {
+	return link.pgConn.PeekMessageType()
+}
 
-	msg, err := link.Receive()
-	if err != nil {
-		return nil, err
-	}
-	link.typedReply[0] = msg
-	return link.typedReply[:], nil
+// ReceiveMessageBatch reads consecutive raw DataRows. A nil batch and nil error
+// leaves the pending message for Receive. The batch borrows storage until the
+// next call that reads or peeks at the backend.
+func (link *SessionLink) ReceiveMessageBatch(maxBytes int) ([]pgproto3.BackendMessage, error) {
+	return link.pgConn.ReceiveRawBatch('D', maxBytes)
 }

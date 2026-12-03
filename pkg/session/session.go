@@ -1570,7 +1570,10 @@ func (s *Session) flushPostgres() (bool, error) {
 		return nil
 	}
 
-	canForwardRawRows := s.hooks.BackendMessage == nil && len(s.observers) == 0
+	var batchReceiver link.DataRowBatchReceiver
+	if s.hooks.BackendMessage == nil && len(s.observers) == 0 {
+		batchReceiver, _ = s.link.linkProtocol.(link.DataRowBatchReceiver)
+	}
 	s.obsVals.traceState.StartTrace(query.QueryExecutionAndProxying)
 	for {
 		expectation := s.link.NextExpectation()
@@ -1578,8 +1581,20 @@ func (s *Session) flushPostgres() (bool, error) {
 			break
 		}
 
-		allowRawRows := canForwardRawRows && (expectation == query.QueryReply || expectation == query.ExecuteReply)
-		messages, err := s.link.ReceiveMessage(s.postgresMsgBufferSize-len(replyBuf), allowRawRows)
+		var messages []pgproto3.BackendMessage
+		var msg pgproto3.BackendMessage
+		var err error
+		if batchReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
+			var kind byte
+			kind, err = batchReceiver.PeekMessageType()
+			if err == nil && kind == 'D' {
+				messages, err = batchReceiver.ReceiveMessageBatch(s.postgresMsgBufferSize - len(replyBuf))
+			}
+		}
+		rawRows := len(messages) != 0
+		if err == nil && !rawRows {
+			msg, err = s.link.Receive()
+		}
 		if err != nil {
 			if s.clientDisconnected.Load() {
 				return discardedUntilSync, &clientDisconnectedError{cause: err}
@@ -1587,13 +1602,7 @@ func (s *Session) flushPostgres() (bool, error) {
 			return discardedUntilSync, fmt.Errorf("error receiving message from linked postgres conn: %w", err)
 		}
 
-		if len(messages) == 0 {
-			return discardedUntilSync, fmt.Errorf("linked postgres conn returned no reply messages")
-		}
-
 		var action query.PgMessageAction
-		msg := messages[0]
-		_, rawRows := msg.(*pgproto3.RawBackendMessage)
 		if !rawRows {
 			if s.hooks.BackendMessage != nil {
 				s.hooks.BackendMessage(msg)

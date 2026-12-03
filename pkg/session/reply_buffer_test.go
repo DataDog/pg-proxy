@@ -315,15 +315,16 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 
 type rawRowsTestLink struct {
 	*testLink
-	receiveMessage func(int) ([]pgproto3.BackendMessage, error)
+	peekMessageType func() (byte, error)
+	receiveBatch    func(int) ([]pgproto3.BackendMessage, error)
 }
 
-func (l *rawRowsTestLink) ReceiveMessage(budget int, allowRawRows bool) ([]pgproto3.BackendMessage, error) {
-	if allowRawRows {
-		return l.receiveMessage(budget)
-	}
-	msg, err := l.Receive()
-	return []pgproto3.BackendMessage{msg}, err
+func (l *rawRowsTestLink) PeekMessageType() (byte, error) {
+	return l.peekMessageType()
+}
+
+func (l *rawRowsTestLink) ReceiveMessageBatch(budget int) ([]pgproto3.BackendMessage, error) {
+	return l.receiveBatch(budget)
 }
 
 type rowObserver struct {
@@ -345,29 +346,38 @@ func TestFlushPostgresRawRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rawRows, 2)
 	want, _ := encodeReply(t, reply, testReplyFlushSize)
-	for _, name := range []string{"raw", "hook", "observer"} {
+	for _, name := range []string{"raw", "batch defers", "hook", "observer"} {
 		t.Run(name, func(t *testing.T) {
 			client := &writeRecordingConn{}
-			typed, _ := reusableReplyLink(reply)
 			observer := &rowObserver{}
-			rawCalls := 0
-			backend := &rawRowsTestLink{testLink: typed, receiveMessage: func(budget int) ([]pgproto3.BackendMessage, error) {
-				rawCalls++
-				require.Positive(t, budget)
-				switch rawCalls {
-				case 1:
-					return []pgproto3.BackendMessage{reply[0]}, nil
-				case 2:
+			messageTypes := []byte{'T', 'D', 'D', 'C', 'Z'}
+			next := 0
+			rawCalls, peekCalls := 0, 0
+			typed := &testLink{
+				nextExpectation: func() query.ReplyExpectation { return query.QueryReply },
+				receive: func() (pgproto3.BackendMessage, error) {
+					msg := reply[next]
+					next++
+					return msg, nil
+				},
+			}
+			backend := &rawRowsTestLink{
+				testLink: typed,
+				peekMessageType: func() (byte, error) {
+					peekCalls++
+					return messageTypes[next], nil
+				},
+				receiveBatch: func(budget int) ([]pgproto3.BackendMessage, error) {
+					rawCalls++
+					require.Positive(t, budget)
+					require.Equal(t, byte('D'), messageTypes[next])
+					if name == "batch defers" {
+						return nil, nil
+					}
+					next += len(rawRows)
 					return rawRows, nil
-				case 3:
-					return []pgproto3.BackendMessage{reply[3]}, nil
-				case 4:
-					return []pgproto3.BackendMessage{reply[4]}, nil
-				default:
-					t.Fatal("received past end of reply")
-					return nil, nil
-				}
-			}}
+				},
+			}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
 				PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: true}
 			switch name {
@@ -382,10 +392,17 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, client.written)
 			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
-			if name == "raw" {
-				require.Equal(t, 4, rawCalls)
-				require.Zero(t, typed.calls.receive)
-			} else {
+			switch name {
+			case "raw":
+				require.Equal(t, 4, peekCalls)
+				require.Equal(t, 1, rawCalls)
+				require.Equal(t, 3, typed.calls.receive)
+			case "batch defers":
+				require.Equal(t, 5, peekCalls)
+				require.Equal(t, 2, rawCalls)
+				require.Equal(t, 5, typed.calls.receive)
+			default:
+				require.Zero(t, peekCalls)
 				require.Zero(t, rawCalls)
 				require.Equal(t, 2, observer.rows)
 			}
