@@ -22,5 +22,5 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 // leaves the pending message for Receive. The batch borrows storage until the
 // next call that reads or peeks at the backend.
 func (link *SessionLink) ReceiveMessageBatch(maxBytes int) ([]pgproto3.BackendMessage, error) {
-	return link.pgConn.ReceiveRawBatch(pgproto3.DataRowMessageType, maxBytes)
+	return link.pgConn.ReceiveRawBatch('D', maxBytes)
 }

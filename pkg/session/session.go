@@ -1587,7 +1587,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		if batchReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
 			var kind byte
 			kind, err = batchReceiver.PeekMessageType()
-			if err == nil && kind == pgproto3.DataRowMessageType {
+			if err == nil && kind == 'D' {
 				messages, err = batchReceiver.ReceiveMessageBatch(s.postgresMsgBufferSize - len(replyBuf))
 			}
 		}
