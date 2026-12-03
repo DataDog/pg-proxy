@@ -7,11 +7,34 @@ package pool
 
 import (
 	"context"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/require"
 )
+
+func TestSQLRoutingSnapshotPreservesPollCandidatesThroughMembershipChanges(t *testing.T) {
+	const a, b, c, d = "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"
+	health := newTestPoolHealth(a, b, d)
+	health.sqlHealthState = NewHealthState()
+	health.sqlHealthState.Track([]string{a, b, d})
+	target := &sqlHealthTarget{poolHealth: health}
+	candidates := []string{c, b, a}
+	now := time.Now()
+	results := []SQLHealthCheckResult{{IP: c, InRecovery: true}, {IP: a}}
+	health.recordSQLPollEvidenceLocked(target, now, now, candidates, SQLHealthCheckOutcome{
+		StartedAt: now, Results: results,
+	}, sqlRoutingPoll, []string{b})
+
+	stored := health.sqlRoutingLatest[target]
+	require.Equal(t, []string{b, a}, stored.CandidateIPs)
+	require.Equal(t, []string{b}, stored.BannedIPs)
+	require.Equal(t, results[1:], stored.Results)
+	require.Equal(t, []string{c, b, a}, candidates)
+	candidates[1] = d
+	require.Equal(t, []string{b, a}, stored.CandidateIPs)
+}
 
 func TestRecoveryUnbanRequiresNewCompleteEligibleCoverage(t *testing.T) {
 	const a, b = "10.0.0.1", "10.0.0.2"
@@ -100,22 +123,22 @@ func TestCapturedBansDoNotReviveAnotherCredentialsCachedPrimary(t *testing.T) {
 	result := func(ip string, start int, standby bool, err error) SQLHealthCheckResult {
 		return SQLHealthCheckResult{IP: ip, StartedAt: at(start), CompletedAt: at(start + 1), InRecovery: standby, Err: err}
 	}
-	health.recordSQLPollEvidenceLocked(first, at(0), at(1), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(first, at(0), at(1), ips, SQLHealthCheckOutcome{
 		StartedAt: at(0), Results: []SQLHealthCheckResult{result(a, 0, false, nil)},
 	}, sqlCompletePoll, nil)
 	// This credential skips banned A; the old role remains only in ban evidence.
-	health.recordSQLPollEvidenceLocked(first, at(20), at(21), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(first, at(20), at(21), ips, SQLHealthCheckOutcome{
 		StartedAt: at(20), Results: []SQLHealthCheckResult{result(b, 20, true, nil)},
 	}, sqlRoutingPoll, []string{a})
 	stored := health.sqlRoutingLatest[first]
 	require.Equal(t, []string{a}, stored.BannedIPs)
 	require.Len(t, stored.Results, 1)
 	// Another credential supplies fresh standby evidence, allowing A's global ban to clear.
-	health.recordSQLPollEvidenceLocked(second, at(21), at(22), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(second, at(21), at(22), ips, SQLHealthCheckOutcome{
 		StartedAt: at(21), Results: []SQLHealthCheckResult{result(a, 21, true, nil), result(b, 21, true, nil)},
 	}, sqlCompletePoll, nil)
 	// Its next timeout replaces that standby. The first credential's old primary stays excluded.
-	health.recordSQLPollEvidenceLocked(second, at(23), at(24), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(second, at(23), at(24), ips, SQLHealthCheckOutcome{
 		StartedAt: at(23), Results: []SQLHealthCheckResult{result(a, 23, false, context.DeadlineExceeded), result(b, 23, true, nil)},
 	}, sqlCompletePoll, nil)
 	var eligible []SQLHealthCheckOutcome
@@ -135,14 +158,14 @@ func TestCapturedBansDoNotReviveAnotherCredentialsCachedPrimary(t *testing.T) {
 	require.True(t, decision.health[b], "the timeout must use Patroni rather than revive cached A")
 	require.Equal(t, SQLRoutingResultCachedFallback, decision.routingResult)
 	// This credential's own next probe replaces the cached role, even when it times out.
-	health.recordSQLPollEvidenceLocked(first, at(31), at(32), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(first, at(31), at(32), ips, SQLHealthCheckOutcome{
 		StartedAt: at(31), Results: []SQLHealthCheckResult{result(a, 31, false, context.DeadlineExceeded), result(b, 31, true, nil)},
 	}, sqlCompletePoll, nil)
 	require.Empty(t, health.sqlRoutingLatest[first].BannedIPs)
 	require.Len(t, health.sqlRoutingLatest[first].routingOutcome(ips).Results, 2)
 	// Captured exclusions must be owned copies.
-	copy := cloneSQLHealthResultsSnapshot(stored)
-	copy.BannedIPs[0] = b
+	snapshotCopy := cloneSQLHealthResultsSnapshot(stored)
+	snapshotCopy.BannedIPs[0] = b
 	require.Equal(t, []string{a}, stored.BannedIPs)
 }
 
@@ -228,11 +251,11 @@ func TestRecoveryDoesNotRefreshRoutingTimestamp(t *testing.T) {
 	health.sqlHealthState = NewHealthState()
 	health.sqlHealthState.Track(ips)
 	target := &sqlHealthTarget{poolHealth: health}
-	health.recordSQLPollEvidenceLocked(target, at(5), at(6), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(target, at(5), at(6), ips, SQLHealthCheckOutcome{
 		StartedAt: at(5), Results: []SQLHealthCheckResult{{IP: b, StartedAt: at(5), CompletedAt: at(6)}},
 	}, sqlRoutingPoll, []string{a})
 	// Fresh recovery of A cannot make B's older routing observation fresh.
-	health.recordSQLPollEvidenceLocked(target, at(20), at(25), SQLHealthCheckOutcome{
+	health.recordSQLPollEvidenceLocked(target, at(20), at(25), ips, SQLHealthCheckOutcome{
 		StartedAt: at(20), Results: []SQLHealthCheckResult{{IP: a, StartedAt: at(20), CompletedAt: at(25), InRecovery: true}},
 	}, sqlRecoveryPoll, []string{a})
 	stored := health.sqlRoutingLatest[target]
@@ -267,7 +290,7 @@ func TestRoutingFreshnessIgnoresOnlyEmptyCredentialOutcomes(t *testing.T) {
 				results = append(results, SQLHealthCheckResult{IP: b, Err: context.DeadlineExceeded})
 				banned = []string{c}
 			}
-			health.recordSQLPollEvidenceLocked(old, at(1), at(2), SQLHealthCheckOutcome{StartedAt: at(1), Results: results}, sqlRoutingPoll, banned)
+			health.recordSQLPollEvidenceLocked(old, at(1), at(2), []string{a, b, c}, SQLHealthCheckOutcome{StartedAt: at(1), Results: results}, sqlRoutingPoll, banned)
 
 			// Last-known-healthy protection survives five DNS misses. Only after
 			// another IP is confirmed healthy can discovery evict the old leader.
@@ -315,10 +338,10 @@ func TestOldRecoveryCannotEraseShutdownEvidence(t *testing.T) {
 			policy := newHybridHealthPolicy(true)
 			policy.routingBannedIPs[ip] = at(5)
 			shutdown := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, Err: &pgconn.PgError{Code: "57P01"}}}}
-			health.recordSQLPollEvidenceLocked(target, at(shutdownScheduled), at(5), shutdown, sqlRecoveryPoll, nil)
+			health.recordSQLPollEvidenceLocked(target, at(shutdownScheduled), at(5), []string{ip}, shutdown, sqlRecoveryPoll, nil)
 			// Recovery was scheduled at 2, before shutdown was observed at 5.
 			success := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, InRecovery: true}}}
-			health.recordSQLPollEvidenceLocked(target, at(2), at(6), success, sqlRecoveryPoll, nil)
+			health.recordSQLPollEvidenceLocked(target, at(2), at(6), []string{ip}, success, sqlRecoveryPoll, nil)
 			fresh := SQLHealthResultsSnapshot{ScheduledAt: at(2), ObservedAt: at(6), Results: success.Results}
 			decision := policy.observeSQLRecovery([]string{ip}, health.sqlBanOutcomeLocked([]string{ip}), fresh)
 			require.Contains(t, decision.routingBannedIPs, ip)
@@ -326,7 +349,7 @@ func TestOldRecoveryCannotEraseShutdownEvidence(t *testing.T) {
 
 			// A new recovery scheduled after shutdown can replace the evidence
 			// and clear the ban without supplying a routing role.
-			health.recordSQLPollEvidenceLocked(target, at(7), at(8), success, sqlRecoveryPoll, nil)
+			health.recordSQLPollEvidenceLocked(target, at(7), at(8), []string{ip}, success, sqlRecoveryPoll, nil)
 			fresh.ScheduledAt, fresh.ObservedAt = at(7), at(8)
 			decision = policy.observeSQLRecovery([]string{ip}, health.sqlBanOutcomeLocked([]string{ip}), fresh)
 			require.NotContains(t, decision.routingBannedIPs, ip)

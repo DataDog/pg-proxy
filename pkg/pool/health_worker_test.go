@@ -3407,7 +3407,7 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 			for _, target := range []*sqlHealthTarget{first, second} {
 				published = s.recordSQLComparisonPoll(trackPotential, target, 0, at, at, candidates, SQLHealthCheckOutcome{Results: results})
 				s.sqlComparisonMu.Lock()
-				s.recordSQLPollEvidenceLocked(target, at, at, SQLHealthCheckOutcome{Results: results}, sqlCompletePoll, nil)
+				s.recordSQLPollEvidenceLocked(target, at, at, candidates, SQLHealthCheckOutcome{Results: results}, sqlCompletePoll, nil)
 				s.sqlComparisonMu.Unlock()
 			}
 			// A single missing DNS response must not bypass the normal retention threshold.

@@ -51,7 +51,7 @@ type sqlBanEvidence struct {
 // recordSQLPollEvidenceLocked records ban evidence from either kind of probe,
 // but replaces routing snapshots only with complete eligible-IP polls.
 // sqlComparisonMu is held by the caller.
-func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, scheduledAt, observedAt time.Time, outcome SQLHealthCheckOutcome, mode sqlPollMode, bannedIPs []string) *sqlHealthComparisonSnapshot {
+func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, scheduledAt, observedAt time.Time, candidateIPs []string, outcome SQLHealthCheckOutcome, mode sqlPollMode, bannedIPs []string) *sqlHealthComparisonSnapshot {
 	retained := make(map[string]struct{})
 	for _, ip := range s.sqlHealthState.Snapshot().Resolved {
 		retained[ip] = struct{}{}
@@ -68,6 +68,8 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 	}
 	for _, result := range results {
 		previous, exists := s.sqlBanLatest[target][result.IP]
+		// Prefer shutdown evidence even if a rare late completion overwrites newer success;
+		// a later qualifying recovery result can clear the ban.
 		if exists && !isPostgresShutdownError(result.Err) {
 			// An older recovery completion cannot replace a newer poll or
 			// erase shutdown evidence observed while that recovery was running.
@@ -80,13 +82,17 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 	}
 
 	if mode != sqlRecoveryPoll {
+		retainedCandidates := slices.DeleteFunc(slices.Clone(candidateIPs), func(ip string) bool {
+			_, exists := retained[ip]
+			return !exists
+		})
 		if s.sqlRoutingLatest == nil {
 			s.sqlRoutingLatest = make(map[*sqlHealthTarget]SQLHealthResultsSnapshot)
 		}
 		if previous := s.sqlRoutingLatest[target]; !scheduledAt.Before(previous.ScheduledAt) {
 			s.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{
 				StartedAt: outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
-				CandidateIPs: slices.Collect(maps.Keys(retained)),
+				CandidateIPs: retainedCandidates,
 				BannedIPs:    slices.Clone(bannedIPs), Tags: slices.Clone(target.tags),
 				Results: results,
 			}
