@@ -210,12 +210,13 @@ func (s *Session) recordDrained() {
 
 func (s *Session) recordCloseError(err error) {
 	message := fmt.Sprintf("Closing session with err: %v. user: %s, database: %s, service_account: %s", err, s.user, s.database, s.service)
+	attrs := []any{"user", s.user, "database", s.database, "client_service_account", s.service}
 	tags := s.obsVals.metricTags
 	if isFatalPostgresError(err) {
-		pgproxy.Logger().Error(message)
+		pgproxy.Logger().Error(message, attrs...)
 		tags = appendTags(tags, "pg_severity:fatal")
 	} else {
-		pgproxy.Logger().Warn(message)
+		pgproxy.Logger().Warn(message, attrs...)
 	}
 	s.metrics.Count("pg_proxy.sessions.close_errors", 1, newMetricTags(tags))
 }
