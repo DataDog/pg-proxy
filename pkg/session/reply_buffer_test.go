@@ -342,7 +342,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 	reply := rangeScanReply(2, 1024)
 	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
 	want, _ := encodeReply(t, reply, testReplyFlushSize)
-	for _, name := range []string{"raw", "raw defers", "hook", "observer"} {
+	for _, name := range []string{"raw", "raw defers", "read error", "hook", "observer"} {
 		t.Run(name, func(t *testing.T) {
 			frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
 			client := &writeRecordingConn{}
@@ -367,8 +367,11 @@ func TestFlushPostgresRawRows(t *testing.T) {
 				receiveRawRow: func() (pgproto3.BackendMessage, error) {
 					rawCalls++
 					require.Equal(t, byte('D'), messageTypes[next])
-					if name == "raw defers" {
-						return nil, nil
+					switch name {
+					case "raw defers":
+						return nil, fmt.Errorf("raw receive: %w", pgproto3.ErrRawReceiveUnavailable)
+					case "read error":
+						return nil, io.ErrUnexpectedEOF
 					}
 					next++
 					return frontend.ReceiveRaw()
@@ -385,6 +388,12 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			s := New(cfg)
 
 			_, err := s.flushPostgres()
+			if name == "read error" {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.Equal(t, 1, rawCalls)
+				require.Equal(t, 1, typed.calls.receive)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, want, client.written)
 			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)

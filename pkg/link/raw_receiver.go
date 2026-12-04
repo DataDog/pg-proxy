@@ -19,8 +19,8 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 }
 
 // ReceiveRaw reads one backend message without decoding its body.
-// A nil message and nil error leaves the pending message for Receive. The message
-// borrows storage until the next call that reads or peeks at the backend.
+// A returned message borrows storage until the next call that reads or peeks
+// at the backend. [pgproto3.ErrRawReceiveUnavailable] defers to Receive.
 func (link *SessionLink) ReceiveRaw() (pgproto3.BackendMessage, error) {
 	return link.pgConn.ReceiveRaw()
 }

@@ -1588,6 +1588,9 @@ func (s *Session) flushPostgres() (bool, error) {
 			kind, err = rawReceiver.PeekMessageType()
 			if err == nil && kind == 'D' {
 				msg, err = rawReceiver.ReceiveRaw()
+				if err != nil && errors.Is(err, pgproto3.ErrRawReceiveUnavailable) {
+					msg, err = nil, nil
+				}
 			}
 		}
 		if err == nil && msg == nil {
