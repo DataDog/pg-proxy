@@ -8,6 +8,7 @@ package session
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -309,5 +310,107 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+type rawRowsTestLink struct {
+	*testLink
+	peekMessageType func() (byte, error)
+	receiveRawRow   func() (pgproto3.BackendMessage, error)
+}
+
+func (l *rawRowsTestLink) PeekMessageType() (byte, error) {
+	return l.peekMessageType()
+}
+
+func (l *rawRowsTestLink) ReceiveRaw() (pgproto3.BackendMessage, error) {
+	return l.receiveRawRow()
+}
+
+type rowObserver struct {
+	NoopObserver
+	rows int
+}
+
+func (o *rowObserver) OnBackendMessage(msg pgproto3.BackendMessage) {
+	if _, ok := msg.(*pgproto3.DataRow); ok {
+		o.rows++
+	}
+}
+
+func TestFlushPostgresRawRows(t *testing.T) {
+	reply := rangeScanReply(2, 1024)
+	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
+	want, _ := encodeReply(t, reply, testReplyFlushSize)
+	for _, name := range []string{"raw", "raw defers", "read error", "hook", "observer"} {
+		t.Run(name, func(t *testing.T) {
+			frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
+			client := &writeRecordingConn{}
+			observer := &rowObserver{}
+			messageTypes := []byte{'T', 'D', 'D', 'C', 'Z'}
+			next := 0
+			rawCalls, peekCalls := 0, 0
+			typed := &testLink{
+				nextExpectation: func() query.ReplyExpectation { return query.QueryReply },
+				receive: func() (pgproto3.BackendMessage, error) {
+					msg := reply[next]
+					next++
+					return msg, nil
+				},
+			}
+			backend := &rawRowsTestLink{
+				testLink: typed,
+				peekMessageType: func() (byte, error) {
+					peekCalls++
+					return messageTypes[next], nil
+				},
+				receiveRawRow: func() (pgproto3.BackendMessage, error) {
+					rawCalls++
+					require.Equal(t, byte('D'), messageTypes[next])
+					switch name {
+					case "raw defers":
+						return nil, fmt.Errorf("raw receive: %w", pgproto3.ErrRawReceiveUnavailable)
+					case "read error":
+						return nil, io.ErrUnexpectedEOF
+					}
+					next++
+					return frontend.ReceiveRaw()
+				},
+			}
+			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
+				PostgresMsgBufferSize: testReplyFlushSize, ReplyBufferPool: true}
+			switch name {
+			case "hook":
+				cfg.Hooks.BackendMessage = observer.OnBackendMessage
+			case "observer":
+				cfg.Observers = []Observer{observer}
+			}
+			s := New(cfg)
+
+			_, err := s.flushPostgres()
+			if name == "read error" {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.Equal(t, 1, rawCalls)
+				require.Equal(t, 1, typed.calls.receive)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, client.written)
+			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
+			switch name {
+			case "raw":
+				require.Equal(t, 5, peekCalls)
+				require.Equal(t, 2, rawCalls)
+				require.Equal(t, 3, typed.calls.receive)
+			case "raw defers":
+				require.Equal(t, 5, peekCalls)
+				require.Equal(t, 2, rawCalls)
+				require.Equal(t, 5, typed.calls.receive)
+			default:
+				require.Zero(t, peekCalls)
+				require.Zero(t, rawCalls)
+				require.Equal(t, 2, observer.rows)
+			}
+		})
 	}
 }
