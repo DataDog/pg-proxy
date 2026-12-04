@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -496,6 +498,280 @@ func startTestReconciler(t *testing.T, gate *resizableGate, sweep func()) *Resiz
 		}
 	})
 	return r
+}
+
+func TestAcquireWithGateDoesNotCountAcquireWithCapacity(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+
+	_, err = acquireWithGate(context.Background(), gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+		return nil, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, GateWaits{}, gate.getWaits())
+}
+
+func TestAcquireWithGateCountsWaitOnceAcrossRetries(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	require.True(t, gate.tryReserve())
+	checks := 0
+	start := time.Now()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = acquireWithGate(ctx, gate, func() bool {
+		checks++
+		return checks == 3
+	}, func(context.Context) (*pgxpool.Conn, error) {
+		return nil, nil
+	})
+	require.NoError(t, err)
+	elapsed := time.Since(start)
+
+	waits := gate.getWaits()
+	assert.Equal(t, int64(1), waits.Acquires)
+	assert.Zero(t, waits.Canceled)
+	// Two waits ended on the retry timer before capacity appeared.
+	assert.GreaterOrEqual(t, waits.WaitTime, 2*acquireRetryInterval)
+	assert.LessOrEqual(t, waits.WaitTime, elapsed)
+}
+
+func TestAcquireWithGateExcludesAcquireTimeFromWaitTime(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	acquisitions := 0
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+		acquisitions++
+		if acquisitions == 1 {
+			gate.notifyIdleConnAvailability()
+			return nil, errVirtualConnectionLimit
+		}
+		time.Sleep(200 * time.Millisecond) // Stands in for constructing a connection.
+		return nil, nil
+	})
+	require.NoError(t, err)
+
+	waits := gate.getWaits()
+	assert.Equal(t, int64(1), waits.Acquires)
+	assert.Less(t, waits.WaitTime, 50*time.Millisecond)
+}
+
+func TestAcquireWithGateCountsCanceledWait(t *testing.T) {
+	for name, endContext := range map[string]func(context.Context) (context.Context, context.CancelFunc){
+		"canceled": func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return ctx, cancel
+		},
+		"deadline": func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, 20*time.Millisecond)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate, err := newResizableGate(1)
+			require.NoError(t, err)
+			require.True(t, gate.tryReserve())
+			ctx, cancel := endContext(context.Background())
+			defer cancel()
+
+			_, err = acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+				return nil, errVirtualConnectionLimit
+			})
+			require.ErrorIs(t, err, ctx.Err())
+
+			waits := gate.getWaits()
+			assert.Equal(t, int64(1), waits.Acquires)
+			assert.Equal(t, int64(1), waits.Canceled)
+			assert.Positive(t, waits.WaitTime)
+		})
+	}
+}
+
+func TestAcquireWithGateDoesNotCountCancellationBeforeWaiting(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	require.True(t, gate.tryReserve())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+		return nil, errVirtualConnectionLimit
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, GateWaits{}, gate.getWaits())
+}
+
+func TestAcquireWithGateDoesNotCountErrorsFromPgxAsCanceled(t *testing.T) {
+	for name, acquireErr := range map[string]func(context.CancelFunc, context.Context) error{
+		"other_error": func(context.CancelFunc, context.Context) error {
+			return errors.New("database unavailable")
+		},
+		// A connect timeout wraps DeadlineExceeded while the caller's context is live.
+		"connect_timeout": func(context.CancelFunc, context.Context) error {
+			return fmt.Errorf("connect: %w", context.DeadlineExceeded)
+		},
+		// A cancellation inside pgx belongs to pgxpool, which counts most of them.
+		"canceled_in_pgx": func(cancel context.CancelFunc, ctx context.Context) error {
+			cancel()
+			return ctx.Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gate, err := newResizableGate(1)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			acquisitions := 0
+			var expected error
+
+			_, err = acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+				acquisitions++
+				if acquisitions == 1 {
+					return nil, errVirtualConnectionLimit
+				}
+				expected = acquireErr(cancel, ctx)
+				return nil, expected
+			})
+			require.ErrorIs(t, err, expected)
+
+			waits := gate.getWaits()
+			assert.Equal(t, int64(1), waits.Acquires)
+			assert.Zero(t, waits.Canceled)
+		})
+	}
+}
+
+func TestAcquireWithGateReportsWaitWhileWaiting(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	require.True(t, gate.tryReserve())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+			return nil, nil
+		})
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		waits := gate.getWaits()
+		return waits.Acquires == 1 && waits.WaitTime >= 3*acquireRetryInterval
+	}, time.Second, time.Millisecond, "a waiting call must be visible before it returns")
+	select {
+	case <-done:
+		t.Fatal("acquisition returned while the gate was full")
+	default:
+	}
+	gate.connClosed()
+	require.NoError(t, <-done)
+	assert.Equal(t, int64(1), gate.getWaits().Acquires)
+}
+
+func TestAcquireWithGateWithCapacityDoesNotAllocate(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	ctx := context.Background()
+	idle := func() bool { return false }
+	acquire := func(context.Context) (*pgxpool.Conn, error) { return nil, nil }
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = acquireWithGate(ctx, gate, idle, acquire)
+	})
+	assert.Zero(t, allocs)
+	assert.Equal(t, GateWaits{}, gate.getWaits())
+}
+
+// This guards against races in the counters. Each waiter's Canceled increment
+// comes about one context timeout after its Acquires increment, so this test
+// rarely catches a reversed load order in getWaits;
+// TestResizableGateWaitsReadNeverShowsMoreCancellationsThanWaits does.
+func TestGateWaitsNeverShowMoreCancellationsThanWaits(t *testing.T) {
+	gate, err := newResizableGate(1)
+	require.NoError(t, err)
+	require.True(t, gate.tryReserve())
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			waits := gate.getWaits()
+			if waits.Canceled > waits.Acquires {
+				t.Errorf("read %+v with more cancellations than waits", waits)
+				return
+			}
+		}
+	}()
+
+	var waiters sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		waiters.Add(1)
+		go func() {
+			defer waiters.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, _ = acquireWithGate(ctx, gate, func() bool { return false }, func(context.Context) (*pgxpool.Conn, error) {
+				return nil, errVirtualConnectionLimit
+			})
+		}()
+	}
+	waiters.Wait()
+	close(stop)
+	<-readerDone
+
+	waits := gate.getWaits()
+	assert.Equal(t, int64(50), waits.Acquires)
+	assert.Equal(t, int64(50), waits.Canceled)
+}
+
+func TestResizableReportsGateWaits(t *testing.T) {
+	r, err := New(context.Background(), testConfig(t, 2), 1)
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+	require.True(t, r.gate.tryReserve()) // Simulate occupied physical capacity.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	_, err = r.Acquire(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	waits := r.GateWaits()
+	assert.Equal(t, int64(1), waits.Acquires)
+	assert.Equal(t, int64(1), waits.Canceled)
+	assert.Positive(t, waits.WaitTime)
+}
+
+func TestResizableCountsWaitEndedByPoolClose(t *testing.T) {
+	r, err := New(context.Background(), testConfig(t, 2), 1)
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+	require.True(t, r.gate.tryReserve()) // Simulate occupied physical capacity.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Acquire(ctx)
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return r.GateWaits().Acquires == 1 }, time.Second, time.Millisecond)
+
+	r.Close()
+	err = <-done
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, context.DeadlineExceeded)
+	waits := r.GateWaits()
+	assert.Equal(t, int64(1), waits.Acquires)
+	assert.Zero(t, waits.Canceled)
 }
 
 // Every waiter observes several retry intervals while the pool remains full.
