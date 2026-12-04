@@ -17,13 +17,18 @@ import (
 // pool's acquires and releases in t and passes every trace event on to
 // underlying, which may be nil.
 //
+// If underlying is the Tracer of another Tracker, that Tracker stops counting
+// a pool made from this configuration, with no error: Tracer replaces it
+// rather than nesting it, and the other Tracker's Snapshot does not see this
+// pool's connections. Call [FromConfig] first to reuse a Tracker already
+// installed.
+//
 // pgxpool reads the acquire and release tracers from the pool's
 // configuration when the pool is created, so set the tracer before calling
-// pgxpool.NewWithConfig. If underlying is itself a Tracer of another Tracker,
-// it is replaced, not nested, so a pool is counted by one Tracker; the other
-// Tracker does not count this pool's connections. This is what lets a caller
-// build a new pool, with its own Tracker, from the configuration of a pool
-// that has one, such as the copy pgxpool.Pool.Config returns. Nesting would
+// pgxpool.NewWithConfig. Replacing another Tracker's Tracer is what lets a
+// caller build a new pool, with its own Tracker, from the configuration of a
+// pool that has one, such as the copy pgxpool.Pool.Config returns. A pool
+// already made keeps the Tracker it was made with. Nesting would
 // not work: a connection carries one mark for the Tracker that counted it, so
 // the inner Tracker's mark would hide the outer one's and the outer count
 // would never come down. A nil *tracer is treated as no underlying tracer.

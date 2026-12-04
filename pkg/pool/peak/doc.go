@@ -18,7 +18,9 @@
 // flush with reads every 2 seconds meets this. A pipeline that keeps one value
 // per longer interval, such as the default 60-second OpenTelemetry metric
 // export, misses bursts that end more than [Window] before the last read in
-// that interval.
+// that interval. Queries that read the peak must also keep it: aggregate it
+// with max, over time and across series. A query's default avg rollup, which
+// a wide time range applies, averages a short burst away.
 //
 // Install a Tracker with [Tracker.Tracer] as the pool's
 // pgx.ConnConfig.Tracer, and read it with [Tracker.Snapshot]. [FromPool] and
@@ -29,9 +31,20 @@
 // pgxpool.Pool.AcquireAllIdle and pgx's background health check, are not.
 // So the current count can be lower than pgxpool.Stat.AcquiredConns, which
 // also counts those housekeeping holds and connections pgx pings before it
-// hands them out.
+// hands them out. To size a pool for its callers, use Snapshot.Peak alone.
+// Do not report the larger of Peak and AcquiredConns: AcquiredConns adds the
+// housekeeping holds back at the moment it is read, and the result is neither
+// measure.
+//
 // pgxpool.Conn.Hijack does not trace a release, so a hijacked connection
 // stays counted, and a Snapshot's Current and Peak stay that much higher for
 // as long as the Tracker is used. Do not hijack connections from a pool a
 // Tracker counts.
+//
+// Export Snapshot.Current next to Snapshot.Peak, so a count that leaks this
+// way shows up instead of looking like a sustained peak. Every connection a
+// Tracker counts is one pgxpool counts as acquired, so a Current that stays
+// above pgxpool.Stat.AcquiredConns, summed over the pools the Tracker counts,
+// across several reads means the count leaked. A single read can show it
+// briefly, because the two values are read at different moments.
 package peak

@@ -101,6 +101,17 @@ func TestTrackerAgainstPostgres(t *testing.T) {
 			5*time.Second, 10*time.Millisecond, "pgx must have destroyed the closed connection")
 	})
 
+	t.Run("hijacked connection stays counted", func(t *testing.T) {
+		// Documents a limitation: Hijack does not trace a release. If pgx
+		// starts tracing one, this test fails and the docs must change.
+		pool, tracker := newTrackedPool(t, url, nil)
+		conn := acquireN(t, pool, 1)[0]
+		hijacked := conn.Hijack()
+		t.Cleanup(func() { _ = hijacked.Close(context.Background()) })
+		assert.Equal(t, int32(0), pool.Stat().AcquiredConns(), "pgxpool no longer counts a hijacked connection")
+		assert.Equal(t, peak.Snapshot{Current: 1, Peak: 1}, tracker.Snapshot(), "a hijacked connection stays counted")
+	})
+
 	t.Run("resizable pool", func(t *testing.T) {
 		tracker := peak.New()
 		config := newConfig(t, url, tracker, func(config *pgxpool.Config) { config.MaxConns = 4 })
