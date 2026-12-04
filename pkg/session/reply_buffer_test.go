@@ -316,15 +316,15 @@ func BenchmarkFlushPostgresReply(b *testing.B) {
 type rawRowsTestLink struct {
 	*testLink
 	peekMessageType func() (byte, error)
-	receiveBatch    func(int) ([]pgproto3.BackendMessage, error)
+	receiveRawRow   func() (pgproto3.BackendMessage, error)
 }
 
 func (l *rawRowsTestLink) PeekMessageType() (byte, error) {
 	return l.peekMessageType()
 }
 
-func (l *rawRowsTestLink) ReceiveMessageBatch(budget int) ([]pgproto3.BackendMessage, error) {
-	return l.receiveBatch(budget)
+func (l *rawRowsTestLink) ReceiveRawDataRow() (pgproto3.BackendMessage, error) {
+	return l.receiveRawRow()
 }
 
 type rowObserver struct {
@@ -341,13 +341,10 @@ func (o *rowObserver) OnBackendMessage(msg pgproto3.BackendMessage) {
 func TestFlushPostgresRawRows(t *testing.T) {
 	reply := rangeScanReply(2, 1024)
 	rowBytes, _ := encodeReply(t, reply[1:3], testReplyFlushSize)
-	frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
-	rawRows, err := frontend.ReceiveRawBatch('D', len(rowBytes))
-	require.NoError(t, err)
-	require.Len(t, rawRows, 2)
 	want, _ := encodeReply(t, reply, testReplyFlushSize)
-	for _, name := range []string{"raw", "batch defers", "hook", "observer"} {
+	for _, name := range []string{"raw", "raw defers", "hook", "observer"} {
 		t.Run(name, func(t *testing.T) {
+			frontend := pgproto3.NewFrontend(bytes.NewReader(rowBytes), io.Discard)
 			client := &writeRecordingConn{}
 			observer := &rowObserver{}
 			messageTypes := []byte{'T', 'D', 'D', 'C', 'Z'}
@@ -367,15 +364,14 @@ func TestFlushPostgresRawRows(t *testing.T) {
 					peekCalls++
 					return messageTypes[next], nil
 				},
-				receiveBatch: func(budget int) ([]pgproto3.BackendMessage, error) {
+				receiveRawRow: func() (pgproto3.BackendMessage, error) {
 					rawCalls++
-					require.Positive(t, budget)
 					require.Equal(t, byte('D'), messageTypes[next])
-					if name == "batch defers" {
+					if name == "raw defers" {
 						return nil, nil
 					}
-					next += len(rawRows)
-					return rawRows, nil
+					next++
+					return frontend.ReceiveRaw('D')
 				},
 			}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
@@ -394,10 +390,10 @@ func TestFlushPostgresRawRows(t *testing.T) {
 			require.LessOrEqual(t, cap(s.clientReplyBuf), maxRetainedReplyBufCap)
 			switch name {
 			case "raw":
-				require.Equal(t, 4, peekCalls)
-				require.Equal(t, 1, rawCalls)
+				require.Equal(t, 5, peekCalls)
+				require.Equal(t, 2, rawCalls)
 				require.Equal(t, 3, typed.calls.receive)
-			case "batch defers":
+			case "raw defers":
 				require.Equal(t, 5, peekCalls)
 				require.Equal(t, 2, rawCalls)
 				require.Equal(t, 5, typed.calls.receive)

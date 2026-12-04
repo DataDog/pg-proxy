@@ -1570,9 +1570,9 @@ func (s *Session) flushPostgres() (bool, error) {
 		return nil
 	}
 
-	var batchReceiver link.DataRowBatchReceiver
+	var rawReceiver link.RawDataRowReceiver
 	if s.hooks.BackendMessage == nil && len(s.observers) == 0 {
-		batchReceiver, _ = s.link.linkProtocol.(link.DataRowBatchReceiver)
+		rawReceiver, _ = s.link.linkProtocol.(link.RawDataRowReceiver)
 	}
 	s.obsVals.traceState.StartTrace(query.QueryExecutionAndProxying)
 	for {
@@ -1581,18 +1581,16 @@ func (s *Session) flushPostgres() (bool, error) {
 			break
 		}
 
-		var messages []pgproto3.BackendMessage
 		var msg pgproto3.BackendMessage
 		var err error
-		if batchReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
+		if rawReceiver != nil && (expectation == query.QueryReply || expectation == query.ExecuteReply) {
 			var kind byte
-			kind, err = batchReceiver.PeekMessageType()
+			kind, err = rawReceiver.PeekMessageType()
 			if err == nil && kind == 'D' {
-				messages, err = batchReceiver.ReceiveMessageBatch(s.postgresMsgBufferSize - len(replyBuf))
+				msg, err = rawReceiver.ReceiveRawDataRow()
 			}
 		}
-		rawRows := len(messages) != 0
-		if err == nil && !rawRows {
+		if err == nil && msg == nil {
 			msg, err = s.link.Receive()
 		}
 		if err != nil {
@@ -1602,8 +1600,11 @@ func (s *Session) flushPostgres() (bool, error) {
 			return discardedUntilSync, fmt.Errorf("error receiving message from linked postgres conn: %w", err)
 		}
 
+		rawRow, _ := msg.(*pgproto3.RawDataRow)
 		var action query.PgMessageAction
-		if !rawRows {
+		if rawRow != nil {
+			action.ProxyMsgToClient = msg
+		} else {
 			if s.hooks.BackendMessage != nil {
 				s.hooks.BackendMessage(msg)
 			}
@@ -1631,33 +1632,16 @@ func (s *Session) flushPostgres() (bool, error) {
 			}
 		}
 
-		if rawRows || action.ProxyMsgToClient != nil {
-			if !rawRows {
-				messages = []pgproto3.BackendMessage{action.ProxyMsgToClient}
+		if action.ProxyMsgToClient != nil {
+			if s.replyBufferPool && pooledBuf == nil &&
+				(len(replyBuf) >= maxRetainedReplyBufCap/2 || rawRow != nil && rawRow.WireSize() > maxRetainedReplyBufCap-len(replyBuf)) {
+				usePooledBuf()
 			}
-			if s.replyBufferPool && pooledBuf == nil {
-				var rawSize int
-				if rawRows {
-					for _, row := range messages {
-						rawSize += row.(*pgproto3.RawDataRow).WireSize()
-					}
-				}
-				if len(replyBuf) >= maxRetainedReplyBufCap/2 || rawSize > maxRetainedReplyBufCap-len(replyBuf) {
-					usePooledBuf()
-				}
+			encoded, err := action.ProxyMsgToClient.Encode(replyBuf)
+			if err != nil {
+				return discardedUntilSync, fmt.Errorf("error encoding message to forward to client: %w", err)
 			}
-			encoded := replyBuf
-			for _, msg := range messages {
-				encoded, err = msg.Encode(encoded)
-				if err != nil {
-					return discardedUntilSync, fmt.Errorf("error encoding message to forward to client: %w", err)
-				}
-			}
-			if rawRows {
-				s.obsVals.traceState.AddForwardedRows(len(messages), len(encoded)-len(replyBuf))
-			} else {
-				s.obsVals.traceState.AddForwarded(action.ProxyMsgToClient, len(encoded)-len(replyBuf))
-			}
+			s.obsVals.traceState.AddForwarded(action.ProxyMsgToClient, len(encoded)-len(replyBuf))
 			if s.replyBufferPool && pooledBuf == nil && cap(encoded) > maxRetainedReplyBufCap {
 				// The reply's buffer is now larger than maxRetainedReplyBufCap: Encode grew a new
 				// one for a message that did not fit, or the session started with a larger buffer.

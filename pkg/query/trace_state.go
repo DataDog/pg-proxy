@@ -83,18 +83,14 @@ func (t *TraceState) AddMessage(msg interface{}) {
 // Only DataRows count toward the trace's rowsReturned/Affected and
 // rowsTotalSize tags.
 func (t *TraceState) AddForwarded(msg pgproto3.BackendMessage, n int) {
-	if _, ok := msg.(*pgproto3.DataRow); ok {
-		t.AddForwardedRows(1, n)
+	switch msg.(type) {
+	case *pgproto3.DataRow, *pgproto3.RawDataRow:
+		if t.operationMetrics != nil && !t.keepChildSpans {
+			return
+		}
+		t.rowsNumber++
+		t.rowsSize += n
 	}
-}
-
-// AddForwardedRows records count forwarded rows occupying n encoded bytes.
-func (t *TraceState) AddForwardedRows(count, n int) {
-	if t.operationMetrics != nil && !t.keepChildSpans {
-		return
-	}
-	t.rowsNumber += count
-	t.rowsSize += n
 }
 
 func traceMessageType(msg interface{}) string {
