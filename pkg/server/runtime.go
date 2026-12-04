@@ -61,21 +61,6 @@ func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (obser
 	return factory(info)
 }
 
-// SessionExtensions configures optional hooks and link decoration independently.
-// Its zero value leaves the portable session path unchanged.
-//
-// Deprecated: use Observers on RuntimeConfig instead.
-type SessionExtensions struct {
-	Hooks        session.Hooks
-	DecorateLink bool
-}
-
-// SessionExtensionsFactory configures extensions for one authenticated session.
-// A nil factory leaves the portable session path unchanged.
-//
-// Deprecated: use SessionObserverFactory instead.
-type SessionExtensionsFactory func(SessionInfo) SessionExtensions
-
 // RuntimeConfig supplies routing inventory and application session integrations.
 type RuntimeConfig struct {
 	Inventory Inventory
@@ -84,7 +69,6 @@ type RuntimeConfig struct {
 	// The callback must not retain the map.
 	ParameterStatuses func(map[string]string)
 	Observers         []SessionObserverFactory
-	SessionExtensions SessionExtensionsFactory
 	RandomInt         func(int) int
 	Mirroring         session.Mirroring
 	Metrics           session.Metrics
@@ -162,10 +146,6 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		Service:         cfg.Service,
 		PassthroughUser: cfg.Request.Options.PassthroughUser,
 	}
-	var extensions SessionExtensions
-	if r.cfg.SessionExtensions != nil {
-		extensions = r.cfg.SessionExtensions(info)
-	}
 	var observers []session.Observer
 	for _, factory := range r.cfg.Observers {
 		if observer := newSessionObserver(factory, info); observer != nil {
@@ -198,9 +178,7 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		MetricTags:               cfg.MetricTags,
 		Metrics:                  r.cfg.Metrics,
 		EnableTraceParameters:    r.cfg.EnableTraceParameters,
-		Hooks:                    extensions.Hooks,
 		Observers:                observers,
-		DecorateLink:             extensions.DecorateLink,
 	})
 	return session, nil
 }
