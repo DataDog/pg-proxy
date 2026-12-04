@@ -151,6 +151,26 @@ func TestWardenReconcileLogicalDatabaseRouting(t *testing.T) {
 	runtime.Sessions().Delete(active.Identifier())
 }
 
+func TestWardenReconcilesReadClustersWhenNewPrimaryIsUnavailable(t *testing.T) {
+	runtime := New()
+	runtime.RegisterBackend("primary", testBackend{id: "primary"})
+	runtime.RegisterBackend("reader", testBackend{id: "reader"})
+	runtime.ReconcileLogicalDatabases(map[Identifier]topology.LogicalDatabase{
+		"app": {Cluster: "primary", ReadClusters: topology.ReadClusters{"primary": {Weight: 100}}},
+	})
+	active := &testSession{backend: testBackend{id: "primary"}}
+	runtime.Sessions().Register(active.Identifier(), active)
+
+	runtime.ReconcileLogicalDatabases(map[Identifier]topology.LogicalDatabase{
+		"app": {Cluster: "missing", ReadClusters: topology.ReadClusters{"reader": {Weight: 100}}},
+	})
+
+	assert.Equal(t, testBackend{id: "primary"}, active.backend)
+	require.Len(t, active.readStates, 1)
+	assert.Equal(t, testBackend{id: "reader"}, active.readStates[0].Backend)
+	runtime.Sessions().Delete(active.Identifier())
+}
+
 func TestWardenDoesNotRemapUnchangedReadClusters(t *testing.T) {
 	runtime := New()
 	runtime.RegisterBackend("primary", testBackend{id: "primary"})
