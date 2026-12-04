@@ -1600,9 +1600,9 @@ func (s *Session) flushPostgres() (bool, error) {
 			return discardedUntilSync, fmt.Errorf("error receiving message from linked postgres conn: %w", err)
 		}
 
-		rawRow, _ := msg.(*pgproto3.RawDataRow)
+		rawMessage, _ := msg.(*pgproto3.RawBackendMessage)
 		var action query.PgMessageAction
-		if rawRow != nil {
+		if rawMessage != nil && rawMessage.MessageType() == 'D' {
 			action.ProxyMsgToClient = msg
 		} else {
 			if s.hooks.BackendMessage != nil {
@@ -1634,7 +1634,7 @@ func (s *Session) flushPostgres() (bool, error) {
 
 		if action.ProxyMsgToClient != nil {
 			if s.replyBufferPool && pooledBuf == nil &&
-				(len(replyBuf) >= maxRetainedReplyBufCap/2 || rawRow != nil && rawRow.WireSize() > maxRetainedReplyBufCap-len(replyBuf)) {
+				(len(replyBuf) >= maxRetainedReplyBufCap/2 || rawMessage != nil && rawMessage.WireSize() > maxRetainedReplyBufCap-len(replyBuf)) {
 				usePooledBuf()
 			}
 			encoded, err := action.ProxyMsgToClient.Encode(replyBuf)
