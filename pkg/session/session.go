@@ -1587,7 +1587,7 @@ func (s *Session) flushPostgres() (bool, error) {
 			var kind byte
 			kind, err = rawReceiver.PeekMessageType()
 			if err == nil && kind == 'D' {
-				msg, err = rawReceiver.ReceiveRawDataRow()
+				msg, err = rawReceiver.ReceiveRaw()
 			}
 		}
 		if err == nil && msg == nil {

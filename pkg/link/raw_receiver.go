@@ -10,7 +10,7 @@ import "github.com/jackc/pgx/v5/pgproto3"
 // RawDataRowReceiver is an optional link capability for reading raw DataRows.
 type RawDataRowReceiver interface {
 	PeekMessageType() (byte, error)
-	ReceiveRawDataRow() (pgproto3.BackendMessage, error)
+	ReceiveRaw() (pgproto3.BackendMessage, error)
 }
 
 // PeekMessageType returns the next backend message type without consuming the message.
@@ -18,9 +18,9 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 	return link.pgConn.PeekMessageType()
 }
 
-// ReceiveRawDataRow reads a DataRow as *pgproto3.RawBackendMessage after PeekMessageType returns 'D'.
-// A nil message and nil error leaves the pending message for Receive. The row
+// ReceiveRaw reads one backend message without decoding its body.
+// A nil message and nil error leaves the pending message for Receive. The message
 // borrows storage until the next call that reads or peeks at the backend.
-func (link *SessionLink) ReceiveRawDataRow() (pgproto3.BackendMessage, error) {
+func (link *SessionLink) ReceiveRaw() (pgproto3.BackendMessage, error) {
 	return link.pgConn.ReceiveRaw()
 }

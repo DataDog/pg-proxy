@@ -323,7 +323,7 @@ func (l *rawRowsTestLink) PeekMessageType() (byte, error) {
 	return l.peekMessageType()
 }
 
-func (l *rawRowsTestLink) ReceiveRawDataRow() (pgproto3.BackendMessage, error) {
+func (l *rawRowsTestLink) ReceiveRaw() (pgproto3.BackendMessage, error) {
 	return l.receiveRawRow()
 }
 
