@@ -48,8 +48,10 @@ type ClientMessageAction struct {
 	AfterFlushAction *ClientMessageAction
 	// If DiscardUntilSync is true, the Session should proceed to discard all incoming messages from the client until a Sync is received.
 	DiscardUntilSync bool
-	// If RecordNewPreparedStmt is not nil, then on a non-error expected reply, check whether the SessionLink already
-	// has this prepared statement created, otherwise add it to a queue of pending prepared statements to be created.
+	// If RecordNewPreparedStmt is not nil, check whether the SessionLink already
+	// has this prepared statement created, otherwise queue it pending ParseComplete.
+	// In a reply-only action, its backend Parse has already succeeded: record it
+	// as confirmed before sending the local ParseComplete.
 	RecordNewPreparedStmt prepared.PreparedStatement
 	// If CheckExistingPreparedStmt is not nil, check that the SessionLink's connection has this prepared statement
 	// created, otherwise create it.
@@ -211,6 +213,8 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 			// we need to update the sql query associated with the unnamed prepared statement
 			if proxyPreparedStmt.IsAutoCachedStmt() {
 				action.AfterFlushAction.UpdateAutoCachedUnnamedPreparedStmt = proxyPreparedStmt
+			} else {
+				action.AfterFlushAction.RecordNewPreparedStmt = proxyPreparedStmt
 			}
 		}
 		return action, nil
