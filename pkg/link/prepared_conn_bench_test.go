@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 )
 
 // Benchmarking Tests for prepared statement deallocation
@@ -46,7 +47,7 @@ func BenchmarkMaxDeallocationOld(b *testing.B) {
 			// Every 200 stmts, peek (shouldDeallocateOld) and evict 100(delete)
 			if (i+1)%numToStartDeallocating == 0 {
 				stmtsToDeallocateCount := numToStartDeallocating - MAX_STATEMENTS
-				for _, stmtName := range StmtsToDeallocate(connPreparedStmts, stmtsToDeallocateCount, 0) {
+				for _, stmtName := range StmtsToDeallocate(connPreparedStmts, stmtsToDeallocateCount, time.Time{}) {
 					delete(connPreparedStmts, stmtName)
 				}
 			}
@@ -90,7 +91,7 @@ func BenchmarkPeekEvictOld(b *testing.B) {
 	b.ResetTimer()
 	stmtsToDeallocateCount := numStmts - MAX_STATEMENTS
 	for n := 0; n < b.N; n++ {
-		for _, stmtName := range StmtsToDeallocate(connPreparedStmts, stmtsToDeallocateCount, 0) {
+		for _, stmtName := range StmtsToDeallocate(connPreparedStmts, stmtsToDeallocateCount, time.Time{}) {
 			delete(connPreparedStmts, stmtName)
 		}
 	}
