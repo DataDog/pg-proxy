@@ -7,6 +7,7 @@ package peak
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,7 +21,12 @@ import (
 // configuration when the pool is created, so set the tracer before calling
 // pgxpool.NewWithConfig. If underlying is itself a Tracer of another Tracker,
 // it is replaced, not nested, so a pool is counted by one Tracker; the other
-// Tracker does not count this pool's connections.
+// Tracker does not count this pool's connections. This is what lets a caller
+// build a new pool, with its own Tracker, from the configuration of a pool
+// that has one, such as the copy pgxpool.Pool.Config returns. Nesting would
+// not work: a connection carries one mark for the Tracker that counted it, so
+// the inner Tracker's mark would hide the outer one's and the outer count
+// would never come down. A nil *tracer is treated as no underlying tracer.
 //
 // The returned tracer must stay the outermost tracer in the pool's
 // configuration. A tracer that wraps it hides the Tracker from [FromConfig]
@@ -30,10 +36,14 @@ import (
 // affect the count.
 func (t *Tracker) Tracer(underlying pgx.QueryTracer) pgx.QueryTracer {
 	if existing, ok := underlying.(*tracer); ok {
-		if existing.tracker == t {
+		switch {
+		case existing == nil:
+			underlying = nil
+		case existing.tracker == t:
 			return existing
+		default:
+			underlying = existing.query
 		}
-		underlying = existing.query
 	}
 	tr := &tracer{tracker: t, query: underlying}
 	tr.batch, _ = underlying.(pgx.BatchTracer)
@@ -51,18 +61,21 @@ func FromConfig(config *pgxpool.Config) *Tracker {
 	if config == nil || config.ConnConfig == nil {
 		return nil
 	}
-	if tr, ok := config.ConnConfig.Tracer.(*tracer); ok {
+	if tr, ok := config.ConnConfig.Tracer.(*tracer); ok && tr != nil {
 		return tr.tracker
 	}
 	return nil
 }
 
 // FromPool returns the Tracker installed in pool's configuration, or nil if
-// there is none. pool is typically a *pgxpool.Pool and must not be a nil
-// pointer. Config copies the configuration, so call FromPool when exporting
-// statistics, not per query.
+// there is none, as when pool is nil or a nil pointer. pool is typically a
+// *pgxpool.Pool or a resizable.Resizable. Config copies the configuration, so
+// call FromPool when exporting statistics, not per query.
 func FromPool(pool interface{ Config() *pgxpool.Config }) *Tracker {
 	if pool == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(pool); v.Kind() == reflect.Pointer && v.IsNil() {
 		return nil
 	}
 	return FromConfig(pool.Config())

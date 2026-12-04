@@ -162,6 +162,15 @@ func TestTracerReplacesAnotherTrackersTracer(t *testing.T) {
 	assert.Same(t, underlying, secondTracer.query, "the replaced Tracer's underlying tracer must be kept")
 }
 
+func TestTracerTreatsNilTracerAsNoUnderlying(t *testing.T) {
+	tracker := New()
+	tr := tracker.Tracer((*tracer)(nil)).(*tracer)
+	assert.Same(t, tracker, tr.tracker)
+	assert.Nil(t, tr.query)
+	ctx := context.Background()
+	assert.Equal(t, ctx, tr.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{}))
+}
+
 func TestFromConfigAndPool(t *testing.T) {
 	config, err := pgxpool.ParseConfig("postgres://app@db.example.com/app_db")
 	require.NoError(t, err)
@@ -169,6 +178,11 @@ func TestFromConfigAndPool(t *testing.T) {
 	assert.Nil(t, FromConfig(nil))
 	assert.Nil(t, FromConfig(&pgxpool.Config{}))
 	assert.Nil(t, FromPool(nil))
+	assert.Nil(t, FromPool((*pgxpool.Pool)(nil)), "a nil pool pointer has no Tracker")
+	assert.Nil(t, FromPool((*configuredPointer)(nil)), "a nil pointer of any pool type has no Tracker")
+
+	config.ConnConfig.Tracer = (*tracer)(nil)
+	assert.Nil(t, FromConfig(config), "a nil tracer has no Tracker")
 
 	config.ConnConfig.Tracer = &queryOnlyTracer{}
 	assert.Nil(t, FromConfig(config), "another tracer is not a Tracker")
@@ -183,3 +197,7 @@ func TestFromConfigAndPool(t *testing.T) {
 type configured struct{ config *pgxpool.Config }
 
 func (c configured) Config() *pgxpool.Config { return c.config.Copy() }
+
+type configuredPointer struct{ config *pgxpool.Config }
+
+func (c *configuredPointer) Config() *pgxpool.Config { return c.config.Copy() }
