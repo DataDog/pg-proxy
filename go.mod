@@ -143,4 +143,4 @@ require (
 )
 
 // Temporary pin for the raw receive API under review in jackc/pgx#2746.
-replace github.com/jackc/pgx/v5 => github.com/VashDD/pgx/v5 v5.10.1-0.20261204134526-6b29961d89f6
+replace github.com/jackc/pgx/v5 => github.com/VashDD/pgx/v5 v5.10.1-0.20261204154725-89e1fe5793f4

@@ -18,9 +18,9 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 	return link.pgConn.PeekMessageType()
 }
 
-// ReceiveRawDataRow reads one *pgproto3.RawDataRow. A nil message and nil
-// error leaves the pending message for Receive. The row borrows storage until
-// the next call that reads or peeks at the backend.
+// ReceiveRawDataRow reads one *pgproto3.RawDataRow after PeekMessageType returns 'D'.
+// A nil message and nil error leaves the pending message for Receive. The row
+// borrows storage until the next call that reads or peeks at the backend.
 func (link *SessionLink) ReceiveRawDataRow() (pgproto3.BackendMessage, error) {
-	return link.pgConn.ReceiveRaw('D')
+	return link.pgConn.ReceiveRaw()
 }

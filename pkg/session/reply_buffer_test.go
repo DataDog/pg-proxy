@@ -371,7 +371,7 @@ func TestFlushPostgresRawRows(t *testing.T) {
 						return nil, nil
 					}
 					next++
-					return frontend.ReceiveRaw('D')
+					return frontend.ReceiveRaw()
 				},
 			}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,
