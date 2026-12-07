@@ -116,6 +116,8 @@ development setup and the checks to run before a pull request.
 
 To report a security issue, email security@datadoghq.com. Do not open a public issue.
 
+See [CONTRIBUTORS.md](CONTRIBUTORS.md) for the people who have contributed to PG Proxy.
+
 ## License
 
 [Apache-2.0](LICENSE). Third-party licenses are listed in
