@@ -53,7 +53,7 @@ Any PostgreSQL driver that uses protocol version 3.0 can connect, including libp
 | Client feature | Support |
 | --- | --- |
 | TLS (`sslmode`) | Supported. See [Client TLS](configuration/client-tls.md). |
-| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`. |
+| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`, which also requires client TLS. See [Client authentication](configuration/client-authentication.md). |
 | SCRAM-SHA-256-PLUS (channel binding) | Not supported. Clients that require it (`channel_binding=require`) cannot connect. |
 | MD5, GSSAPI, SSPI, client certificates | Not supported. |
 | Protocol-level prepared statements, named and unnamed | Supported across backend connections. See [Prepared statements](../explanation/prepared-statements.md). |

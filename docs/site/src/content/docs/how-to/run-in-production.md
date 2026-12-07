@@ -155,7 +155,7 @@ To restart without downtime, run at least two instances behind a TCP load balanc
 
 1. Remove the instance from the load balancer.
 2. Send `SIGTERM` and wait for the process to exit.
-3. Start it with the new configuration and wait for the health check to pass.
+3. Check the new configuration with `./bin/pg-proxy -config /etc/pg-proxy/proxy.yaml -validate-config`, then start the proxy with it and wait for the health check to pass.
 4. Add it back, then move on to the next instance.
 
 Clients must reconnect when a connection closes. Most driver pools do this automatically. A closed connection does not tell the client whether an in-flight write committed, so retry writes only when they are safe to repeat. See [Graceful shutdown](../explanation/graceful-shutdown.md).
