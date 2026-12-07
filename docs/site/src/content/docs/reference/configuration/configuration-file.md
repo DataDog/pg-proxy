@@ -61,7 +61,7 @@ A list. Each entry opens one backend connection pool for each cluster that uses 
 | `min_conns` | `minConns` | `0` | Connections the pool keeps open. Must not exceed `max_conns`. |
 | `min_idle_conns` | `minIdleConns` | `0` | Idle connections the pool keeps open. Must not exceed `max_conns`. |
 | `max_conn_lifetime` | `maxConnLifetime` | pgx default (`1h`); `15m` for replicas | Close a backend connection after this age. |
-| `max_conn_lifetime_jitter` | `maxConnLifetimeJitter` | `0`; `5m` for replicas | Random extra lifetime, so connections do not all close at once. |
+| `max_conn_lifetime_jitter` | `maxConnLifetimeJitter` | `0`; `5m` for replicas that leave `max_conn_lifetime` unset | Random extra lifetime, so connections do not all close at once. |
 | `connection_options` | `connectionOptions` | Inherit `PGOPTIONS` | Map of PostgreSQL settings sent as `-c key=value` in the startup `options` parameter, for example `statement_timeout: 30s`. An empty map clears `PGOPTIONS`. |
 | `runtime_params` | `runtimeParams` | None | Map of startup parameters sent directly, for example `search_path`. |
 | `application_name` | `applicationName` | None | Backend `application_name`. Clients cannot set it through the proxy. |
