@@ -12,6 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// IsSQLHealthCheckIndeterminateError reports whether an error leaves an IP's role unknown.
+// It uses the routing classifier, including every cause of a joined error. A nil error
+// is not indeterminate; successful evidence from another credential can still resolve the IP.
+func IsSQLHealthCheckIndeterminateError(err error) bool {
+	return err != nil && !isConclusiveSQLUnroutableError(err)
+}
+
 // isConclusiveSQLUnroutableError is intentionally an allowlist. New or ambiguous errors fall back
 // to Patroni unless SQL has already determined that same IP's role through another credential.
 func isConclusiveSQLUnroutableError(err error) bool {

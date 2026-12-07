@@ -19,6 +19,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIsSQLHealthCheckIndeterminateError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"success", nil, false},
+		{"refused connection", syscall.ECONNREFUSED, false},
+		{"shutdown", &pgconn.PgError{Code: "57P01"}, false},
+		{"authentication", &pgconn.PgError{Code: "28P01"}, true},
+		{"timeout", context.DeadlineExceeded, true},
+		{"cancellation", context.Canceled, true},
+		{"internal error", &pgconn.PgError{Code: "XX000"}, true},
+		{"unknown error", errors.New("unknown probe error"), true},
+		{"wrapped authentication", fmt.Errorf("acquire: %w", &pgconn.PgError{Code: "28P01"}), true},
+		{"joined conclusive errors", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "57P02"}), false},
+		{"joined refusal and authentication", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "28P01"}), true},
+		{"joined shutdown and timeout", errors.Join(&pgconn.PgError{Code: "57P01"}, context.DeadlineExceeded), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsSQLHealthCheckIndeterminateError(tc.err))
+		})
+	}
+}
+
 func TestConclusiveSQLUnroutableErrorRequiresEveryJoinedCause(t *testing.T) {
 	shutdown := &pgconn.PgError{Code: "57P01"}
 	password := &pgconn.PgError{Code: "28P01"}
