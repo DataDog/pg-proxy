@@ -285,6 +285,20 @@ without downtime durations or percentages, using the completed-snapshot mismatch
 aggregate. See [SQL snapshot timing](sql-potential-timing.md) for the
 snapshot boundary, lifecycle rules, and how to compare it with hybrid timing.
 
+### Shadow-mode downtime
+
+With SQL routing disabled, `LeaderDetectionCompared` preserves the SQL/Patroni
+downtime baseline. Both durations start at the first conclusive SQL snapshot with
+no primary and end when each source observes the same replacement primary. For
+example, SQL loses A at 1s, observes B at 2s, and Patroni observes B at 5s: the
+durations are 1s and 4s, a 75% reduction in detection downtime. These observations
+do not select a client route and do not apply routing bans to the SQL evidence.
+
+The callback reports durations only when `HasDowntimeComparison` is true. A
+timeout alone does not open an outage, and same-leader recovery does not count as
+a replacement. Enabling routing clears unfinished shadow comparisons and uses
+the hybrid measurements below; disabling routing establishes fresh baselines.
+
 ### Hybrid routing downtime
 
 `LeaderRoutingCompared` reports `HybridDowntime`, `PatroniDowntime`, and

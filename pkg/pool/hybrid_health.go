@@ -65,6 +65,7 @@ type hybridRoutingDecision struct {
 	hasCachedAge   bool
 
 	routingComparison *LeaderRoutingComparison
+	leaderDetection   *LeaderDetectionComparison
 
 	// Per-evaluation events, discarded after reporting; this is not retained history.
 	routingBanChanges []SQLRoutingBanChange
@@ -111,6 +112,8 @@ type hybridHealthPolicy struct {
 
 	routingTiming            leaderTiming[routingTimingData]
 	routingDowntimeStartedAt time.Time
+	shadowTiming             leaderTiming[time.Time]
+	shadowDowntimeStartedAt  time.Time
 	routingBannedIPs         sqlRoutingBanlist
 	// The source of the last worker publication, including empty/ambiguous routes.
 	publishedRoutingResult string
@@ -144,6 +147,8 @@ func (p *hybridHealthPolicy) setRoutingEnabled(enabled bool) {
 		// baselines so the next observations establish a fresh pair under the new flag state.
 		p.routingTiming = leaderTiming[routingTimingData]{}
 		p.routingDowntimeStartedAt = time.Time{}
+		p.shadowTiming = leaderTiming[time.Time]{}
+		p.shadowDowntimeStartedAt = time.Time{}
 		p.publishedRoutingResult = ""
 		// Leadership history belongs to one uninterrupted routing mode. Keep the
 		// latest Patroni snapshot for fallback, but do not carry retention,
@@ -189,6 +194,8 @@ func (p *hybridHealthPolicy) observePatroni(health map[string]bool, observedAt t
 	if p.routingEnabled {
 		decision.routingComparison = p.recordRoutingLeaderLocked("patroni", health, observedAt, "")
 		p.reconcilePatroniRoutingLocked(&decision, previousLeader, previousUnique, observedAt)
+	} else {
+		decision.leaderDetection = p.observeShadowLeaderLocked(referenceLeaderSource, health, observedAt)
 	}
 	return decision
 }
@@ -316,6 +323,14 @@ func (p *hybridHealthPolicy) observeSQLRound(
 	routingOutcome := p.routingEligibleOutcomeLocked(outcome)
 	fallbackReason, timeoutType := sqlHealthFallback(routingOutcome)
 	if !p.routingEnabled {
+		// Shadow timing uses raw SQL evidence, independently of routing bans and exclusions.
+		if reason, _ := sqlHealthFallback(outcome); reason == "" {
+			health := make(map[string]bool, len(outcome.PrimaryIPs))
+			for _, ip := range outcome.PrimaryIPs {
+				health[ip] = true
+			}
+			decision.leaderDetection = p.observeShadowLeaderLocked(candidateLeaderSource, health, fresh.ObservedAt)
+		}
 		return decision
 	}
 

@@ -235,6 +235,8 @@ type SQLHealthWorkerHooks struct {
 	ConclusiveError       func(SQLHealthCheckResult, []string)
 	CachedFallback        func(SQLFallback, []string)
 	LeaderRoutingCompared func(LeaderRoutingComparison, []string)
+	// LeaderDetectionCompared preserves independent SQL/Patroni downtime in shadow mode.
+	LeaderDetectionCompared func(LeaderDetectionComparison, []string)
 	// RoutingBanChanged reports transitions, including during shadow evaluation.
 	RoutingBanChanged func(SQLRoutingBanChange, []string)
 }
@@ -1338,6 +1340,9 @@ func (w *HealthWorker) reportHybridDecision(
 	}
 	if decision.routingComparison != nil && w.sqlHooks.LeaderRoutingCompared != nil {
 		w.sqlHooks.LeaderRoutingCompared(*decision.routingComparison, tags)
+	}
+	if decision.leaderDetection != nil && w.sqlHooks.LeaderDetectionCompared != nil {
+		w.sqlHooks.LeaderDetectionCompared(*decision.leaderDetection, tags)
 	}
 	if w.sqlHooks.RoutingBanChanged != nil {
 		for _, change := range decision.routingBanChanges {
