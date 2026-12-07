@@ -19,31 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIsSQLHealthCheckIndeterminateError(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"success", nil, false},
-		{"refused connection", syscall.ECONNREFUSED, false},
-		{"shutdown", &pgconn.PgError{Code: "57P01"}, false},
-		{"authentication", &pgconn.PgError{Code: "28P01"}, true},
-		{"timeout", context.DeadlineExceeded, true},
-		{"cancellation", context.Canceled, true},
-		{"internal error", &pgconn.PgError{Code: "XX000"}, true},
-		{"unknown error", errors.New("unknown probe error"), true},
-		{"wrapped authentication", fmt.Errorf("acquire: %w", &pgconn.PgError{Code: "28P01"}), true},
-		{"joined conclusive errors", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "57P02"}), false},
-		{"joined refusal and authentication", errors.Join(syscall.ECONNREFUSED, &pgconn.PgError{Code: "28P01"}), true},
-		{"joined shutdown and timeout", errors.Join(&pgconn.PgError{Code: "57P01"}, context.DeadlineExceeded), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, IsSQLHealthCheckIndeterminateError(tc.err))
-		})
-	}
-}
-
 func TestConclusiveSQLUnroutableErrorRequiresEveryJoinedCause(t *testing.T) {
 	shutdown := &pgconn.PgError{Code: "57P01"}
 	password := &pgconn.PgError{Code: "28P01"}
@@ -68,6 +43,69 @@ func TestConclusiveSQLUnroutableErrorRequiresEveryJoinedCause(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, isConclusiveSQLUnroutableError(tc.err)) })
+	}
+}
+
+func TestSQLFallbackReportsOnlyUnresolvedErrors(t *testing.T) {
+	const primary, uncertain, masked = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+	password := &pgconn.PgError{Code: "28P01"}
+	for _, tc := range []struct {
+		name    string
+		results []SQLHealthCheckResult
+		reason  string
+		ips     []string
+	}{
+		{"authentication", []SQLHealthCheckResult{{IP: uncertain, Err: password}}, SQLHealthFallbackIndeterminate, []string{uncertain}},
+		{"timeout", []SQLHealthCheckResult{{IP: uncertain, Err: context.DeadlineExceeded}}, SQLHealthFallbackTimeout, []string{uncertain}},
+		{"successful credential masks error", []SQLHealthCheckResult{{IP: uncertain, Err: password}, {IP: uncertain, InRecovery: true}}, "", nil},
+		{"conclusive error masks uncertainty", []SQLHealthCheckResult{{IP: uncertain, Err: password}, {IP: uncertain, Err: syscall.ECONNREFUSED}}, "", nil},
+		{"exclude resolved IP", []SQLHealthCheckResult{{IP: uncertain, Err: password}, {IP: masked, Err: context.DeadlineExceeded}, {IP: masked, InRecovery: true}}, SQLHealthFallbackIndeterminate, []string{uncertain}},
+		{"mixed unresolved IPs", []SQLHealthCheckResult{{IP: uncertain, Err: password}, {IP: masked, Err: context.DeadlineExceeded}}, SQLHealthFallbackTimeout, []string{uncertain, masked}},
+		{"conflicting roles take precedence", []SQLHealthCheckResult{{IP: primary, InRecovery: true}, {IP: uncertain, Err: password}}, SQLHealthFallbackConflictingRoles, nil},
+		{"multiple primaries take precedence", []SQLHealthCheckResult{{IP: masked}, {IP: uncertain, Err: password}}, SQLHealthFallbackMultiplePrimaries, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results := append([]SQLHealthCheckResult{{IP: primary}}, tc.results...)
+			outcome := aggregateSQLHealthCheckResults(results).Outcome
+			reason, _, failures := sqlHealthFallback(outcome)
+			assert.Equal(t, tc.reason, reason)
+			var ips []string
+			for _, result := range failures {
+				require.Error(t, result.Err)
+				ips = append(ips, result.IP)
+			}
+			assert.Equal(t, tc.ips, ips)
+		})
+	}
+}
+
+func TestCachedFallbackErrorsExcludeBannedIPsAndShadowDecisions(t *testing.T) {
+	const primary, banned, uncertain = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routing=%t", enabled), func(t *testing.T) {
+			at := time.Now()
+			policy := newHybridHealthPolicy(enabled)
+			policy.observePatroni(map[string]bool{primary: true}, at)
+			policy.routingBannedIPs = sqlRoutingBanlist{banned: at}
+			outcome := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{
+				{IP: primary}, {IP: banned, Err: context.DeadlineExceeded},
+				{IP: uncertain, Stage: SQLHealthCheckAcquireStage, Err: &pgconn.PgError{Code: "28P01"}},
+			}).Outcome
+			decision := policy.observeSQL([]string{primary, banned, uncertain}, outcome, at.Add(time.Second))
+			var reported []SQLFallback
+			worker := &HealthWorker{sqlHooks: SQLHealthWorkerHooks{
+				CachedFallback: func(fallback SQLFallback, _ []string) { reported = append(reported, fallback) },
+			}}
+			worker.reportHybridDecision(&PoolHealth{}, decision, true)
+			if !enabled {
+				assert.Empty(t, reported)
+				return
+			}
+			require.Len(t, reported, 1)
+			require.Len(t, reported[0].IndeterminateErrors, 1)
+			assert.Equal(t, uncertain, reported[0].IndeterminateErrors[0].IP)
+			assert.Equal(t, SQLHealthCheckAcquireStage, reported[0].IndeterminateErrors[0].Stage)
+		})
 	}
 }
 
@@ -136,6 +174,9 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 			if tc.fallback != "" {
 				require.Len(t, fallbacks, 1)
 				assert.Equal(t, tc.fallback, fallbacks[0].Reason)
+				require.Len(t, fallbacks[0].IndeterminateErrors, 1)
+				assert.Equal(t, uncertainIP, fallbacks[0].IndeterminateErrors[0].IP)
+				assert.Same(t, err, fallbacks[0].IndeterminateErrors[0].Err)
 				assert.Empty(t, conclusiveErrors)
 			} else {
 				assert.Empty(t, fallbacks)
