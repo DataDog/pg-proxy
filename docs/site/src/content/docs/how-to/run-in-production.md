@@ -160,7 +160,7 @@ To restart without downtime, run at least two instances behind a TCP load balanc
 
 Clients must reconnect when a connection closes. Most driver pools do this automatically. A closed connection does not tell the client whether an in-flight write committed, so retry writes only when they are safe to repeat. See [Graceful shutdown](../explanation/graceful-shutdown.md).
 
-**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example `pg_cancel_backend` or a driver's query timeout.
+**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example a driver's cancel call or query timeout. SQL functions such as `pg_cancel_backend` are a different mechanism: they signal a PostgreSQL backend by its PID, and the PID a client receives from the proxy identifies its proxy session, not a backend.
 
 ## 8. Check compatibility before go-live
 
