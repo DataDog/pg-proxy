@@ -318,6 +318,9 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 			for range w.absenceThreshold {
 				require.Contains(t, health.refreshSQLResolved(false, []string{a, c}, w.absenceThreshold), b)
 			}
+			health.sqlHealthState.mu.Lock()
+			health.sqlHealthState.lookupAbsences[a] = w.absenceThreshold - 1
+			health.sqlHealthState.mu.Unlock()
 			target := health.sqlTargetValues()[0]
 			ips := []string{a, b, c}
 			retained := map[string]struct{}{a: {}, b: {}, c: {}}
@@ -332,8 +335,10 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 			}
 			completeRecovery := func() {
 				before := health.sqlHealthState.Snapshot()
+				otherMisses := health.sqlHealthState.lookupAbsences[b]
 				w.completeSQLHealthCheckMode(target, 0, now, ips, retained, recovery, sqlRecoveryPoll, []string{a})
 				require.Equal(t, before.Health, health.sqlHealthState.Snapshot().Health)
+				require.Equal(t, otherMisses, health.sqlHealthState.lookupAbsences[b], "unbanning A must not reset B's DNS misses")
 			}
 			if tt.recoveryFirst {
 				completeRecovery()
@@ -343,12 +348,16 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 				completeRecovery()
 			}
 			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a, "recovery must still unban a successful primary or standby")
+			require.Zero(t, health.sqlHealthState.lookupAbsences[a], "an accepted unban restarts the DNS absence window")
 			require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
 			require.Equal(t, now, health.sqlHealthState.writableRetentionTimestamp)
 			require.True(t, health.IsHealthy(b), "recovery must not replace the published route")
 
 			require.Contains(t, health.refreshSQLResolved(false, []string{a, c}, w.absenceThreshold), b, "the routing primary must survive the next DNS miss even at the absence threshold")
 			require.Contains(t, health.sqlRoutingLatest[target].Results, routing.Results[0], "DNS retention must preserve the routing evidence too")
+			health.refreshSQLResolved(false, []string{c}, w.absenceThreshold)
+			completeRecovery()
+			require.Equal(t, 1, health.sqlHealthState.lookupAbsences[a], "repeated success without another unban must not extend DNS retention")
 
 			next := now.Add(time.Second)
 			normal := SQLHealthCheckOutcome{StartedAt: next, Results: []SQLHealthCheckResult{{IP: a}, {IP: b, InRecovery: true}, {IP: c, InRecovery: true}}}
@@ -359,7 +368,7 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 	}
 }
 
-func TestRecoveryUnbanDoesNotRefreshDNSRetention(t *testing.T) {
+func TestRecoveryUnbanAllowsNormalRevalidationDuringDNSAbsence(t *testing.T) {
 	const a, b = "10.0.0.1", "10.0.0.2"
 	w, health, probe, _ := newSQLRecoveryWorker(t, a, b)
 	probe.mu.Lock()
@@ -368,6 +377,9 @@ func TestRecoveryUnbanDoesNotRefreshDNSRetention(t *testing.T) {
 	w.RefreshSQL()
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), b)
 
+	probe.mu.Lock()
+	probe.responses[b] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
+	probe.mu.Unlock()
 	dns := w.prober.(*mockProber)
 	dns.mu.Lock()
 	dns.ipsByHost["db.example.com"] = []string{a}
@@ -376,6 +388,7 @@ func TestRecoveryUnbanDoesNotRefreshDNSRetention(t *testing.T) {
 		w.RefreshSQL()
 		require.Contains(t, health.sqlHealthState.Snapshot().Resolved, b)
 	}
+	require.Equal(t, w.absenceThreshold-2, health.sqlHealthState.lookupAbsences[b], "timeouts must not reset DNS misses")
 	probe.mu.Lock()
 	probe.responses[a] = fakeSQLHealthProbeResponse{inRecovery: true}
 	probe.responses[b] = fakeSQLHealthProbeResponse{}
@@ -383,20 +396,13 @@ func TestRecoveryUnbanDoesNotRefreshDNSRetention(t *testing.T) {
 	w.RefreshSQL()
 	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), b)
 	require.Equal(t, map[string]struct{}{a: {}}, health.sqlHealthState.lastKnownHealthy)
-	require.Equal(t, w.absenceThreshold-1, health.sqlHealthState.lookupAbsences[b])
+	require.Zero(t, health.sqlHealthState.lookupAbsences[b])
 	before := probe.callCount(b)
 
 	w.RefreshSQL()
-	require.Equal(t, before, probe.callCount(b), "recovery does not postpone DNS eviction to guarantee normal revalidation")
-	require.NotContains(t, health.sqlHealthState.Snapshot().Resolved, b)
-	require.False(t, health.IsHealthy(b))
-
-	dns.mu.Lock()
-	dns.ipsByHost["db.example.com"] = []string{a, b}
-	dns.mu.Unlock()
-	w.RefreshSQL()
-	require.Greater(t, probe.callCount(b), before)
-	require.True(t, health.IsHealthy(b), "normal polling can select the primary once DNS rediscovers it")
+	require.Greater(t, probe.callCount(b), before, "normal polling must check the recovered IP while DNS still omits it")
+	require.Contains(t, health.sqlHealthState.Snapshot().Resolved, b)
+	require.True(t, health.IsHealthy(b))
 	require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
 }
 

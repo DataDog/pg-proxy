@@ -855,6 +855,16 @@ func (s *PoolHealth) publishRoutingBanExclusionsLocked(policy *hybridHealthPolic
 	}
 }
 
+// The caller holds sqlComparisonMu so discovery cannot evict the IP between
+// accepting its unban and restarting its DNS absence window.
+func (s *PoolHealth) resetUnbannedSQLDNSMissesLocked(changes []SQLRoutingBanChange) {
+	for _, change := range changes {
+		if !change.Banned && change.Reason == SQLRoutingUnbanReasonConclusiveResult {
+			s.sqlHealthState.resetLookupAbsences(change.IP)
+		}
+	}
+}
+
 func (s *PoolHealth) routingPolicy() (*hybridHealthPolicy, func(context.Context) SQLHealthFeatureFlagEvaluation) {
 	s.routingMu.Lock()
 	defer s.routingMu.Unlock()
@@ -1213,8 +1223,8 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
-		// Recovery must not replace the normal poll's DNS protection. An IP near
-		// DNS eviction may disappear before a normal poll can revalidate it.
+		// Recovery must not replace the normal poll's DNS protection. Successful
+		// unbans restart only that IP's DNS absence window below.
 		if mode != sqlRecoveryPoll {
 			aggregation := aggregateSQLHealthCheckResults(outcome.Results)
 			retainedHealth := make(map[string]bool, len(aggregation.Health))
@@ -1280,6 +1290,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		aggregate := poolHealth.sqlBanOutcomeLocked(snapshot.retainedIPs)
 		if mode == sqlRecoveryPoll {
 			decision = policy.observeSQLRecovery(snapshot.retainedIPs, aggregate, fresh)
+			poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
 			return false
 		}
@@ -1292,6 +1303,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		}
 		routingAggregate := aggregateSQLHealthCheckOutcomes(routingOutcomes).Outcome
 		decision = policy.observeSQLRoundWithRoutingEvidence(snapshot.retainedIPs, aggregate, &routingAggregate, fresh, time.Now())
+		poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 		if !decision.publish && decision.routingResult == SQLRoutingResultPatroniRecovery {
 			// Old SQL evidence cannot replace the recovery route, but shutdown bans
 			// must still remove IPs from the route clients currently read.

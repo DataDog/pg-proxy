@@ -329,13 +329,16 @@ snapshot as a whole, so a timeout replaces an old role rather than reviving it.
 Recovery checks whether an IP can leave the banlist. It updates separate
 per-credential, per-IP ban evidence, including cached shutdowns that still veto
 recovery. It does not create a routing snapshot, replace a routing role, or
-refresh routing timestamps. Recovery also leaves SQL's saved health,
-last-known-healthy DNS protection, and DNS-miss counters unchanged. Only a
-normal poll can grant new primary-based DNS protection. A recovered primary
-already near the DNS absence threshold may be evicted before normal
-revalidation if DNS continues omitting it; recovery then depends on DNS
-rediscovery. An older recovery completion cannot replace newer ban evidence
-or erase shutdown evidence observed while its probe was running.
+refresh routing timestamps. Recovery also leaves SQL's saved health and
+last-known-healthy DNS protection unchanged. A successful unban resets only
+that IP's DNS-miss counter, giving normal polling a fresh absence window to
+revalidate it even if DNS still omits it. This applies to successful primary
+and standby recovery; timeouts, DNS removal, and repeated successes without
+another unban do not reset the counter. Only a normal poll can grant new
+primary-based DNS protection. If revalidation remains delayed through another
+full absence window, the IP can still be evicted. An older recovery completion
+cannot replace newer ban evidence or erase shutdown evidence observed while
+its probe was running.
 
 For example, recovery may find that banned `ip1` is a standby while normal
 routing uses primary `ip2`. If the recovery rules allow unbanning `ip1`, the next
