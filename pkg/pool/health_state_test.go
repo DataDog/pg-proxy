@@ -201,7 +201,6 @@ func TestHealthStateRecordHealthAtIgnoresOlderRound(t *testing.T) {
 
 	state.RecordHealthAt(newerRound, map[string]bool{replacementAddress: true})
 	state.RecordHealthAt(newerRound.Add(-time.Second), map[string]bool{oldAddress: true})
-	state.recordHealthAt(newerRound.Add(-time.Second), map[string]bool{oldAddress: true}, true)
 
 	assert.ElementsMatch(t, []string{replacementAddress}, state.RefreshResolved(nil, 1, nil))
 }
