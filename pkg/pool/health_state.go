@@ -138,14 +138,17 @@ func (s *HealthState) RefreshResolved(
 	return slices.Collect(maps.Keys(s.resolved))
 }
 
-// RecordHealthAt records the latest health snapshot and independently orders healthy retention
-// candidates. A newer failed credential check must not prevent an older successful check from
-// advancing lastKnownHealthy, while a newer successful check still supersedes an older success.
+// RecordHealthAt records health and combines same-round DNS protection. A newer
+// healthy round replaces protection; an all-unhealthy round preserves it.
 func (s *HealthState) RecordHealthAt(round time.Time, health map[string]bool) {
+	s.recordHealthAt(round, health, false)
+}
+
+func (s *HealthState) recordHealthAt(round time.Time, health map[string]bool, recovery bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !round.Before(s.healthSnapshotTimestamp) {
+	if !recovery && !round.Before(s.healthSnapshotTimestamp) {
 		s.healthSnapshotTimestamp = round
 		s.health = maps.Clone(health)
 	}
@@ -154,8 +157,14 @@ func (s *HealthState) RecordHealthAt(round time.Time, health map[string]bool) {
 	if len(healthyNow) == 0 || round.Before(s.writableRetentionTimestamp) {
 		return
 	}
+	// Recovery cannot remove a routing primary's protection, and either half
+	// may finish first. Only a newer normal round can replace the protected set.
+	if recovery || round.Equal(s.writableRetentionTimestamp) {
+		maps.Copy(s.lastKnownHealthy, healthyNow)
+	} else {
+		s.lastKnownHealthy = healthyNow
+	}
 	s.writableRetentionTimestamp = round
-	s.lastKnownHealthy = healthyNow
 	for ip := range healthyNow {
 		s.resolved[ip] = struct{}{}
 	}

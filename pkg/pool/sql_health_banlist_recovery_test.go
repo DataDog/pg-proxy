@@ -296,12 +296,17 @@ func TestBusyRecoveryDoesNotPublishInvalidatedAvailability(t *testing.T) {
 
 func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 	const a, b, c = "10.0.0.1", "10.0.0.2", "10.0.0.3"
-	for _, standby := range []bool{false, true} {
-		name := "primary"
-		if standby {
-			name = "standby"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		standby       bool
+		recoveryFirst bool
+	}{
+		{name: "primary routing first"},
+		{name: "primary recovery first", recoveryFirst: true},
+		{name: "standby routing first", standby: true},
+		{name: "standby recovery first", standby: true, recoveryFirst: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)
 			probe.mu.Lock()
 			probe.responses[a] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
@@ -318,15 +323,30 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 			retained := map[string]struct{}{a: {}, b: {}, c: {}}
 			now := time.Now()
 			routing := SQLHealthCheckOutcome{StartedAt: now, Results: []SQLHealthCheckResult{{IP: b}, {IP: c, InRecovery: true}}}
-			w.completeSQLHealthCheckMode(target, 0, now, ips, retained, routing, sqlRoutingPoll, []string{a})
-			before := health.sqlHealthState.Snapshot()
 			require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
 
-			recovery := SQLHealthCheckOutcome{StartedAt: now, Results: []SQLHealthCheckResult{{IP: a, InRecovery: standby, StartedAt: now, CompletedAt: now}}}
-			w.completeSQLHealthCheckMode(target, 0, now, ips, retained, recovery, sqlRecoveryPoll, []string{a})
+			recovery := SQLHealthCheckOutcome{StartedAt: now, Results: []SQLHealthCheckResult{{IP: a, InRecovery: tt.standby, StartedAt: now, CompletedAt: now}}}
+			completeRouting := func() {
+				w.completeSQLHealthCheckMode(target, 0, now, ips, retained, routing, sqlRoutingPoll, []string{a})
+			}
+			completeRecovery := func() {
+				before := health.sqlHealthState.Snapshot()
+				w.completeSQLHealthCheckMode(target, 0, now, ips, retained, recovery, sqlRecoveryPoll, []string{a})
+				require.Equal(t, before.Health, health.sqlHealthState.Snapshot().Health)
+			}
+			if tt.recoveryFirst {
+				completeRecovery()
+				completeRouting()
+			} else {
+				completeRouting()
+				completeRecovery()
+			}
 			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a, "recovery must still unban a successful primary or standby")
-			require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
-			require.Equal(t, before.Health, health.sqlHealthState.Snapshot().Health)
+			protected := map[string]struct{}{b: {}}
+			if !tt.standby {
+				protected[a] = struct{}{}
+			}
+			require.Equal(t, protected, health.sqlHealthState.lastKnownHealthy)
 			require.Equal(t, now, health.sqlHealthState.writableRetentionTimestamp)
 			require.True(t, health.IsHealthy(b), "recovery must not replace the published route")
 
@@ -337,8 +357,41 @@ func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
 			normal := SQLHealthCheckOutcome{StartedAt: next, Results: []SQLHealthCheckResult{{IP: a}, {IP: b, InRecovery: true}, {IP: c, InRecovery: true}}}
 			w.completeSQLHealthCheck(target, 0, next, ips, retained, normal)
 			require.Equal(t, map[string]struct{}{a: {}}, health.sqlHealthState.lastKnownHealthy, "a normal poll may protect the recovered IP when it reports primary")
+			require.NotContains(t, health.refreshSQLResolved(false, []string{a, c}, w.absenceThreshold), b, "the replaced primary can be evicted after losing protection")
 		})
 	}
+}
+
+func TestRecoveredPrimarySurvivesDNSUntilNormalPoll(t *testing.T) {
+	const a, b = "10.0.0.1", "10.0.0.2"
+	w, health, probe, _ := newSQLRecoveryWorker(t, a, b)
+	probe.mu.Lock()
+	probe.responses[b] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
+	probe.mu.Unlock()
+	w.RefreshSQL()
+	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), b)
+
+	dns := w.prober.(*mockProber)
+	dns.mu.Lock()
+	dns.ipsByHost["db.example.com"] = []string{a}
+	dns.mu.Unlock()
+	for range w.absenceThreshold - 2 {
+		w.RefreshSQL()
+		require.Contains(t, health.sqlHealthState.Snapshot().Resolved, b)
+	}
+	probe.mu.Lock()
+	probe.responses[a] = fakeSQLHealthProbeResponse{inRecovery: true}
+	probe.responses[b] = fakeSQLHealthProbeResponse{}
+	probe.mu.Unlock()
+	w.RefreshSQL()
+	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), b)
+	require.Equal(t, map[string]struct{}{a: {}, b: {}}, health.sqlHealthState.lastKnownHealthy)
+	before := probe.callCount(b)
+
+	w.RefreshSQL()
+	require.Greater(t, probe.callCount(b), before, "normal polling must revalidate the recovered primary before DNS eviction")
+	require.True(t, health.IsHealthy(b))
+	require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
 }
 
 func TestLateRecoveryCannotChangeDisabledTarget(t *testing.T) {

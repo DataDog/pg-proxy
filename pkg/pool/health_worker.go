@@ -1213,17 +1213,14 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
-		// Recovery changes ban eligibility; only normal polls can replace DNS retention protection.
-		if mode != sqlRecoveryPoll {
-			aggregation := aggregateSQLHealthCheckResults(outcome.Results)
-			retainedHealth := make(map[string]bool, len(aggregation.Health))
-			for ip, healthy := range aggregation.Health {
-				if _, resolved := resolvedSet[ip]; resolved {
-					retainedHealth[ip] = healthy
-				}
+		aggregation := aggregateSQLHealthCheckResults(outcome.Results)
+		retainedHealth := make(map[string]bool, len(aggregation.Health))
+		for ip, healthy := range aggregation.Health {
+			if _, resolved := resolvedSet[ip]; resolved {
+				retainedHealth[ip] = healthy
 			}
-			poolHealth.sqlHealthState.RecordHealthAt(scheduledAt, retainedHealth)
 		}
+		poolHealth.sqlHealthState.recordHealthAt(scheduledAt, retainedHealth, mode == sqlRecoveryPoll)
 		// A delayed success can restore an IP evicted by DNS while the probe was running.
 		// Capture membership and roles only after that retention update.
 		if mode == sqlCompletePoll {
