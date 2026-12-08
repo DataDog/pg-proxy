@@ -329,8 +329,11 @@ snapshot as a whole, so a timeout replaces an old role rather than reviving it.
 Recovery answers only whether an IP can leave the banlist. It updates separate
 per-credential, per-IP ban evidence, including cached shutdowns that still veto
 recovery. It does not create a routing snapshot, replace a routing role, or
-refresh routing timestamps. An older recovery completion cannot replace newer
-ban evidence or erase shutdown evidence observed while its probe was running.
+refresh routing timestamps. Recovery also leaves SQL's saved health and
+last-known-healthy DNS protection unchanged, even when it reports a primary.
+After unbanning, a normal routing poll must check the IP before it can gain
+new primary-based DNS protection. An older recovery completion cannot replace
+newer ban evidence or erase shutdown evidence observed while its probe was running.
 
 For example, recovery may find that banned `ip1` is a standby while normal
 routing uses primary `ip2`. If the recovery rules allow unbanning `ip1`, the next

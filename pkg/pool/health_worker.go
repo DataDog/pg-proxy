@@ -1213,24 +1213,17 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
-		// Preserve independent SQL retention updates, but reject late disabled/retired polls
-		// before they can mutate retention or hybrid state.
-		aggregation := aggregateSQLHealthCheckResults(outcome.Results)
-		retainedHealth := make(map[string]bool, len(aggregation.Health))
-		for ip, healthy := range aggregation.Health {
-			if _, resolved := resolvedSet[ip]; resolved {
-				retainedHealth[ip] = healthy
+		// Recovery changes ban eligibility; only normal polls can replace DNS retention protection.
+		if mode != sqlRecoveryPoll {
+			aggregation := aggregateSQLHealthCheckResults(outcome.Results)
+			retainedHealth := make(map[string]bool, len(aggregation.Health))
+			for ip, healthy := range aggregation.Health {
+				if _, resolved := resolvedSet[ip]; resolved {
+					retainedHealth[ip] = healthy
+				}
 			}
+			poolHealth.sqlHealthState.RecordHealthAt(scheduledAt, retainedHealth)
 		}
-		// Unlikely retention edge: the old leader rejoins as an async standby on its
-		// still-banned IP, then is promoted again while a split poll is outstanding.
-		// If both halves report a primary for the same scheduledAt, a late recovery
-		// completion can replace lastKnownHealthy and drop the routing primary's
-		// retention protection. A following normal poll can repair it, but sustained
-		// DNS absence may evict that IP first once the absence threshold is reached.
-		// Short probe timeouts and intervening newer healthy polls limit this window;
-		// the one-second scheduling interval itself is not a poll deadline.
-		poolHealth.sqlHealthState.RecordHealthAt(scheduledAt, retainedHealth)
 		// A delayed success can restore an IP evicted by DNS while the probe was running.
 		// Capture membership and roles only after that retention update.
 		if mode == sqlCompletePoll {

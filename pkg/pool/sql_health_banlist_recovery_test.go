@@ -294,6 +294,53 @@ func TestBusyRecoveryDoesNotPublishInvalidatedAvailability(t *testing.T) {
 	}
 }
 
+func TestRecoveryPreservesRoutingDNSRetention(t *testing.T) {
+	const a, b, c = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+	for _, standby := range []bool{false, true} {
+		name := "primary"
+		if standby {
+			name = "standby"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)
+			probe.mu.Lock()
+			probe.responses[a] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
+			probe.responses[b] = fakeSQLHealthProbeResponse{}
+			probe.mu.Unlock()
+			w.RefreshSQL()
+			require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
+
+			for range w.absenceThreshold {
+				require.Contains(t, health.refreshSQLResolved(false, []string{a, c}, w.absenceThreshold), b)
+			}
+			target := health.sqlTargetValues()[0]
+			ips := []string{a, b, c}
+			retained := map[string]struct{}{a: {}, b: {}, c: {}}
+			now := time.Now()
+			routing := SQLHealthCheckOutcome{StartedAt: now, Results: []SQLHealthCheckResult{{IP: b}, {IP: c, InRecovery: true}}}
+			w.completeSQLHealthCheckMode(target, 0, now, ips, retained, routing, sqlRoutingPoll, []string{a})
+			before := health.sqlHealthState.Snapshot()
+			require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
+
+			recovery := SQLHealthCheckOutcome{StartedAt: now, Results: []SQLHealthCheckResult{{IP: a, InRecovery: standby, StartedAt: now, CompletedAt: now}}}
+			w.completeSQLHealthCheckMode(target, 0, now, ips, retained, recovery, sqlRecoveryPoll, []string{a})
+			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a, "recovery must still unban a successful primary or standby")
+			require.Equal(t, map[string]struct{}{b: {}}, health.sqlHealthState.lastKnownHealthy)
+			require.Equal(t, before.Health, health.sqlHealthState.Snapshot().Health)
+			require.Equal(t, now, health.sqlHealthState.writableRetentionTimestamp)
+			require.True(t, health.IsHealthy(b), "recovery must not replace the published route")
+
+			require.Contains(t, health.refreshSQLResolved(false, []string{a, c}, w.absenceThreshold), b, "the routing primary must survive the next DNS miss even at the absence threshold")
+			require.Contains(t, health.sqlRoutingLatest[target].Results, routing.Results[0], "DNS retention must preserve the routing evidence too")
+
+			next := now.Add(time.Second)
+			normal := SQLHealthCheckOutcome{StartedAt: next, Results: []SQLHealthCheckResult{{IP: a}, {IP: b, InRecovery: true}, {IP: c, InRecovery: true}}}
+			w.completeSQLHealthCheck(target, 0, next, ips, retained, normal)
+			require.Equal(t, map[string]struct{}{a: {}}, health.sqlHealthState.lastKnownHealthy, "a normal poll may protect the recovered IP when it reports primary")
+		})
+	}
+}
+
 func TestLateRecoveryCannotChangeDisabledTarget(t *testing.T) {
 	const ip = "10.0.0.1"
 	health := newTestPoolHealth(ip)
