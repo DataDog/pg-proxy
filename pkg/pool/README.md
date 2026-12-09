@@ -320,6 +320,12 @@ primary, subscribers receive a missed SQL availability observation for this tick
 This prevents an earlier writable result from remaining current. A primary found
 on this tick still reports writable immediately. This availability update does
 not create a complete raw comparison or count as a missed scheduling tick.
+Availability waits for the probe results it needs, but not for routing flag
+evaluation or routing/comparison callbacks. The complete poll publishes no
+second availability observation after an early writable result. Disabled checks
+publish their disabled observation without reserving a routing poll or waiting
+for recovery. Probe pools are released when the checker is idle; a busy checker
+is retried on the next disabled tick so cleanup cannot block new routing probes.
 
 Each credential's routing snapshot captures the banned IPs it skipped. Another
 credential unbanning an IP does not fill that gap: a new normal routing poll
@@ -329,6 +335,9 @@ Successful unbanning also records a per-IP routing boundary. Normal results
 from every credential must start after that boundary to supply routing evidence
 again. Older results do not satisfy coverage, including a poll that started
 before the ban and finished after recovery. DNS eviction removes the boundary.
+Cached credential snapshots containing only currently banned IPs do not
+contribute a timestamp to routing freshness. Evidence for an eligible IP still
+keeps its original start time, including a timeout or unknown role.
 The boundary stays in the same entry after unbanning; only active entries count
 as bans. It also filters incoming health and ban evidence, including shutdown
 errors, so an old poll cannot re-ban an IP after recovery. A later timeout does

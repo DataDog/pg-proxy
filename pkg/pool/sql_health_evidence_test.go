@@ -312,6 +312,47 @@ func TestSQLRoutingOutcomeRequiresPostUnbanEvidence(t *testing.T) {
 	}
 }
 
+func TestRoutingFreshnessIgnoresBannedOnlyCredentials(t *testing.T) {
+	for _, eligible := range []bool{false, true} {
+		name := "banned_only"
+		if eligible {
+			name = "eligible_timeout_still_limits_freshness"
+		}
+		t.Run(name, func(t *testing.T) {
+			const formerLeader, replacement = "192.0.2.1", "192.0.2.2"
+			ips := []string{formerLeader, replacement}
+			now := time.Now()
+			health := newTestPoolHealth(ips...)
+			health.sqlHealthState = NewHealthState()
+			health.sqlHealthState.Track(ips)
+			health.hybridPolicy = newHybridHealthPolicy(true)
+			health.hybridPolicy.patroniRecoveryActive = true
+			health.hybridPolicy.patroniRecoveryAt = now.Add(-2 * time.Second)
+			health.hybridPolicy.routingBannedIPs[formerLeader] = sqlRoutingBan{bannedAt: now.Add(-time.Second)}
+			health.state.ReplaceRoutingSnapshot(map[string]bool{formerLeader: false, replacement: false}, ips)
+			cached, fresh := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
+			oldAt := now.Add(-3 * time.Second)
+			oldIP := formerLeader
+			skippedIP := replacement
+			if eligible {
+				oldIP = replacement
+				skippedIP = formerLeader
+			}
+			health.sqlRoutingLatest = map[*sqlHealthTarget]SQLHealthResultsSnapshot{cached: {
+				StartedAt: oldAt, ScheduledAt: oldAt, ObservedAt: oldAt.Add(time.Millisecond), CandidateIPs: ips,
+				BannedIPs: []string{skippedIP}, Results: []SQLHealthCheckResult{{IP: oldIP, StartedAt: oldAt, CompletedAt: oldAt.Add(time.Millisecond), Err: context.DeadlineExceeded}},
+			}}
+			w := newTestWorker(nil)
+			w.completeSQLHealthCheckMode(fresh, 0, now, ips, map[string]struct{}{formerLeader: {}, replacement: {}}, SQLHealthCheckOutcome{
+				StartedAt: now, Results: []SQLHealthCheckResult{{IP: replacement, StartedAt: now, CompletedAt: now}},
+			}, sqlRoutingPoll, []string{formerLeader})
+			require.Equal(t, !eligible, health.IsHealthy(replacement))
+			require.False(t, health.IsHealthy(formerLeader))
+			require.Contains(t, health.sqlRoutingLatest, cached, "routing filtering must preserve the credential snapshot")
+		})
+	}
+}
+
 func TestRecoveryKeepsOtherCredentialsShutdownEvidence(t *testing.T) {
 	const a, b = "10.0.0.1", "10.0.0.2"
 	ips := []string{a, b}
