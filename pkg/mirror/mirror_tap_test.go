@@ -178,6 +178,21 @@ func TestTap_MirrorParseEnqueuesWithParseReply(t *testing.T) {
 	assert.IsType(t, &pgproto3.Parse{}, it.msg)
 }
 
+// TestTap_SkipsProxyErrorMessage: the Parse the session sends only so that
+// the source fails reaches the source, but not the shadow.
+func TestTap_SkipsProxyErrorMessage(t *testing.T) {
+	q := newMirrorQueue(queueCapRoomy, nil)
+	tap, source := newTestTap(q)
+
+	msg := &pgproto3.Parse{Name: "pg_proxy_local_error", Query: "SELECT 1 UNION ALL SELECT 1, 2"}
+	tap.Send(msg, query.ProxyErrorReply)
+	require.NoError(t, tap.Flush())
+	require.NoError(t, tap.Release())
+
+	assert.Equal(t, []pgproto3.FrontendMessage{msg}, source.sent)
+	assert.Empty(t, queuedTypes(q))
+}
+
 // TestTap_UsesSessionMarksWhateverTheSource: the shadow's release reads the
 // marks, so a mirroring checkout needs them even when the source does not.
 func TestTap_UsesSessionMarksWhateverTheSource(t *testing.T) {
