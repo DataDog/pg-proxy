@@ -8,6 +8,7 @@ package resizable
 import (
 	"container/list"
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -223,24 +224,18 @@ func (g *resizableGate) close() {
 // pgconn joins per-address failures. A capacity miss must not mask another
 // address's dial, TLS, or authentication error.
 func onlyVirtualLimit(err error) bool {
-	for err != nil {
-		if err == errVirtualConnectionLimit {
-			return true
-		}
-		switch e := err.(type) {
-		case interface{ Unwrap() []error }:
-			causes := e.Unwrap()
-			for _, cause := range causes {
-				if !onlyVirtualLimit(cause) {
-					return false
-				}
-			}
-			return len(causes) > 0
-		case interface{ Unwrap() error }:
-			err = e.Unwrap()
-		default:
-			return false
-		}
+	if err == nil {
+		return false
 	}
-	return false
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyVirtualLimit(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	return errors.Is(err, errVirtualConnectionLimit)
 }
