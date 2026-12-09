@@ -22,6 +22,11 @@ const (
 	// ProxyCloseReply expects the CloseComplete for a Close the proxy sent on its
 	// own. It is not forwarded to the client.
 	ProxyCloseReply
+	// ProxyErrorReply expects the ErrorResponse for a message the proxy sent so
+	// that Postgres fails, as it would have for a client message the proxy
+	// rejected itself: Postgres then skips the rest of the pipeline and aborts the
+	// transaction. The session forwards its own error in place of this one.
+	ProxyErrorReply
 )
 
 func (e ReplyExpectation) String() string {
@@ -44,6 +49,8 @@ func (e ReplyExpectation) String() string {
 		return "SyncReply"
 	case ProxyCloseReply:
 		return "ProxyCloseReply"
+	case ProxyErrorReply:
+		return "ProxyErrorReply"
 	default:
 		return "UnknownExpectation"
 	}

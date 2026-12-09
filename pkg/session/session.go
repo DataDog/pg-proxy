@@ -180,6 +180,11 @@ type Session struct {
 	unnamedGen         uint64
 	unnamedPendingGens []uint64
 
+	// postgresErrorReplacement is the error the client gets in place of the one
+	// Postgres returns for the failing message an action sent; see
+	// ClientMessageAction.ReplacePostgresError. It is set only during that flush.
+	postgresErrorReplacement *pgproto3.ErrorResponse
+
 	// reportMu orders remaps and their hook reports. Remap* callers hold it to queue
 	// and report; the session goroutine holds it to apply and report, and is the only
 	// writer of backend and readStates. Other goroutines read those under it.
@@ -1162,6 +1167,8 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 	if action.FlushPostgres {
 		s.obsVals.traceState.FinishTrace()
 		pgDiscardedUntilSync, err := s.flushPostgres()
+		// An earlier error may have made Postgres skip the failing message.
+		s.postgresErrorReplacement = nil
 		if err != nil {
 			return err // should be well-annotated by flushPostgres()
 		}
@@ -1313,6 +1320,11 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 		}
 	}
 	s.link.Send(action.ProxyMsgToPg, action.AddReplyExpectation)
+	if action.ReplacePostgresError != nil {
+		// Postgres buffers its reply until a Flush or Sync.
+		s.link.Send(&pgproto3.Flush{}, query.NoReply)
+		s.postgresErrorReplacement = action.ReplacePostgresError
+	}
 
 	if s.dynamicRoutingEnabled && !action.HandleReadQuery {
 		s.lastWrite = time.Now()
@@ -1585,6 +1597,9 @@ func (s *Session) flushPostgres() (bool, error) {
 			}
 			return discardedUntilSync, fmt.Errorf("error receiving message from linked postgres conn: %w", err)
 		}
+		if expectation == query.ProxyErrorReply {
+			msg = s.replacePostgresError(msg)
+		}
 		if s.hooks.BackendMessage != nil {
 			s.hooks.BackendMessage(msg)
 		}
@@ -1692,6 +1707,24 @@ func (s *Session) flushPostgres() (bool, error) {
 	}
 
 	return discardedUntilSync, nil
+}
+
+// replacePostgresError returns the error the client gets for msg, the reply to
+// the failing message an action sent: the action's error in place of the syntax
+// error the message was built to cause. Any other reply, such as 25P02 in an
+// aborted transaction, is what Postgres would have returned for the client's
+// own message, so it is forwarded unchanged.
+func (s *Session) replacePostgresError(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
+	errResp, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok {
+		return msg // a NoticeResponse, say, can arrive first
+	}
+	replacement := s.postgresErrorReplacement
+	s.postgresErrorReplacement = nil
+	if replacement != nil && errResp.Code == pgErrSyntaxError {
+		return replacement
+	}
+	return msg
 }
 
 // RemapBackend queues a backend for the next message boundary; the last call wins.

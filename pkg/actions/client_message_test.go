@@ -74,6 +74,31 @@ func TestDecideClientMessageActionRewritesNamedPreparedStatement(t *testing.T) {
 	}
 }
 
+// A duplicate Parse with no link held has no transaction or pipeline to fail,
+// so the proxy answers it. With a link held, Postgres must fail too.
+func TestDecideClientMessageActionDuplicateParse(t *testing.T) {
+	for _, hasLink := range []bool{false, true} {
+		stmts := prepared.CreateProxyPreparedStmtsState(nil)
+		existing := CreateProxyPreparedStmt("dup", "SELECT 1", nil, false)
+		if err := stmts.AddConfirmedNamedStmt(existing); err != nil {
+			t.Fatal(err)
+		}
+		state := State{HasLink: hasLink, PreparedStatements: stmts}
+		action, err := DecideClientMessageAction(&pgproto3.Parse{Name: "dup", Query: "SELECT 2"}, state, Hooks{
+			ErrorActionCreated: func(*pgproto3.ErrorResponse, error) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := BuildPreparedStatementAlreadyExistsErrorResponse("dup")
+		want := NewFlushErrorAction(response)
+		if hasLink {
+			want = NewPostgresErrorAction(response)
+		}
+		assert.Equal(t, want, action, "hasLink=%v", hasLink)
+	}
+}
+
 func TestDecideClientMessageActionReportsPortableHooks(t *testing.T) {
 	var observedMessage pgproto3.FrontendMessage
 	var observedSQL string
