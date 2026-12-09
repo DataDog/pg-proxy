@@ -26,6 +26,15 @@ func (p *hybridHealthPolicy) routingBanSnapshot() map[string]time.Time {
 	if !p.routingEnabled {
 		return nil
 	}
+	return p.routingBannedIPs.bannedSnapshot()
+}
+
+func (p *hybridHealthPolicy) routingBanStateSnapshot() sqlRoutingBanlist {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.routingEnabled {
+		return nil
+	}
 	return maps.Clone(p.routingBannedIPs)
 }
 
@@ -36,7 +45,7 @@ func (p *hybridHealthPolicy) observeSQLRecovery(ips []string, outcome SQLHealthC
 	defer p.mu.Unlock()
 	decision := hybridRoutingDecision{routingEnabled: p.routingEnabled, routingResult: p.publishedRoutingResult}
 	decision.routingBanChanges = p.routingBannedIPs.update(ips, outcome, fresh)
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	return decision
 }
 
@@ -46,6 +55,29 @@ type sqlBanEvidence struct {
 	result      SQLHealthCheckResult
 	scheduledAt time.Time
 	observedAt  time.Time
+}
+
+// Apply the recovery boundary to all incoming evidence, including shutdowns,
+// so late results cannot re-ban an IP even after a timeout replaces its success.
+func (s *PoolHealth) filterOldSQLResultsLocked(target *sqlHealthTarget, outcome SQLHealthCheckOutcome) SQLHealthCheckOutcome {
+	var bans sqlRoutingBanlist
+	if policy, _ := s.routingPolicy(); policy != nil {
+		bans = policy.routingBanStateSnapshot()
+	}
+	outcome.Results = slices.DeleteFunc(slices.Clone(outcome.Results), func(result SQLHealthCheckResult) bool {
+		startedAt := result.StartedAt
+		if startedAt.IsZero() {
+			startedAt = outcome.StartedAt
+		}
+		if unbannedAt := bans[result.IP].unbannedAt; !unbannedAt.IsZero() && !startedAt.After(unbannedAt) {
+			return true
+		}
+		previous := s.sqlBanLatest[target][result.IP].result
+		return isPostgresShutdownError(result.Err) && previous.Err == nil &&
+			result.hasProbeInterval() && previous.hasProbeInterval() &&
+			previous.StartedAt.After(result.CompletedAt)
+	})
+	return outcome
 }
 
 // recordSQLPollEvidenceLocked records ban evidence from either kind of probe,
@@ -68,8 +100,6 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 	}
 	for _, result := range results {
 		previous, exists := s.sqlBanLatest[target][result.IP]
-		// Prefer shutdown evidence even if a rare late completion overwrites newer success;
-		// a later qualifying recovery result can clear the ban.
 		if exists && !isPostgresShutdownError(result.Err) {
 			// An older recovery completion cannot replace a newer poll or
 			// erase shutdown evidence observed while that recovery was running.
@@ -117,9 +147,9 @@ func (s *PoolHealth) sqlBanOutcomeLocked(retained []string) SQLHealthCheckOutcom
 	return aggregateSQLHealthCheckResults(results).Outcome
 }
 
-// routingOutcome includes only this credential's normal routing poll. IPs it
-// skipped while banned remain excluded even if another credential unbans them.
-func (s SQLHealthResultsSnapshot) routingOutcome(retained []string) SQLHealthCheckOutcome {
+// Captured bans and recovery boundaries prevent an unban from reviving old roles.
+// Only normal probes can provide post-recovery routing coverage.
+func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRoutingBanlist) SQLHealthCheckOutcome {
 	outcome := SQLHealthCheckOutcome{StartedAt: s.StartedAt}
 	for _, result := range s.Results {
 		if !slices.Contains(retained, result.IP) || slices.Contains(s.BannedIPs, result.IP) {
@@ -127,6 +157,9 @@ func (s SQLHealthResultsSnapshot) routingOutcome(retained []string) SQLHealthChe
 		}
 		if result.StartedAt.IsZero() {
 			result.StartedAt = s.StartedAt
+		}
+		if unbannedAt := bans[result.IP].unbannedAt; !unbannedAt.IsZero() && !result.StartedAt.After(unbannedAt) {
+			continue
 		}
 		outcome.Results = append(outcome.Results, result)
 	}

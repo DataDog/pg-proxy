@@ -222,7 +222,7 @@ func (p *hybridHealthPolicy) reconcilePatroniRoutingLocked(
 	observedAt time.Time,
 ) {
 	leader, unique := singleHealthyIP(decision.health)
-	_, bannedLeader := p.routingBannedIPs[leader]
+	bannedLeader := p.routingBannedIPs.isBanned(leader)
 	if unique && !bannedLeader && leader == p.awaitingPatroniLeader && observedAt.After(p.sqlLeaderSelectedAt) {
 		p.awaitingPatroniLeader = ""
 		p.supersededPatroniLeader = ""
@@ -292,7 +292,7 @@ func (p *hybridHealthPolicy) observeSQLShutdowns(candidateIPs []string, fresh SQ
 		fresh.Results = shutdowns
 		decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, SQLHealthCheckOutcome{Results: shutdowns}, fresh)
 	}
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	return decision
 }
 
@@ -322,7 +322,7 @@ func (p *hybridHealthPolicy) observeSQLRoundWithRoutingEvidence(
 		routingResult:  SQLRoutingResultShadow,
 	}
 	decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, outcome, fresh)
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	routingOutcome := p.routingEligibleOutcomeLocked(outcome)
 	if routingEvidence != nil {
 		routingOutcome = p.routingEligibleOutcomeLocked(*routingEvidence)
@@ -414,7 +414,7 @@ func (p *hybridHealthPolicy) sqlPredatesPatroniLeaderLocked(outcome SQLHealthChe
 	}
 	leader, unique := singleHealthyIP(p.patroniHealth)
 	_, superseded := p.supersededSQLLeaders[leader]
-	_, banned := p.routingBannedIPs[leader]
+	banned := p.routingBannedIPs.isBanned(leader)
 	return unique && !banned && leader != p.supersededPatroniLeader && !superseded &&
 		(len(outcome.PrimaryIPs) != 1 || outcome.PrimaryIPs[0] != leader)
 }
@@ -463,7 +463,7 @@ func (p *hybridHealthPolicy) updateSQLLeaderHistoryLocked(
 // result still takes precedence over an allowlisted error for that same IP.
 func (p *hybridHealthPolicy) canRetainSQLLeaderLocked(candidateIPs []string, outcome SQLHealthCheckOutcome, fallbackReason string) bool {
 	leader := p.awaitingPatroniLeader
-	_, banned := p.routingBannedIPs[leader]
+	banned := p.routingBannedIPs.isBanned(leader)
 	if banned || leader == "" || !slices.Contains(candidateIPs, leader) ||
 		fallbackReason == SQLHealthFallbackConflictingRoles || fallbackReason == SQLHealthFallbackMultiplePrimaries ||
 		fallbackReason == SQLHealthFallbackStaleEvidence {
@@ -514,12 +514,12 @@ func (p *hybridHealthPolicy) routingEligibleOutcomeLocked(outcome SQLHealthCheck
 		PrimaryIPs: make([]string, 0, len(outcome.PrimaryIPs)),
 	}
 	for _, result := range outcome.Results {
-		if _, banned := p.routingBannedIPs[result.IP]; !banned {
+		if !p.routingBannedIPs.isBanned(result.IP) {
 			routingOutcome.Results = append(routingOutcome.Results, result)
 		}
 	}
 	for _, ip := range outcome.PrimaryIPs {
-		if _, banned := p.routingBannedIPs[ip]; !banned {
+		if !p.routingBannedIPs.isBanned(ip) {
 			routingOutcome.PrimaryIPs = append(routingOutcome.PrimaryIPs, ip)
 		}
 	}
@@ -527,8 +527,8 @@ func (p *hybridHealthPolicy) routingEligibleOutcomeLocked(outcome SQLHealthCheck
 }
 
 func (p *hybridHealthPolicy) applyRoutingBanlistLocked(health map[string]bool) {
-	for ip := range p.routingBannedIPs {
-		if _, present := health[ip]; present {
+	for ip, entry := range p.routingBannedIPs {
+		if _, present := health[ip]; present && !entry.bannedAt.IsZero() {
 			health[ip] = false
 		}
 	}

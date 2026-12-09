@@ -1439,7 +1439,7 @@ func TestHybridHealthBannedPrimaryDoesNotMakeAgreementStale(t *testing.T) {
 	p.observePatroni(map[string]bool{"A": true}, at)
 	p.observeSQL(ips, SQLHealthCheckOutcome{PrimaryIPs: []string{"A"}}, at)
 	p.observePatroni(map[string]bool{"L": true}, at.Add(2*time.Second))
-	p.routingBannedIPs["X"] = at
+	p.routingBannedIPs["X"] = sqlRoutingBan{bannedAt: at}
 	outcome := SQLHealthCheckOutcome{
 		StartedAt: at.Add(time.Second), PrimaryIPs: []string{"L", "X"},
 		Results: []SQLHealthCheckResult{{IP: "L"}, {IP: "X"}},

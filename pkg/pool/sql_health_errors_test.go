@@ -86,7 +86,7 @@ func TestCachedFallbackErrorsExcludeBannedIPsAndShadowDecisions(t *testing.T) {
 			at := time.Now()
 			policy := newHybridHealthPolicy(enabled)
 			policy.observePatroni(map[string]bool{primary: true}, at)
-			policy.routingBannedIPs = sqlRoutingBanlist{banned: at}
+			policy.routingBannedIPs = sqlRoutingBanlist{banned: {bannedAt: at}}
 			outcome := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{
 				{IP: primary}, {IP: banned, Err: context.DeadlineExceeded},
 				{IP: uncertain, Stage: SQLHealthCheckAcquireStage, Err: &pgconn.PgError{Code: "28P01"}},

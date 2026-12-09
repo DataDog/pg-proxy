@@ -28,10 +28,29 @@ type SQLRoutingBanChange struct {
 	Reason string
 }
 
-// sqlRoutingBanlist stores each retained IP's latest shutdown observation time.
-// The owner must serialize access. Updates return only this call's transitions;
-// they do not choose routes or retain an event history.
-type sqlRoutingBanlist map[string]time.Time
+type sqlRoutingBan struct {
+	bannedAt   time.Time
+	unbannedAt time.Time
+}
+
+// sqlRoutingBanlist keeps active bans and one recovery boundary per retained IP.
+// The owner serializes updates; removed candidates retain no history.
+type sqlRoutingBanlist map[string]sqlRoutingBan
+
+func (b sqlRoutingBanlist) isBanned(ip string) bool { return !b[ip].bannedAt.IsZero() }
+
+func (b sqlRoutingBanlist) bannedSnapshot() map[string]time.Time {
+	var active map[string]time.Time
+	for ip, entry := range b {
+		if !entry.bannedAt.IsZero() {
+			if active == nil {
+				active = make(map[string]time.Time)
+			}
+			active[ip] = entry.bannedAt
+		}
+	}
+	return active
+}
 
 func (b sqlRoutingBanlist) update(
 	candidateIPs []string,
@@ -61,18 +80,22 @@ func (b sqlRoutingBanlist) update(
 	}
 
 	var changes []SQLRoutingBanChange
-	for ip := range b {
+	for ip, entry := range b {
 		if _, retained := candidates[ip]; !retained {
 			delete(b, ip)
-			changes = append(changes, SQLRoutingBanChange{IP: ip, Reason: SQLRoutingUnbanReasonDNSRemoved})
+			if !entry.bannedAt.IsZero() {
+				changes = append(changes, SQLRoutingBanChange{IP: ip, Reason: SQLRoutingUnbanReasonDNSRemoved})
+			}
 		}
 	}
 	for ip := range shutdownResults {
 		if _, retained := candidates[ip]; !retained {
 			continue
 		}
-		if _, alreadyBanned := b[ip]; !alreadyBanned {
-			b[ip] = fresh.ObservedAt
+		entry := b[ip]
+		if entry.bannedAt.IsZero() {
+			entry.bannedAt = fresh.ObservedAt
+			b[ip] = entry
 			changes = append(changes, SQLRoutingBanChange{IP: ip, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown})
 		}
 	}
@@ -80,8 +103,9 @@ func (b sqlRoutingBanlist) update(
 	// transition. Cached shutdown results must not keep moving that boundary on unrelated polls.
 	for _, result := range fresh.Results {
 		if isPostgresShutdownError(result.Err) {
-			if bannedAt, banned := b[result.IP]; banned && fresh.ObservedAt.After(bannedAt) {
-				b[result.IP] = fresh.ObservedAt
+			if entry := b[result.IP]; !entry.bannedAt.IsZero() && fresh.ObservedAt.After(entry.bannedAt) {
+				entry.bannedAt = fresh.ObservedAt
+				b[result.IP] = entry
 			}
 		}
 	}
@@ -92,8 +116,9 @@ func (b sqlRoutingBanlist) update(
 		if _, shuttingDown := shutdownResults[ip]; shuttingDown {
 			continue
 		}
-		if bannedAt, wasBanned := b[ip]; wasBanned && fresh.ScheduledAt.After(bannedAt) {
-			delete(b, ip)
+		if entry := b[ip]; !entry.bannedAt.IsZero() && fresh.ScheduledAt.After(entry.bannedAt) {
+			entry.bannedAt, entry.unbannedAt = time.Time{}, fresh.ObservedAt
+			b[ip] = entry
 			changes = append(changes, SQLRoutingBanChange{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult})
 		}
 	}
