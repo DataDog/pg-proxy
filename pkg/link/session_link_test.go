@@ -271,8 +271,8 @@ func TestReleaseResetSQL(t *testing.T) {
 		role RoleSession
 		want string
 	}{
-		{name: "without role management", want: "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL"},
-		{name: "with role management", role: noopRoleSession{}, want: "RESET ALL"},
+		{name: "without role management", want: testReset},
+		{name: "with role management", role: noopRoleSession{}, want: "RESET ALL; " + testCleanup},
 	}
 
 	for _, test := range tests {

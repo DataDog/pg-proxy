@@ -201,9 +201,10 @@ func (p ResetPolicy) sampleAudit() resetAction {
 // (GUC_NO_RESET_ALL), so without one the query resets identity first: any user
 // may run RESET SESSION AUTHORIZATION, and RESET ROLE restores a
 // connection-time role (ALTER ROLE ... SET role, or a startup option), which
-// releases before the CVE-2024-10978 fix drop. Closing held cursors and
-// discarding sequence state (OSQQUERY-823, -826) would change every mode at
-// once. The slices are shared: callers must not modify them.
+// releases before the CVE-2024-10978 fix drop. Both then clear the session
+// objects in sessionCleanupSQL. Discarding sequence state (OSQQUERY-826) would
+// change every mode at once. The slices are shared: callers must not modify
+// them.
 func resetStatements(roleManaged bool) (statements []string, sql string) {
 	if roleManaged {
 		return roleResetSQL, roleResetQuery
@@ -211,9 +212,25 @@ func resetStatements(roleManaged bool) (statements []string, sql string) {
 	return identityResetSQL, identityResetQuery
 }
 
+// sessionCleanupSQL clears the session objects that outlive a transaction, so
+// the next client of the connection does not inherit them: cursors declared
+// WITH HOLD, LISTEN registrations, whose notifications would reach a client
+// that did not ask for them, session advisory locks, and temporary tables.
+// These are the parts of DISCARD ALL that leave alone the prepared statements
+// and cached plans the proxy keeps for reuse. Each is allowed in a read-only
+// transaction and on a standby, and does little when there is nothing to
+// clear. They run after RESET ALL, so a client's settings, such as
+// search_path or statement_timeout, cannot affect them.
+var sessionCleanupSQL = []string{
+	"CLOSE ALL",
+	"UNLISTEN *",
+	"SELECT pg_catalog.pg_advisory_unlock_all()",
+	"DISCARD TEMP",
+}
+
 var (
-	roleResetSQL       = []string{"RESET ALL"}
-	identityResetSQL   = []string{"RESET SESSION AUTHORIZATION", "RESET ROLE", "RESET ALL"}
+	roleResetSQL       = slices.Concat([]string{"RESET ALL"}, sessionCleanupSQL)
+	identityResetSQL   = slices.Concat([]string{"RESET SESSION AUTHORIZATION", "RESET ROLE", "RESET ALL"}, sessionCleanupSQL)
 	roleResetQuery     = strings.Join(roleResetSQL, "; ")
 	identityResetQuery = strings.Join(identityResetSQL, "; ")
 )

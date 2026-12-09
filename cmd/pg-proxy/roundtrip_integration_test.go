@@ -98,14 +98,19 @@ func TestBackendStatementsPerClientStatement(t *testing.T) {
 
 	// Each statement is its own transaction, so the proxy releases the backend
 	// after each one, and the release runs one reset query. Without role
-	// management, that one simple query holds three statements. A client
-	// statement therefore costs 2 round trips and 4 statements. Update these
-	// counts when the proxy elides or merges the reset.
+	// management, that one simple query holds seven statements: three reset the
+	// identity and settings, and four clear session objects. A client statement
+	// therefore costs 2 round trips and 8 statements. Update these counts when
+	// the proxy elides or merges the reset.
 	require.Equal(t, map[string]int64{
 		"SELECT $1::int":              clientStatements,
 		"RESET SESSION AUTHORIZATION": clientStatements,
 		"RESET ROLE":                  clientStatements,
 		"RESET ALL":                   clientStatements,
+		"CLOSE ALL":                   clientStatements,
+		"UNLISTEN *":                  clientStatements,
+		"SELECT pg_catalog.pg_advisory_unlock_all()": clientStatements,
+		"DISCARD TEMP": clientStatements,
 	}, statements, "Postgres must run each client statement and one reset query per release, and nothing else")
 }
 
