@@ -3336,7 +3336,8 @@ func TestAggregatedSQLDecisionsControlPublishedRouting(t *testing.T) {
 			w.applyPatroniHealth(health, map[string]bool{a: true, b: false}, nil, []string{a, b}, time.Now())
 			now := time.Now()
 			if len(tc.other) > 0 {
-				health.recordSQLComparisonPoll(false, &sqlHealthTarget{poolHealth: health}, 0, now, now, []string{a, b}, SQLHealthCheckOutcome{Results: tc.other})
+				// Seed a normal credential completion, not telemetry-only raw evidence.
+				w.completeSQLHealthCheck(&sqlHealthTarget{poolHealth: health}, 0, now, []string{a, b}, map[string]struct{}{a: {}, b: {}}, SQLHealthCheckOutcome{Results: tc.other})
 			}
 			w.completeSQLHealthCheck(&sqlHealthTarget{poolHealth: health}, 0, now, []string{a, b}, map[string]struct{}{a: {}, b: {}}, SQLHealthCheckOutcome{Results: tc.results})
 			assert.Equal(t, tc.wantSQL, health.sqlRoutingActive)
@@ -3405,6 +3406,9 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 			var published *sqlHealthComparisonSnapshot
 			for _, target := range []*sqlHealthTarget{first, second} {
 				published = s.recordSQLComparisonPoll(trackPotential, target, 0, at, at, candidates, SQLHealthCheckOutcome{Results: results})
+				s.sqlComparisonMu.Lock()
+				s.recordSQLPollEvidenceLocked(target, at, at, candidates, SQLHealthCheckOutcome{Results: results}, sqlCompletePoll, nil)
+				s.sqlComparisonMu.Unlock()
 			}
 			// A single missing DNS response must not bypass the normal retention threshold.
 			require.ElementsMatch(t, candidates, s.refreshSQLResolved(trackPotential, []string{"A"}, 2))
@@ -3415,6 +3419,8 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 				require.Equal(t, []string{"A"}, cached.CandidateIPs)
 				require.Equal(t, results[:1], cached.Results)
 				require.Equal(t, at, cached.ObservedAt)
+				require.Equal(t, results[:1], s.sqlRoutingLatest[target].Results)
+				require.NotContains(t, s.sqlBanLatest[target], "B")
 			}
 			// Snapshots already handed to hooks must remain independent of cache pruning.
 			for _, snapshot := range published.results {
@@ -3451,6 +3457,65 @@ func TestSQLComparisonIgnoresEvictedResultsButPreservesDiagnostics(t *testing.T)
 		SQLHealth: snapshot.health, SQLRetainedIPs: snapshot.retainedIPs,
 		PatroniHealth: map[string]bool{oldIP: false, newIP: true},
 	}.Matches())
+}
+
+func TestSQLRefreshOrdersRoutingSnapshotsByProbeStart(t *testing.T) {
+	const a, b = "192.0.2.1", "192.0.2.2"
+	w := newTestWorker(newMockProber(map[string][]string{"primary.local": {a, b}}, a))
+	probe := &fakeSQLHealthProber{
+		responses: map[string][]fakeSQLHealthProbeResponse{
+			a: {{}, {inRecovery: true}},
+			b: {{inRecovery: true}, {}},
+		},
+		calls: make(map[string]int),
+	}
+	checker := newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker { return checker }
+	var evaluations atomic.Int32
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	updates := w.Subscribe("primary.local", false, "app_db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			if evaluations.Add(1) == 1 {
+				close(blocked)
+				<-release
+			}
+			return validSQLHealthFeatureFlag(true)
+		},
+	})
+	health := receivePoolHealth(t, updates)
+	t.Cleanup(func() { w.Unsubscribe(updates) })
+	health.hybridPolicy = newHybridHealthPolicy(true)
+	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+	group := w.sqlHealthGroups()[0]
+	oldAt := time.Now()
+	done := make(chan struct{})
+	go func() { defer close(done); w.runSQLHealthGroup(group, oldAt, true) }()
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("first tick did not block during flag evaluation")
+	}
+	w.runSQLHealthGroup(group, time.Now(), true)
+	require.True(t, health.IsHealthy(a))
+	target := health.sqlTargetValues()[0]
+	previous := health.sqlRoutingLatest[target]
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("delayed tick did not finish")
+	}
+	require.Equal(t, 2, probe.callCount(a))
+	require.Equal(t, 2, probe.callCount(b))
+	require.True(t, health.IsHealthy(b), "the delayed tick's newer SQL evidence must replace the old primary")
+	require.False(t, health.IsHealthy(a))
+	stored := health.sqlRoutingLatest[target]
+	require.True(t, stored.StartedAt.After(previous.StartedAt))
+	require.Equal(t, oldAt, stored.ScheduledAt)
 }
 
 func TestSQLRefreshRejectsFlagEvaluationFromBeforeDisable(t *testing.T) {
@@ -3989,7 +4054,10 @@ func TestSQLRoutingTimestampFollowsFlagEvaluation(t *testing.T) {
 			complete := func(primary string) {
 				at := time.Now()
 				w.completeSQLHealthCheck(target, 0, at, ips, map[string]struct{}{a: {}, b: {}}, SQLHealthCheckOutcome{
-					StartedAt: at, Results: []SQLHealthCheckResult{{IP: a, InRecovery: primary != a}, {IP: b, InRecovery: primary != b}},
+					StartedAt: at, Results: []SQLHealthCheckResult{
+						{IP: a, InRecovery: primary != a, StartedAt: at, CompletedAt: at},
+						{IP: b, InRecovery: primary != b, StartedAt: at, CompletedAt: at},
+					},
 				})
 			}
 			w.applyPatroniHealth(s, map[string]bool{a: true, b: false}, nil, ips, time.Now())
