@@ -11,15 +11,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/classifier"
+	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/prepared"
 	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
 // ClientMessageAction contains a set of actions the proxy will take to handle
@@ -68,6 +69,32 @@ type ClientMessageAction struct {
 	UpdateAutoCachedUnnamedPreparedStmt prepared.PreparedStatement
 }
 
+// SessionMarks returns what proxying the action's message may do to session state:
+// running a simple Query's text, or the statement a Bind names. Judging scans SQL
+// text, which only some reset modes need, so the session calls it just before
+// sending, and only for a link that uses the marks. stmts and unnamed are the
+// session's prepared statements and its confirmed unnamed statement then.
+func (action *ClientMessageAction) SessionMarks(stmts prepared.PreparedStatementState, unnamed prepared.PreparedStatement) link.SessionMarks {
+	switch m := action.ProxyMsgToPg.(type) {
+	case *pgproto3.Query:
+		return sessionMarks(sessionsql.ScanEither(m.String), link.MarkClientSQL)
+	case *pgproto3.Bind:
+		if action.EnsureUnnamedPreparedStmt {
+			return bindSessionMarks(stmts, unnamed)
+		}
+		// DecideClientMessageAction renamed the Bind to the statement's proxy name.
+		stmt := action.CheckExistingPreparedStmt
+		if stmt == nil && m.PreparedStatement != "" {
+			stmt = stmts.FindPendingNamedStmtFromProxyName(m.PreparedStatement)
+		}
+		if stmt == nil {
+			return link.MarkPreparedStmt // the proxy cannot tell what it runs
+		}
+		return sessionMarks(stmt.MayChangeSession(), link.MarkPreparedStmt)
+	}
+	return 0
+}
+
 // PGQueryProtocolType represents the Postgres query protocol used by a client message.
 type PGQueryProtocolType string
 
@@ -88,6 +115,12 @@ type State struct {
 	PreparedStatements       prepared.PreparedStatementState
 }
 
+// UsesUnnamedStmt reports whether name denotes the session's plain unnamed
+// statement, which is neither named nor auto-cached under a proxy name.
+func (s State) UsesUnnamedStmt(name string) bool {
+	return !prepared.IsNamedPreparedStmt(name) && !s.AutoPreparedStmtsEnabled
+}
+
 // Hooks keeps embedder-specific observability outside the decision engine.
 // Every callback is optional.
 type Hooks struct {
@@ -97,8 +130,10 @@ type Hooks struct {
 	QueryClassificationFailed func(string, PGQueryProtocolType, error)
 	QueryParseFinished        func(string, PGQueryProtocolType, time.Duration)
 	NamedPreparedStmtObserved func(string, string)
-	BindParametersObserved    func(string)
-	ErrorActionCreated        func(*pgproto3.ErrorResponse, error)
+	// Deprecated: never called. Sessions record Bind values as db.parameters.N
+	// root-span tags instead.
+	BindParametersObserved func(string)
+	ErrorActionCreated     func(*pgproto3.ErrorResponse, error)
 }
 
 // DecideClientMessageAction returns the set of actions to take to handle a message received
@@ -143,7 +178,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 
 		// handle unnamed prepared statements (and that are not autocached)
-		if !prepared.IsNamedPreparedStmt(m.Name) && !state.AutoPreparedStmtsEnabled {
+		if state.UsesUnnamedStmt(m.Name) {
 			// TODO: track unnamed prepared statements across backend releases
 			// instead of treating them as one-off queries.
 			return handleClientQuery(m, m.Query, ExtendedQueryProtocol, action, state, hooks)
@@ -192,7 +227,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		if m.ObjectType == 'P' {
 			return action, nil
 		}
-		if !prepared.IsNamedPreparedStmt(clientName) && !state.AutoPreparedStmtsEnabled {
+		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
 			return action, nil
 		}
@@ -208,7 +243,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 	case *pgproto3.Close:
 		// It is not an error to issue Close against a nonexistent statement or portal name, so do not need to check
 		clientName := m.Name
-		if (prepared.IsNamedPreparedStmt(clientName) || state.AutoPreparedStmtsEnabled) && m.ObjectType == 'S' { // named prepared statement
+		if !state.UsesUnnamedStmt(clientName) && m.ObjectType == 'S' { // named prepared statement
 			return ClientMessageAction{
 				ProxyMsgToPg:  &pgproto3.Flush{},
 				FlushPostgres: true,
@@ -225,16 +260,10 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}, nil
 
 	case *pgproto3.Bind:
-		// TODO handle tracing named prepared statements
-		if hooks.BindParametersObserved != nil {
-			if params := GetParameterString(m); params != "" {
-				hooks.BindParametersObserved(params)
-			}
-		}
 		action := ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.BindReply}
 		// handle unnamed prepared statements with no auto-caching
 		clientName := m.PreparedStatement
-		if !prepared.IsNamedPreparedStmt(clientName) && !state.AutoPreparedStmtsEnabled {
+		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
 			return action, nil
 		}
@@ -318,6 +347,33 @@ func handleClientQuery(msg pgproto3.FrontendMessage, sql string, protocol PGQuer
 	return action, nil
 }
 
+// sessionMarks converts a scanner verdict to the marks a link records. source is
+// the mark for a possible session change.
+func sessionMarks(mayChangeSession bool, source link.SessionMarks) link.SessionMarks {
+	if mayChangeSession {
+		return source
+	}
+	return 0
+}
+
+// bindSessionMarks returns the marks for a Bind of the unnamed statement, which the
+// proxy does not keep in the prepared statement state once confirmed. One still
+// pending in this pipeline, including the copy the session re-creates on a new link,
+// is the one the Bind refers to, so it wins over unnamed, the client's confirmed
+// one. A confirmed entry for "" is one auto-caching left before it was turned
+// off, which this Bind does not run. A Bind the proxy cannot match to a Parse may
+// run anything.
+func bindSessionMarks(stmts prepared.PreparedStatementState, unnamed prepared.PreparedStatement) link.SessionMarks {
+	stmt := stmts.FindPendingNamedStmtFromClientName("")
+	if stmt == nil {
+		stmt = unnamed
+	}
+	if stmt == nil {
+		return link.MarkPreparedStmt
+	}
+	return sessionMarks(stmt.MayChangeSession(), link.MarkPreparedStmt)
+}
+
 // ShouldDiscardUntilSync reports whether the proxy should skip the message.
 // When an error occurs, the proxy will discard all future messages until a Sync is properly handled.
 func ShouldDiscardUntilSync(discard bool, msg pgproto3.FrontendMessage) bool {
@@ -338,13 +394,35 @@ func CreateProxyPreparedStmt(clientName, sql string, parameterOIDs []uint32, aut
 
 // CreateProxyPreparedStmtName returns the stable proxy name for a SQL/OID pair.
 func CreateProxyPreparedStmtName(sql string, parameterOIDs []uint32) string {
-	var oids strings.Builder
-	for _, oid := range parameterOIDs {
-		oids.WriteString(strconv.FormatUint(uint64(oid), 10))
+	// Build the hashed bytes in one buffer, on the stack for typical SQL.
+	var stack [512]byte
+	key := append(stack[:0], sql...)
+	if len(parameterOIDs) > 0 {
+		// SQL cannot contain NUL, and each OID ends with a comma, so different
+		// SQL/OID pairs cannot write the same bytes. Statements without
+		// declared types keep their earlier names.
+		key = append(key, 0)
+		for _, oid := range parameterOIDs {
+			key = strconv.AppendUint(key, uint64(oid), 10)
+			key = append(key, ',')
+		}
 	}
 	// create hash of query + oids to have pseudo-unique name
-	sum := sha256.Sum256([]byte(sql + oids.String()))
+	sum := sha256.Sum256(key)
 	return hex.EncodeToString(sum[:])
+}
+
+// LookupPreparedStatement returns the statement a client name denotes: its
+// latest pending Parse, else its confirmed statement, else nil. confirmed
+// reports which one it is.
+func LookupPreparedStatement(clientName string, state prepared.PreparedStatementState) (stmt prepared.PreparedStatement, confirmed bool) {
+	if stmt := state.FindPendingNamedStmtFromClientName(clientName); stmt != nil {
+		return stmt, false
+	}
+	if stmt := state.FindConfirmedNamedStmtFromClientName(clientName); stmt != nil {
+		return stmt, true
+	}
+	return nil, false
 }
 
 // FindPotentiallyExistingPreparedStatement checks if a prepared statement with the given client name
@@ -352,19 +430,23 @@ func CreateProxyPreparedStmtName(sql string, parameterOIDs []uint32) string {
 // It returns the proxy name and the prepared statement if it was confirmed already.
 // It returns a non-nil error action if the prepared statement does not exist.
 func FindPotentiallyExistingPreparedStatement(clientName string, state prepared.PreparedStatementState) (string, prepared.PreparedStatement, *ClientMessageAction) {
-	if stmt := state.FindPendingNamedStmtFromClientName(clientName); stmt != nil {
-		return stmt.GetProxyName(), nil, nil
+	stmt, confirmed := LookupPreparedStatement(clientName, state)
+	if stmt == nil {
+		action := NewFlushErrorAction(BuildPreparedStatementDoesNotExistErrorResponse(clientName))
+		return "", nil, &action
 	}
-	if stmt := state.FindConfirmedNamedStmtFromClientName(clientName); stmt != nil {
+	if !confirmed {
 		// we only want to check if the stmt is confirmed
 		// since if its pending we already checked that the underlying connection does not have the prepared statement
-		return stmt.GetProxyName(), stmt, nil
+		return stmt.GetProxyName(), nil, nil
 	}
-	action := NewFlushErrorAction(BuildPreparedStatementDoesNotExistErrorResponse(clientName))
-	return "", nil, &action
+	return stmt.GetProxyName(), stmt, nil
 }
 
 // GetParameterString formats Bind parameters for optional diagnostics.
+//
+// Deprecated: sessions record Bind values as db.parameters.N root-span tags
+// instead; nothing in this module calls it.
 func GetParameterString(msg *pgproto3.Bind) string {
 	return string(bytes.Join(msg.Parameters, []byte(",")))
 }

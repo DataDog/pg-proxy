@@ -26,6 +26,7 @@ import (
 	pgconfig "github.com/DataDog/pg-proxy/pkg/config"
 	proxydatadog "github.com/DataDog/pg-proxy/pkg/datadog"
 	"github.com/DataDog/pg-proxy/pkg/limiter"
+	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/topology"
 )
@@ -62,6 +63,7 @@ type telemetryConfig struct {
 	Logs                  logOutput
 	LogLevel              slog.Level
 	CaptureBindParameters bool
+	ChildSpanMode         proxydatadog.ChildSpanMode
 }
 
 // validate checks only local choices; it never creates telemetry providers.
@@ -79,6 +81,13 @@ func (c telemetryConfig) validate() error {
 	}
 	if c.Traces == traceDatadog {
 		issues = append(issues, proxydatadog.ValidateTracingEnvironment())
+	}
+	if err := c.ChildSpanMode.Validate(); err != nil {
+		issues = append(issues, err)
+	}
+	if c.ChildSpanMode == proxydatadog.ChildSpansSampled &&
+		(c.Traces != traceDatadog || c.Metrics != metricDogStatsD) {
+		issues = append(issues, errors.New("-child-span-mode sampled requires -telemetry datadog"))
 	}
 	seen := make(map[string]bool)
 	for _, signal := range []struct {
@@ -100,12 +109,13 @@ func (c telemetryConfig) validate() error {
 
 func parseConfig(args []string) (config, error) {
 	var path string
-	var tracing, telemetry string
+	var tracing, telemetry, childSpanMode string
 	var traceParameters, validateOnly bool
 	var logLevel slog.Level
 	flags := flag.NewFlagSet("pg-proxy", flag.ContinueOnError)
 	flags.StringVar(&telemetry, "telemetry", "", "all-signal preset: datadog, otel, or none (default: OTEL_*_EXPORTER selection)")
 	flags.StringVar(&tracing, "tracing", "none", "query tracing backend: none or otel (overrides OTEL_TRACES_EXPORTER)")
+	flags.StringVar(&childSpanMode, "child-span-mode", "", "Datadog child spans: sampled (default with -telemetry datadog) or full")
 	flags.BoolVar(&traceParameters, "trace-parameters", false, "include raw bind parameter values in sampled query traces (default: disabled; SQL text is always recorded)")
 	flags.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum proxy log level for stderr and OTLP: DEBUG, INFO, WARN, or ERROR")
 	flags.StringVar(&path, "config", "", "JSON or YAML configuration file")
@@ -146,6 +156,7 @@ func parseConfig(args []string) (config, error) {
 	})
 	resolved, telemetryErr := resolveTelemetry(telemetry, tracing, tracingSet, traceParameters)
 	resolved.LogLevel = logLevel
+	resolved.ChildSpanMode = proxydatadog.ChildSpanMode(childSpanMode)
 	cfg, settingsErr := (config{validateOnly: validateOnly, telemetry: resolved, telemetryWarnings: telemetryPresetWarnings(telemetry)}).withSharedConfig(shared)
 	if err := errors.Join(fileErr, telemetryErr, resolved.validate(), settingsErr); err != nil {
 		return config{}, err
@@ -300,6 +311,7 @@ func (cfg config) withSharedConfig(shared pgconfig.Config) (config, error) {
 		}
 	}
 	cfg.databases = make(map[string]*pgxpool.Config, len(shared.Databases))
+	cfg.resets = make(map[string]link.ResetPolicy, len(shared.Databases))
 	for i, database := range shared.Databases {
 		if database.Name == "" {
 			issues = append(issues, fmt.Errorf("databases[%d].name: database name is required", i))
@@ -320,10 +332,15 @@ func (cfg config) withSharedConfig(shared pgconfig.Config) (config, error) {
 		if err != nil {
 			issues = append(issues, configurationContext(fmt.Sprintf("databases[%d]", i), err))
 		}
+		reset, err := link.NewResetPolicy(database.DatabaseSettings)
+		if err != nil {
+			issues = append(issues, configurationContext(fmt.Sprintf("databases[%d]", i), err))
+		}
 		// Keep declared names even when their settings are invalid. Routing checks
 		// must not misreport an invalid pool as an unknown database.
 		if !duplicate {
 			cfg.databases[database.Name] = settings
+			cfg.resets[database.Name] = reset
 		}
 	}
 	cfg.clusters = maps.Clone(shared.Clusters)
@@ -339,6 +356,8 @@ func (cfg config) withSharedConfig(shared pgconfig.Config) (config, error) {
 	if cfg.messageBufferSize == 0 {
 		cfg.messageBufferSize = topology.DefaultPostgresMessageBufferSize
 	}
+	cfg.clientDisconnectTimer = shared.Proxy.ClientDisconnectTimer
+	cfg.replyBufferPool = shared.Proxy.ReplyBufferPool
 	issues = append(issues, cfg.validateSettings())
 	// A TLS load error already explains the missing certificate. Still check the
 	// listener address, using the requested authentication policy to avoid cascades.

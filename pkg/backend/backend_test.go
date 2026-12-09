@@ -9,17 +9,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	pgproxy "github.com/DataDog/pg-proxy"
+	"github.com/DataDog/pg-proxy/pkg/config"
 	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/session"
@@ -70,20 +73,20 @@ func TestSelectPool(t *testing.T) {
 	runtime := newTestRuntime(primary, replica)
 
 	runtime.selector.randomIntFn = func(int) int { return 5 }
-	selected, rerouted := runtime.selector.selectPool(time.Time{})
-	assert.Same(t, primary, selected)
-	assert.False(t, rerouted)
+	index := runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, -1, index)
+	assert.Same(t, primary, runtime.selector.pool(index))
 
 	runtime.selector.randomIntFn = func(int) int { return 25 }
-	selected, rerouted = runtime.selector.selectPool(time.Time{})
-	assert.Same(t, replica, selected)
-	assert.True(t, rerouted)
+	index = runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, 0, index)
+	assert.Same(t, replica, runtime.selector.pool(index))
 
 	runtime = newTestRuntime(primary)
 	runtime.selector.randomIntFn = func(int) int { return 25 }
-	selected, rerouted = runtime.selector.selectPool(time.Time{})
-	assert.Same(t, primary, selected)
-	assert.False(t, rerouted)
+	index = runtime.selector.selectReplica(time.Time{})
+	assert.Equal(t, -1, index)
+	assert.Same(t, primary, runtime.selector.pool(index))
 }
 
 func TestSelectPoolRoundRobin(t *testing.T) {
@@ -92,9 +95,9 @@ func TestSelectPoolRoundRobin(t *testing.T) {
 	runtime := newTestRuntime(primary, replicas...)
 	runtime.selector.randomIntFn = func(int) int { return 25 }
 	for _, expected := range []int{1, 0, 1, 0} {
-		selected, rerouted := runtime.selector.selectPool(time.Time{})
-		assert.Same(t, replicas[expected], selected)
-		assert.True(t, rerouted)
+		index := runtime.selector.selectReplica(time.Time{})
+		assert.Equal(t, expected, index)
+		assert.Same(t, replicas[expected], runtime.selector.pool(index))
 	}
 }
 
@@ -247,6 +250,12 @@ func (m *recordingMetrics) gaugeCalls() []metricCall {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]metricCall(nil), m.gauges...)
+}
+
+func (m *recordingMetrics) countCalls() []metricCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]metricCall(nil), m.counts...)
 }
 
 func TestStartStatsExportsOneLoopUntilClose(t *testing.T) {
@@ -461,5 +470,316 @@ func TestFallbackMetricIdentity(t *testing.T) {
 	for i, outcome := range []string{"allowed", "rate_limited"} {
 		assert.Equal(t, "datadog.pg_proxy.replica_acquire_fallback", metrics.counts[i].name)
 		assert.ElementsMatch(t, []string{"database:primary", "database_cluster:test-cluster", "outcome:" + outcome}, metrics.counts[i].tags)
+	}
+}
+
+func TestCheckoutPopulatesCheckoutMeta(t *testing.T) {
+	tests := []struct {
+		name           string
+		routeToReplica bool
+		replicaAcquire func(context.Context) (*pgxpool.Conn, error)
+		expectReplica  bool
+		expectRerouted bool
+	}{
+		{name: "direct primary"},
+		{
+			name:           "successful replica",
+			routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, nil },
+			expectReplica:  true,
+			expectRerouted: true,
+		},
+		{
+			name:           "replica failure falls back to primary",
+			routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) {
+				return nil, errors.New("replica unavailable")
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			primary := &fakePool{}
+			replica := &fakePool{acquire: test.replicaAcquire}
+			var annotated session.CheckoutMeta
+			runtime := New(Config{
+				ClusterName:         "cluster-a",
+				PrimaryDatabaseName: "primary-a",
+				Primary:             primary,
+				Replicas:            []pool.Pool{replica},
+				RoleSessionFactory:  func(string) link.RoleSession { return fakeRole{} },
+				LinkFactory: func(*pgxpool.Conn, link.Options) (link.Link, error) {
+					return nil, nil
+				},
+				CheckoutAnnotator: func(meta session.CheckoutMeta) any {
+					annotated = meta
+					return "route-annotation"
+				},
+			})
+			runtime.selector.randomIntFn = func(int) int { return 25 }
+
+			acquired, err := runtime.Checkout(context.Background(), session.LinkRequest{
+				DynamicRoutingEnabled: test.routeToReplica,
+				ForReadQuery:          test.routeToReplica,
+				PassthroughRoleName:   "role-a",
+			})
+			require.NoError(t, err)
+			if test.expectReplica {
+				assert.Same(t, replica, acquired.Meta.Pool)
+				assert.Same(t, replica, annotated.Pool)
+			} else {
+				assert.Same(t, primary, acquired.Meta.Pool)
+				assert.Same(t, primary, annotated.Pool)
+			}
+			assert.Equal(t, "cluster-a", acquired.Meta.ClusterName)
+			assert.Equal(t, "role-a", acquired.Meta.EffectiveRole)
+			assert.Equal(t, test.expectRerouted, acquired.Meta.Rerouted)
+			assert.Equal(t, test.routeToReplica, acquired.Meta.ForReadQuery)
+			assert.Equal(t, "route-annotation", acquired.Meta.Annotation)
+		})
+	}
+}
+
+func TestCheckoutAnnotatorPanicIsRecovered(t *testing.T) {
+	metrics := &recordingMetrics{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
+	primary := &fakePool{}
+	runtime := New(Config{
+		ClusterName:         "cluster-a",
+		PrimaryDatabaseName: "primary-a",
+		Primary:             primary,
+		LinkFactory: func(*pgxpool.Conn, link.Options) (link.Link, error) {
+			return nil, nil
+		},
+		CheckoutAnnotator: func(session.CheckoutMeta) any {
+			panic("annotator boom")
+		},
+	})
+
+	acquired, err := runtime.Checkout(context.Background(), session.LinkRequest{})
+	require.NoError(t, err)
+	assert.Same(t, primary, acquired.Meta.Pool)
+	assert.Nil(t, acquired.Meta.Annotation)
+	found := false
+	for _, entry := range metrics.countCalls() {
+		if entry.name == pgproxy.MetricName("pg_proxy.backend.checkout_annotator_panic") {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "expected checkout_annotator_panic metric")
+}
+
+type scriptedHandshakeConn struct {
+	in []byte
+}
+
+func (c *scriptedHandshakeConn) Read(p []byte) (int, error) {
+	if len(c.in) == 0 {
+		return 0, errors.New("script exhausted")
+	}
+	n := copy(p, c.in)
+	c.in = c.in[n:]
+	return n, nil
+}
+func (*scriptedHandshakeConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (*scriptedHandshakeConn) Close() error                     { return nil }
+func (*scriptedHandshakeConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (*scriptedHandshakeConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (*scriptedHandshakeConn) SetDeadline(time.Time) error      { return nil }
+func (*scriptedHandshakeConn) SetReadDeadline(time.Time) error  { return nil }
+func (*scriptedHandshakeConn) SetWriteDeadline(time.Time) error { return nil }
+
+// newScriptedLoginPool returns a one-connection pool whose connection logs in as
+// app_user through a scripted handshake.
+func newScriptedLoginPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	var handshake []byte
+	for _, msg := range []pgproto3.BackendMessage{
+		&pgproto3.AuthenticationOk{},
+		&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 2}},
+		&pgproto3.ReadyForQuery{TxStatus: 'I'},
+	} {
+		var err error
+		handshake, err = msg.Encode(handshake)
+		require.NoError(t, err)
+	}
+	cfg, err := pgxpool.ParseConfig("postgres://app_user@127.0.0.1/app_db?sslmode=disable")
+	require.NoError(t, err)
+	cfg.MaxConns = 1
+	cfg.HealthCheckPeriod = time.Hour
+	cfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
+	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return &scriptedHandshakeConn{in: append([]byte(nil), handshake...)}, nil
+	}
+	pgxPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pgxPool.Close)
+	return pgxPool
+}
+
+// TestCheckoutCachesConfiguredUserWithoutConfigCopy verifies that steady-state
+// Runtime.Checkout reads the pool's configured user without calling
+// pgx.Conn.Config() (which deep-copies ConnConfig, RuntimeParams, TLSConfig,
+// and Fallbacks on every call).
+func TestCheckoutCachesConfiguredUserWithoutConfigCopy(t *testing.T) {
+	pgxPool := newScriptedLoginPool(t)
+	wrappedPool := pool.NewPGXPool(pgxPool, pool.PGXHooks{})
+	runtime := New(Config{
+		ClusterName:         "cluster-a",
+		PrimaryDatabaseName: "app_db",
+		Primary:             wrappedPool,
+		RoleSessionFactory:  func(string) link.RoleSession { return fakeRole{} },
+		LinkFactory: func(conn *pgxpool.Conn, _ link.Options) (link.Link, error) {
+			return &releaseOnlyLink{conn: conn}, nil
+		},
+	})
+
+	// Warm the single pooled connection so CustomData caches the configured user.
+	first, err := runtime.Checkout(context.Background(), session.LinkRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, "app_user", first.Meta.EffectiveRole)
+	require.NoError(t, first.Link.Release())
+
+	// Steady-state effectiveRoleForCheckout must allocate 0 times (no Config().Copy()).
+	conn, err := pgxPool.Acquire(context.Background())
+	require.NoError(t, err)
+	roleAllocs := testing.AllocsPerRun(50, func() {
+		if role := effectiveRoleForCheckout("", nil, conn); role != "app_user" {
+			t.Fatalf("effectiveRole=%q, want app_user", role)
+		}
+	})
+	conn.Release()
+	if !raceEnabled {
+		assert.Zero(t, roleAllocs, "steady-state effectiveRoleForCheckout must not deep-copy pgx.ConnConfig")
+
+		// Steady-state Runtime.Checkout with empty PassthroughRoleName must not
+		// allocate more than a passthrough checkout. Run 128 iterations (one
+		// full pgxpool Conn wrapper batch) so both measurements see the exact
+		// same pool amortization.
+		nonPassthrough := testing.AllocsPerRun(128, func() {
+			acq, err := runtime.Checkout(context.Background(), session.LinkRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if acq.Meta.EffectiveRole != "app_user" {
+				t.Fatalf("effectiveRole=%q, want app_user", acq.Meta.EffectiveRole)
+			}
+			_ = acq.Link.Release()
+		})
+		passthrough := testing.AllocsPerRun(128, func() {
+			acq, err := runtime.Checkout(context.Background(), session.LinkRequest{PassthroughRoleName: "role-a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if acq.Meta.EffectiveRole != "role-a" {
+				t.Fatalf("effectiveRole=%q, want role-a", acq.Meta.EffectiveRole)
+			}
+			_ = acq.Link.Release()
+		})
+		assert.LessOrEqual(t, nonPassthrough, passthrough,
+			"non-passthrough Runtime.Checkout (%v allocs) must not allocate more than passthrough (%v allocs)",
+			nonPassthrough, passthrough)
+	}
+}
+
+// EffectiveRole names the passthrough role only when a RoleSession sets it.
+// Without one the checkout's queries run as the user the connection logged in as.
+func TestEffectiveRoleFollowsRoleSession(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		passthrough string
+		factory     RoleSessionFactory
+		want        string
+	}{
+		{"no passthrough role", "", func(string) link.RoleSession { return fakeRole{} }, "app_user"},
+		{"no role session factory", "role-a", nil, "app_user"},
+		{"factory disables role management", "role-a", func(string) link.RoleSession { return nil }, "app_user"},
+		{"role session sets the role", "role-a", func(string) link.RoleSession { return fakeRole{} }, "role-a"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := New(Config{
+				ClusterName:         "cluster-a",
+				PrimaryDatabaseName: "app_db",
+				Primary:             pool.NewPGXPool(newScriptedLoginPool(t), pool.PGXHooks{}),
+				RoleSessionFactory:  test.factory,
+				LinkFactory: func(conn *pgxpool.Conn, _ link.Options) (link.Link, error) {
+					return &releaseOnlyLink{conn: conn}, nil
+				},
+			})
+			acquired, err := runtime.Checkout(context.Background(), session.LinkRequest{PassthroughRoleName: test.passthrough})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = acquired.Link.Release() })
+			assert.Equal(t, test.want, acquired.Meta.EffectiveRole)
+		})
+	}
+}
+
+type releaseOnlyLink struct {
+	link.Link
+	conn *pgxpool.Conn
+}
+
+func (l *releaseOnlyLink) Release() error {
+	l.conn.Release()
+	return nil
+}
+
+func TestAcquireUsesSelectedPoolsResetPolicy(t *testing.T) {
+	policy := func(mode config.ResetMode) link.ResetPolicy {
+		p, err := link.NewResetPolicy(config.DatabaseSettings{ResetMode: mode})
+		require.NoError(t, err)
+		return p
+	}
+	tests := []struct {
+		name           string
+		replicaResets  []link.ResetPolicy
+		routeToReplica bool
+		replicaAcquire func(context.Context) (*pgxpool.Conn, error)
+		want           config.ResetMode
+	}{
+		{name: "primary", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)}, want: config.ResetAudit},
+		{
+			name: "replica", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)}, routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, nil },
+			want:           config.ResetDynamic,
+		},
+		{
+			name: "replica without a policy resets always", routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, nil },
+			want:           config.ResetAlways,
+		},
+		{
+			name: "replica failure falls back to the primary's policy", replicaResets: []link.ResetPolicy{policy(config.ResetDynamic)},
+			routeToReplica: true,
+			replicaAcquire: func(context.Context) (*pgxpool.Conn, error) { return nil, errors.New("replica unavailable") },
+			want:           config.ResetAudit,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got link.Options
+			runtime := New(Config{
+				ClusterName:         "cluster-a",
+				PrimaryDatabaseName: "primary-a",
+				Primary:             &fakePool{},
+				Replicas:            []pool.Pool{&fakePool{acquire: test.replicaAcquire}},
+				PrimaryReset:        policy(config.ResetAudit),
+				ReplicaResets:       test.replicaResets,
+				LinkFactory: func(_ *pgxpool.Conn, options link.Options) (link.Link, error) {
+					got = options
+					return nil, nil
+				},
+			})
+			runtime.selector.randomIntFn = func(int) int { return 25 }
+
+			_, err := runtime.Acquire(context.Background(), session.LinkRequest{
+				DynamicRoutingEnabled: test.routeToReplica,
+				ForReadQuery:          test.routeToReplica,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got.Reset.Mode())
+		})
 	}
 }

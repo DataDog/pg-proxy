@@ -26,6 +26,15 @@ func (p *hybridHealthPolicy) routingBanSnapshot() map[string]time.Time {
 	if !p.routingEnabled {
 		return nil
 	}
+	return p.routingBannedIPs.bannedSnapshot()
+}
+
+func (p *hybridHealthPolicy) routingBanStateSnapshot() sqlRoutingBanlist {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.routingEnabled {
+		return nil
+	}
 	return maps.Clone(p.routingBannedIPs)
 }
 
@@ -36,7 +45,7 @@ func (p *hybridHealthPolicy) observeSQLRecovery(ips []string, outcome SQLHealthC
 	defer p.mu.Unlock()
 	decision := hybridRoutingDecision{routingEnabled: p.routingEnabled, routingResult: p.publishedRoutingResult}
 	decision.routingBanChanges = p.routingBannedIPs.update(ips, outcome, fresh)
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	return decision
 }
 
@@ -48,10 +57,33 @@ type sqlBanEvidence struct {
 	observedAt  time.Time
 }
 
+// Apply the recovery boundary to all incoming evidence, including shutdowns,
+// so late results cannot re-ban an IP even after a timeout replaces its success.
+func (s *PoolHealth) filterOldSQLResultsLocked(target *sqlHealthTarget, outcome SQLHealthCheckOutcome) SQLHealthCheckOutcome {
+	var bans sqlRoutingBanlist
+	if policy, _ := s.routingPolicy(); policy != nil {
+		bans = policy.routingBanStateSnapshot()
+	}
+	outcome.Results = slices.DeleteFunc(slices.Clone(outcome.Results), func(result SQLHealthCheckResult) bool {
+		startedAt := result.StartedAt
+		if startedAt.IsZero() {
+			startedAt = outcome.StartedAt
+		}
+		if unbannedAt := bans[result.IP].unbannedAt; !unbannedAt.IsZero() && !startedAt.After(unbannedAt) {
+			return true
+		}
+		previous := s.sqlBanLatest[target][result.IP].result
+		return isPostgresShutdownError(result.Err) && previous.Err == nil &&
+			result.hasProbeInterval() && previous.hasProbeInterval() &&
+			previous.StartedAt.After(result.CompletedAt)
+	})
+	return outcome
+}
+
 // recordSQLPollEvidenceLocked records ban evidence from either kind of probe,
 // but replaces routing snapshots only with complete eligible-IP polls.
 // sqlComparisonMu is held by the caller.
-func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, scheduledAt, observedAt time.Time, outcome SQLHealthCheckOutcome, mode sqlPollMode, bannedIPs []string) *sqlHealthComparisonSnapshot {
+func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, scheduledAt, observedAt time.Time, candidateIPs []string, outcome SQLHealthCheckOutcome, mode sqlPollMode, bannedIPs []string) *sqlHealthComparisonSnapshot {
 	retained := make(map[string]struct{})
 	for _, ip := range s.sqlHealthState.Snapshot().Resolved {
 		retained[ip] = struct{}{}
@@ -80,13 +112,18 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 	}
 
 	if mode != sqlRecoveryPoll {
+		retainedCandidates := slices.DeleteFunc(slices.Clone(candidateIPs), func(ip string) bool {
+			_, exists := retained[ip]
+			return !exists
+		})
 		if s.sqlRoutingLatest == nil {
 			s.sqlRoutingLatest = make(map[*sqlHealthTarget]SQLHealthResultsSnapshot)
 		}
-		if previous := s.sqlRoutingLatest[target]; !scheduledAt.Before(previous.ScheduledAt) {
+		// Flag evaluation can let a tick probe after a later-scheduled tick.
+		if previous := s.sqlRoutingLatest[target]; !outcome.StartedAt.Before(previous.StartedAt) {
 			s.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{
 				StartedAt: outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
-				CandidateIPs: slices.Collect(maps.Keys(retained)),
+				CandidateIPs: retainedCandidates,
 				BannedIPs:    slices.Clone(bannedIPs), Tags: slices.Clone(target.tags),
 				Results: results,
 			}
@@ -110,9 +147,9 @@ func (s *PoolHealth) sqlBanOutcomeLocked(retained []string) SQLHealthCheckOutcom
 	return aggregateSQLHealthCheckResults(results).Outcome
 }
 
-// routingOutcome includes only this credential's normal routing poll. IPs it
-// skipped while banned remain excluded even if another credential unbans them.
-func (s SQLHealthResultsSnapshot) routingOutcome(retained []string) SQLHealthCheckOutcome {
+// Captured bans and recovery boundaries prevent an unban from reviving old roles.
+// Only normal probes can provide post-recovery routing coverage.
+func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRoutingBanlist) SQLHealthCheckOutcome {
 	outcome := SQLHealthCheckOutcome{StartedAt: s.StartedAt}
 	for _, result := range s.Results {
 		if !slices.Contains(retained, result.IP) || slices.Contains(s.BannedIPs, result.IP) {
@@ -120,6 +157,9 @@ func (s SQLHealthResultsSnapshot) routingOutcome(retained []string) SQLHealthChe
 		}
 		if result.StartedAt.IsZero() {
 			result.StartedAt = s.StartedAt
+		}
+		if unbannedAt := bans[result.IP].unbannedAt; !unbannedAt.IsZero() && !result.StartedAt.After(unbannedAt) {
+			continue
 		}
 		outcome.Results = append(outcome.Results, result)
 	}

@@ -371,7 +371,7 @@ func TestAggregateSQLHealthRolesUsesProbeOrder(t *testing.T) {
 					outcomes = append(outcomes, SQLHealthCheckOutcome{StartedAt: result.StartedAt, Results: []SQLHealthCheckResult{result}})
 				}
 				aggregation := aggregateSQLHealthCheckOutcomes(outcomes)
-				reason, _ := sqlHealthFallback(aggregation.Outcome)
+				reason, _, _ := sqlHealthFallback(aggregation.Outcome)
 				assert.Equal(t, tc.reason, reason)
 				assert.Len(t, aggregation.Outcome.Results, tc.kept)
 				roles, conflicting := aggregateSQLComparisonRoles(results)

@@ -250,7 +250,7 @@ func TestBusyRecoveryDoesNotPublishInvalidatedAvailability(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(subscriber.Close)
 			target := health.sqlTargetValues()[0]
-			health.hybridPolicy.routingBannedIPs[a] = time.Now()
+			health.hybridPolicy.routingBannedIPs[a] = sqlRoutingBan{bannedAt: time.Now()}
 			target.recoveryRunning = true // Model an already active recovery from a prior tick.
 			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			var once sync.Once

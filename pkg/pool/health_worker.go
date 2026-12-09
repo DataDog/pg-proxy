@@ -233,6 +233,9 @@ type SQLFallback struct {
 	TimeoutType      string
 	CachedPatroniAge time.Duration
 	HasCachedPatroni bool
+	// IndeterminateErrors contains unresolved, eligible probe errors for this decision.
+	// These may be cached observations; they are not necessarily new probe completions.
+	IndeterminateErrors []SQLHealthCheckResult
 }
 
 // SQLHealthWorkerHooks reports hybrid-routing decisions and leader-publication timing.
@@ -1223,10 +1226,11 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
+		evidenceOutcome := poolHealth.filterOldSQLResultsLocked(target, outcome)
 		// Recovery must not replace the normal poll's DNS protection. Successful
 		// unbans restart only that IP's DNS absence window below.
 		if mode != sqlRecoveryPoll {
-			aggregation := aggregateSQLHealthCheckResults(outcome.Results)
+			aggregation := aggregateSQLHealthCheckResults(evidenceOutcome.Results)
 			retainedHealth := make(map[string]bool, len(aggregation.Health))
 			for ip, healthy := range aggregation.Health {
 				if _, resolved := resolvedSet[ip]; resolved {
@@ -1240,7 +1244,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if mode == sqlCompletePoll {
 			rawSnapshot = poolHealth.recordSQLComparisonPollLocked(w.hooks.SQLPotentialCompared != nil, target, generation, scheduledAt, observedAt, candidateIPs, outcome)
 		}
-		snapshot = poolHealth.recordSQLPollEvidenceLocked(target, scheduledAt, observedAt, outcome, mode, bannedIPs)
+		snapshot = poolHealth.recordSQLPollEvidenceLocked(target, scheduledAt, observedAt, candidateIPs, evidenceOutcome, mode, bannedIPs)
 		if len(snapshot.retainedIPs) == 0 {
 			poolHealth.routingMu.Lock()
 			if policy := poolHealth.hybridPolicy; policy != nil && !scheduledAt.Before(poolHealth.routingChangedAt) {
@@ -1265,18 +1269,22 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			return false // A poll spanning a mode transition cannot affect the new mode.
 		}
 		fresh := SQLHealthResultsSnapshot{
-			StartedAt: outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt, Results: outcome.Results,
+			StartedAt: evidenceOutcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt, Results: evidenceOutcome.Results,
 		}
 		// DNS can discover another IP while this credential is running. An older poll
 		// must not evaluate a partial IP set using cached data to fill that new address.
+		banState := policy.routingBanStateSnapshot()
 		completedIPs := make(map[string]bool, len(outcome.Results))
-		for _, result := range outcome.Results {
+		completedResults := outcome.Results
+		if mode != sqlRecoveryPoll {
+			completedResults = fresh.routingOutcome(snapshot.retainedIPs, banState).Results
+		}
+		for _, result := range completedResults {
 			completedIPs[result.IP] = true
 		}
-		bannedIPs := policy.routingBanSnapshot()
 		for _, ip := range snapshot.retainedIPs {
-			_, banned := bannedIPs[ip]
-			covered := completedIPs[ip]
+			banned := banState.isBanned(ip)
+			covered := completedIPs[ip] || (mode == sqlCompletePoll && banned)
 			if mode == sqlRecoveryPoll {
 				covered = slices.Contains(candidateIPs, ip)
 			}
@@ -1297,7 +1305,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		routingOutcomes := make([]SQLHealthCheckOutcome, 0, len(snapshot.results))
 		for _, credential := range snapshot.results {
 			// A credential with no included results must not age the other evidence.
-			if outcome := credential.routingOutcome(snapshot.retainedIPs); len(outcome.Results) != 0 {
+			if outcome := credential.routingOutcome(snapshot.retainedIPs, banState); len(outcome.Results) != 0 {
 				routingOutcomes = append(routingOutcomes, outcome)
 			}
 		}
@@ -1394,10 +1402,11 @@ func (w *HealthWorker) reportHybridDecision(
 	}
 	if reportIteration && decision.routingResult == SQLRoutingResultCachedFallback && w.sqlHooks.CachedFallback != nil {
 		w.sqlHooks.CachedFallback(SQLFallback{
-			Reason:           decision.fallbackReason,
-			TimeoutType:      decision.timeoutType,
-			CachedPatroniAge: decision.cachedAge,
-			HasCachedPatroni: decision.hasCachedAge,
+			Reason:              decision.fallbackReason,
+			TimeoutType:         decision.timeoutType,
+			CachedPatroniAge:    decision.cachedAge,
+			HasCachedPatroni:    decision.hasCachedAge,
+			IndeterminateErrors: decision.fallbackErrors,
 		}, tags)
 	}
 	if decision.routingComparison != nil && w.sqlHooks.LeaderRoutingCompared != nil {

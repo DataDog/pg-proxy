@@ -7,9 +7,9 @@ title: "Run in production"
 description: "Deploy the PG Proxy binary with TLS, password authentication, sizing, telemetry, and safe restarts."
 ---
 
-This guide takes the `pg-proxy` binary from the [local development](../local-development/) setup to a shared or production environment. It covers client TLS and authentication, backend connections, sizing, telemetry, health checks, and restarts.
+This guide takes the `pg-proxy` binary from the [local development](local-development.md) setup to a shared or production environment. It covers client TLS and authentication, backend connections, sizing, telemetry, health checks, and restarts.
 
-If you need features the binary does not configure, such as discovered replicas with health checks, traffic mirroring, or your own authentication, embed the library instead. See [Go library configuration](../../reference/configuration/library/).
+If you need features the binary does not configure, such as discovered replicas with health checks, traffic mirroring, or your own authentication, embed the library instead. See [Go library configuration](../reference/configuration/library.md).
 
 ## 1. Build the binary
 
@@ -32,7 +32,7 @@ Outside loopback, the binary requires password authentication, and password auth
 - TLS 1.2 and 1.3 are supported.
 - The binary loads the pair once at startup, so a renewed certificate needs a restart. Plan renewals with the [restart process](#7-restart-and-roll-out-changes) below.
 
-See [client TLS](../../reference/configuration/client-tls/#pg-proxy-binary) for the full set of TLS settings.
+See [client TLS](../reference/configuration/client-tls.md#pg-proxy-binary) for the full set of TLS settings.
 
 ## 3. Write the configuration
 
@@ -78,15 +78,15 @@ users:
       - orders
 ```
 
-**Backends.** Use `sslmode: verify-full` so the proxy checks the backend's certificate. Every client of a logical database shares that database's backend account, so its PostgreSQL permissions apply to all of them. Use separate backend accounts and routes when clients need different permissions. Set server-side limits such as `statement_timeout` in `connection_options`; see [Timeouts](../../reference/configuration/timeouts/).
+**Backends.** Use `sslmode: verify-full` so the proxy checks the backend's certificate. Every client of a logical database shares that database's backend account, so its PostgreSQL permissions apply to all of them. Use separate backend accounts and routes when clients need different permissions. Set server-side limits such as `statement_timeout` in `connection_options`; see [Timeouts](../reference/configuration/timeouts.md).
 
-**Client users.** Each user lists the logical databases it can reach. Unknown users and unlisted databases are denied. Prefer `scram_sha_256` verifiers over plaintext `password` values, so the file never holds a client's actual password. The [client authentication guide](../../reference/configuration/client-authentication/#credentials) shows how to generate a verifier.
+**Client users.** Each user lists the logical databases it can reach. Unknown users and unlisted databases are denied. Prefer `scram_sha_256` verifiers over plaintext `password` values, so the file never holds a client's actual password. The [client authentication guide](../reference/configuration/client-authentication.md#credentials) shows how to generate a verifier.
 
-**Keep secrets out of the file.** The example reads the backend password from `password_file`. Credentials can also come from environment variables; see [credential references](../../reference/configuration/client-authentication/#credential-references). Make secret files readable only by the user that runs the proxy, for example `chmod 600`. If you keep any credentials inline, protect the configuration file the same way and keep it out of version control.
+**Keep secrets out of the file.** The example reads the backend password from `password_file`. Credentials can also come from environment variables; see [credential references](../reference/configuration/client-authentication.md#credential-references). Make secret files readable only by the user that runs the proxy, for example `chmod 600`. If you keep any credentials inline, protect the configuration file the same way and keep it out of version control.
 
-**Replicas.** To send eligible reads to replicas, list them under `clusters[].replicas` and add `read_clusters` to the logical database. The binary's replicas are static: each must accept a connection at startup, and there are no replica health checks. If a replica checkout fails, the read falls back to the primary. See [Read routing](../../explanation/read-routing/) for an example and its consistency limits.
+**Replicas.** To send eligible reads to replicas, list them under `clusters[].replicas` and add `read_clusters` to the logical database. The binary's replicas are static: each must accept a connection at startup, and there are no replica health checks. If a replica checkout fails or takes longer than 50 ms, the read falls back to the primary, up to 100 fallbacks per second for each cluster; beyond that, the client's session ends with a `FATAL` error. See [Read routing](../explanation/read-routing.md) for an example and its consistency limits.
 
-Complete [YAML](https://github.com/DataDog/pg-proxy/blob/main/examples/password-auth.yaml) and [JSON](https://github.com/DataDog/pg-proxy/blob/main/examples/password-auth.json) examples are in the repository. The [settings table](../../reference/configuration/configuration-file/) lists the other options.
+Complete [YAML](https://github.com/DataDog/pg-proxy/blob/main/examples/password-auth.yaml) and [JSON](https://github.com/DataDog/pg-proxy/blob/main/examples/password-auth.json) examples are in the repository. The [settings table](../reference/configuration/configuration-file.md) lists the other options.
 
 ## 4. Size pools and sessions
 
@@ -101,7 +101,7 @@ Four limits are involved:
 
 Keep `max_conns` × the number of proxy instances below PostgreSQL's `max_connections`, for each primary and replica server, and leave headroom for administrative and other connections. Size client-session limits for the proxy's memory budget and expected workload. These caps do not open backend connections or change `max_conns`.
 
-A client that sits idle inside an open transaction keeps its backend connection. Set `idle_in_transaction_session_timeout` on the backend so stuck transactions do not hold the pool. See [Set connection and session limits](../set-pool-limits/) and [Transaction pooling](../../explanation/pooling/).
+A client that sits idle inside an open transaction keeps its backend connection. Set `idle_in_transaction_session_timeout` on the backend so stuck transactions do not hold the pool. See [Set connection and session limits](set-pool-limits.md) and [Transaction pooling](../explanation/pooling.md).
 
 ## 5. Start the proxy with telemetry
 
@@ -117,7 +117,7 @@ OTEL_SERVICE_NAME=pg-proxy OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
   ./bin/pg-proxy -config /etc/pg-proxy/proxy.yaml -telemetry otel
 ```
 
-Traces include SQL text with literal values. Restrict access to them accordingly, and leave `-trace-parameters` off unless you need bind values. See [Telemetry configuration](../../reference/observability/).
+Traces include SQL text with literal values. Restrict access to them accordingly, and leave `-trace-parameters` off unless you need bind values. See [Telemetry configuration](../reference/observability/index.md).
 
 Useful signals to watch, all prefixed with `datadog.pg_proxy.`:
 
@@ -127,8 +127,10 @@ Useful signals to watch, all prefixed with `datadog.pg_proxy.`:
 | `messages.latency_us` | Message-handling latency |
 | `sessions.connect_wait_us` | Time clients wait for a backend connection; growth means pool pressure |
 | `sessions.connections.destroyed.release_non_idle` | Connections discarded because a client left them in an unsafe state |
+| `sessions.connections.reset.would_leak` | With `reset_mode: audit`, the settings that `dynamic` would have leaked; check its `setting` tags before you switch a database to `dynamic` |
+| `sessions.connections.reset` | With `audit`, `dynamic`, or `off`, how often releases reset and why, by `reason` tag |
 
-See [Metrics](../../reference/observability/metrics/) for more.
+See [Metrics](../reference/observability/metrics.md) for more.
 
 ## 6. Add health checks
 
@@ -153,13 +155,13 @@ To restart without downtime, run at least two instances behind a TCP load balanc
 
 1. Remove the instance from the load balancer.
 2. Send `SIGTERM` and wait for the process to exit.
-3. Start it with the new configuration and wait for the health check to pass.
+3. Check the new configuration with `./bin/pg-proxy -config /etc/pg-proxy/proxy.yaml -validate-config`, then start the proxy with it and wait for the health check to pass.
 4. Add it back, then move on to the next instance.
 
-Clients must reconnect when a connection closes. Most driver pools do this automatically. A closed connection does not tell the client whether an in-flight write committed, so retry writes only when they are safe to repeat. See [Graceful shutdown](../../explanation/graceful-shutdown/).
+Clients must reconnect when a connection closes. Most driver pools do this automatically. A closed connection does not tell the client whether an in-flight write committed, so retry writes only when they are safe to repeat. See [Graceful shutdown](../explanation/graceful-shutdown.md).
 
-**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example `pg_cancel_backend` or a driver's query timeout.
+**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example a driver's cancel call or query timeout. SQL functions such as `pg_cancel_backend` are a different mechanism: they signal a PostgreSQL backend by its PID, and the PID a client receives from the proxy identifies its proxy session, not a backend.
 
 ## 8. Check compatibility before go-live
 
-Transaction pooling changes the lifetime of session state. Session-level `SET`, session-level advisory locks, `LISTEN`, and temporary tables do not behave as they do on a dedicated connection. Review [Transaction-pooling compatibility](../../reference/compatibility/) and [Limitations](../../reference/limitations/) against your application before switching traffic.
+Transaction pooling changes the lifetime of session state. Session-level `SET`, session-level advisory locks, `LISTEN`, and temporary tables do not behave as they do on a dedicated connection. Review [Transaction-pooling compatibility](../reference/compatibility.md) and [Limitations](../reference/limitations.md) against your application before switching traffic.

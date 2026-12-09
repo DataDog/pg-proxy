@@ -199,7 +199,7 @@ answer for B rules it out. An unusable error also rules it out unless another
 credential successfully reports B as primary. Conflicting successful roles or
 more than one primary IP prevent keeping B. A shutdown ban also rules B out.
 
-For a snapshot that reaches `observeSQL`, use the following order:
+For a snapshot that reaches `observeSQLRound`, use the following order:
 
 | Order and condition | Result | History changes |
 | --- | --- | --- |
@@ -325,6 +325,15 @@ Each credential's routing snapshot captures the banned IPs it skipped. Another
 credential unbanning an IP does not fill that gap: a new normal routing poll
 must actually check it. Each normal poll replaces the credential's routing
 snapshot as a whole, so a timeout replaces an old role rather than reviving it.
+Successful unbanning also records a per-IP routing boundary. Normal results
+from every credential must start after that boundary to supply routing evidence
+again. Older results do not satisfy coverage, including a poll that started
+before the ban and finished after recovery. DNS eviction removes the boundary.
+The boundary stays in the same entry after unbanning; only active entries count
+as bans. It also filters incoming health and ban evidence, including shutdown
+errors, so an old poll cannot re-ban an IP after recovery. A later timeout does
+not erase the boundary. A probe started at or before that boundary is ignored
+even if it finishes afterward; raw comparisons retain its original results.
 
 Recovery checks whether an IP can leave the banlist. It updates separate
 per-credential, per-IP ban evidence, including cached shutdowns that still veto
@@ -339,6 +348,11 @@ primary-based DNS protection. If revalidation remains delayed through another
 full absence window, the IP can still be evicted. An older recovery completion
 cannot replace newer ban evidence or erase shutdown evidence observed while
 its probe was running.
+Without a recorded recovery boundary, late shutdown evidence is also ignored
+when a successful probe for the same credential and IP started strictly after
+that shutdown probe finished. This prevents delayed results from re-banning a
+recovered primary. Overlapping or unknown-time probes still give shutdown
+precedence in that case; raw comparisons keep the original errors.
 
 For example, recovery may find that banned `ip1` is a standby while normal
 routing uses primary `ip2`. If the recovery rules allow unbanning `ip1`, the next

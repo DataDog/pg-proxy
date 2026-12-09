@@ -3407,7 +3407,7 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 			for _, target := range []*sqlHealthTarget{first, second} {
 				published = s.recordSQLComparisonPoll(trackPotential, target, 0, at, at, candidates, SQLHealthCheckOutcome{Results: results})
 				s.sqlComparisonMu.Lock()
-				s.recordSQLPollEvidenceLocked(target, at, at, SQLHealthCheckOutcome{Results: results}, sqlCompletePoll, nil)
+				s.recordSQLPollEvidenceLocked(target, at, at, candidates, SQLHealthCheckOutcome{Results: results}, sqlCompletePoll, nil)
 				s.sqlComparisonMu.Unlock()
 			}
 			// A single missing DNS response must not bypass the normal retention threshold.
@@ -3457,6 +3457,65 @@ func TestSQLComparisonIgnoresEvictedResultsButPreservesDiagnostics(t *testing.T)
 		SQLHealth: snapshot.health, SQLRetainedIPs: snapshot.retainedIPs,
 		PatroniHealth: map[string]bool{oldIP: false, newIP: true},
 	}.Matches())
+}
+
+func TestSQLRefreshOrdersRoutingSnapshotsByProbeStart(t *testing.T) {
+	const a, b = "192.0.2.1", "192.0.2.2"
+	w := newTestWorker(newMockProber(map[string][]string{"primary.local": {a, b}}, a))
+	probe := &fakeSQLHealthProber{
+		responses: map[string][]fakeSQLHealthProbeResponse{
+			a: {{}, {inRecovery: true}},
+			b: {{inRecovery: true}, {}},
+		},
+		calls: make(map[string]int),
+	}
+	checker := newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker { return checker }
+	var evaluations atomic.Int32
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	updates := w.Subscribe("primary.local", false, "app_db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			if evaluations.Add(1) == 1 {
+				close(blocked)
+				<-release
+			}
+			return validSQLHealthFeatureFlag(true)
+		},
+	})
+	health := receivePoolHealth(t, updates)
+	t.Cleanup(func() { w.Unsubscribe(updates) })
+	health.hybridPolicy = newHybridHealthPolicy(true)
+	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+	group := w.sqlHealthGroups()[0]
+	oldAt := time.Now()
+	done := make(chan struct{})
+	go func() { defer close(done); w.runSQLHealthGroup(group, oldAt, true) }()
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("first tick did not block during flag evaluation")
+	}
+	w.runSQLHealthGroup(group, time.Now(), true)
+	require.True(t, health.IsHealthy(a))
+	target := health.sqlTargetValues()[0]
+	previous := health.sqlRoutingLatest[target]
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("delayed tick did not finish")
+	}
+	require.Equal(t, 2, probe.callCount(a))
+	require.Equal(t, 2, probe.callCount(b))
+	require.True(t, health.IsHealthy(b), "the delayed tick's newer SQL evidence must replace the old primary")
+	require.False(t, health.IsHealthy(a))
+	stored := health.sqlRoutingLatest[target]
+	require.True(t, stored.StartedAt.After(previous.StartedAt))
+	require.Equal(t, oldAt, stored.ScheduledAt)
 }
 
 func TestSQLRefreshRejectsFlagEvaluationFromBeforeDisable(t *testing.T) {

@@ -158,7 +158,14 @@ func TestSQLRoutingBanlistRequiresFreshUnambiguousRecovery(t *testing.T) {
 			})
 			if tc.wantRecovered {
 				require.Len(t, changes, 1)
-				assert.Empty(t, bans)
+				assert.Empty(t, bans.bannedSnapshot())
+				assert.True(t, bans[ip].bannedAt.IsZero())
+				boundary := bans[ip].unbannedAt
+				require.Equal(t, at.Add(2*time.Second), boundary)
+				assert.Empty(t, observeRoutingBanlist(bans, []string{ip}, outcome, at.Add(3*time.Second)))
+				assert.Equal(t, boundary, bans[ip].unbannedAt, "repeated success must not invalidate fresh routing evidence")
+				assert.Empty(t, observeRoutingBanlist(bans, nil, SQLHealthCheckOutcome{}, at.Add(4*time.Second)), "evicting an unbanned entry must not emit a second unban")
+				assert.Empty(t, bans, "DNS eviction removes the recovery boundary")
 			} else {
 				assert.Empty(t, changes)
 				assert.Contains(t, bans, ip)
@@ -195,12 +202,12 @@ func TestSQLRoutingBanlistCachedShutdownVetoesLaterSuccess(t *testing.T) {
 			changes = bans.update([]string{ip}, aggregateSQLHealthCheckResults([]SQLHealthCheckResult{shutdown, success}).Outcome, fresh)
 			assert.Empty(t, changes, "cached shutdown vetoes recovery without repeating the ban event")
 			require.Contains(t, bans, ip)
-			assert.Equal(t, bannedAt, bans[ip], "cached shutdown must not advance the recovery boundary")
+			assert.Equal(t, bannedAt, bans[ip].bannedAt, "cached shutdown must not advance the recovery boundary")
 
 			// Without A's cached shutdown, the identical fresh success qualifies for recovery.
 			changes = bans.update([]string{ip}, aggregateSQLHealthCheckResults([]SQLHealthCheckResult{success}).Outcome, fresh)
 			assert.Equal(t, []SQLRoutingBanChange{{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult}}, changes)
-			assert.Empty(t, bans)
+			assert.Empty(t, bans.bannedSnapshot())
 		})
 	}
 }
@@ -223,7 +230,7 @@ func TestSQLRoutingBanlistRepeatedShutdownAdvancesRecoveryBoundary(t *testing.T)
 		ScheduledAt: at.Add(3 * time.Second), ObservedAt: at.Add(4 * time.Second), Results: success.Results,
 	})
 	require.Len(t, recovered, 1)
-	assert.NotContains(t, bans, ip)
+	assert.False(t, bans.isBanned(ip))
 }
 
 func TestSQLRoutingBanlistChangesDoNotAccumulate(t *testing.T) {
