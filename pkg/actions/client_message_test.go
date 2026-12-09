@@ -103,6 +103,7 @@ func TestDecideClientMessageActionReportsPortableHooks(t *testing.T) {
 type ClientMessageActionTest struct {
 	name                          string
 	msg                           pgproto3.FrontendMessage
+	copyIn                        bool
 	replyMsgs                     []pgproto3.BackendMessage
 	proxyMsgToPg                  pgproto3.FrontendMessage
 	wantExp                       query.ReplyExpectation
@@ -255,12 +256,14 @@ func TestClientMessageActions(t *testing.T) {
 		{
 			name:         "simple copy data",
 			msg:          &pgproto3.CopyData{},
+			copyIn:       true,
 			proxyMsgToPg: &pgproto3.CopyData{},
 			wantExp:      query.NoReply,
 		},
 		{
 			name:         "simple copy done",
 			msg:          &pgproto3.CopyDone{},
+			copyIn:       true,
 			proxyMsgToPg: &pgproto3.CopyDone{},
 			wantExp:      query.QueryReply,
 			wantFlush:    true,
@@ -268,8 +271,22 @@ func TestClientMessageActions(t *testing.T) {
 		{
 			name:         "simple copy fail",
 			msg:          &pgproto3.CopyFail{},
+			copyIn:       true,
 			proxyMsgToPg: &pgproto3.CopyFail{},
-			wantExp:      query.NoReply,
+			wantExp:      query.QueryReply,
+			wantFlush:    true,
+		},
+		{
+			name: "copy data outside copy-in",
+			msg:  &pgproto3.CopyData{},
+		},
+		{
+			name: "copy done outside copy-in",
+			msg:  &pgproto3.CopyDone{},
+		},
+		{
+			name: "copy fail outside copy-in",
+			msg:  &pgproto3.CopyFail{},
 		},
 		{
 			name:            "unexpected FunctionCall",
@@ -309,6 +326,7 @@ func TestClientMessageActions(t *testing.T) {
 			DynamicRoutingEnabled:    test.dynamicRoutingEnabled,
 			AutoPreparedStmtsEnabled: test.autoCachedEnabled,
 			PreparedStatements:       pStmtState,
+			CopyIn:                   test.copyIn,
 		}
 
 		action, err := DecideClientMessageAction(test.msg, state, Hooks{})
