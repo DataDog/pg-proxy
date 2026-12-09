@@ -5,6 +5,14 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # go.mod sets the minimum pgx version for every module that imports
+      # pg-proxy. pgx 5.12 added a method to the BatchResults interface, which
+      # breaks BatchResults mocks that do not have it yet, so keep the minimum at
+      # 5.10 until pg-proxy needs a newer feature or fix. Patch releases are
+      # still proposed. Applications that build pg-proxy can choose a newer pgx.
+      - dependency-name: "github.com/jackc/pgx/v5"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
