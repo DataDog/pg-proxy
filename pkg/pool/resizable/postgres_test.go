@@ -184,6 +184,51 @@ func TestBackendSocketLifecycle(t *testing.T) {
 		require.NoError(t, p.Resize(1))
 		require.Eventually(t, func() bool { return p.TotalConnectionsOpen() == 1 && p.Stat().IdleConns() == 1 }, time.Second, time.Millisecond)
 	})
+	t.Run("idle_checkout_validation_at_limit", func(t *testing.T) {
+		entered, permit := make(chan struct{}), make(chan struct{})
+		var armed atomic.Bool
+		var unblock sync.Once
+		p := pool(t, func(c *pgxpool.Config) {
+			c.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool {
+				if armed.CompareAndSwap(true, false) {
+					close(entered)
+					<-permit
+				}
+				return false
+			}
+		})
+		defer unblock.Do(func() { close(permit) })
+		require.NoError(t, p.Resize(2))
+		a, err := p.Acquire(ctx)
+		require.NoError(t, err)
+		b, err := p.Acquire(ctx)
+		require.NoError(t, err)
+		a.Release()
+		b.Release()
+		require.Eventually(t, func() bool { return p.Stat().IdleConns() == 2 }, time.Second, time.Millisecond)
+		armed.Store(true)
+		done := make(chan error, 1)
+		go func() {
+			c, err := p.Acquire(ctx)
+			if c != nil {
+				c.Release()
+			}
+			done <- err
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		other, err := p.Acquire(short)
+		require.NoError(t, err, "the other idle backend must stay available while the first checkout validates")
+		other.Release()
+		unblock.Do(func() { close(permit) })
+		require.NoError(t, <-done)
+		require.EqualValues(t, 2, p.TotalConnectionsOpen())
+	})
 	t.Run("cancel_in_startup_hook_at_limit", func(t *testing.T) {
 		var validations atomic.Int32
 		p := pool(t, func(c *pgxpool.Config) {

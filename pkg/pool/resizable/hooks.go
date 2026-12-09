@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -67,10 +68,9 @@ func (c *budgetConn) Close() error {
 		return net.ErrClosed
 	}
 	c.retire(true)
+	// pgconn discards the transport once Close returns, whatever its error.
 	err := c.Conn.Close()
-	if err == nil || errors.Is(err, net.ErrClosed) {
-		c.refund()
-	}
+	c.refund()
 	return err
 }
 
@@ -89,6 +89,18 @@ func installHooks(config *pgxpool.Config, gate *resizableGate) {
 	config.AfterRelease = func(c *pgx.Conn) bool {
 		keep := afterRelease == nil || afterRelease(c)
 		return !gate.retireBackend(c, !keep)
+	}
+	// pgx calls ShouldPing once it holds a resource, before any ping or
+	// PrepareConn. An idle checkout's grant stops counting here, not on return.
+	shouldPing := config.ShouldPing
+	config.ShouldPing = func(ctx context.Context, params pgxpool.ShouldPingParams) bool {
+		if a, ok := ctx.Value(admissionKey{}).(*admission); ok {
+			gate.settle(a)
+		}
+		if shouldPing != nil {
+			return shouldPing(ctx, params)
+		}
+		return params.IdleDuration > time.Second
 	}
 	beforeClose := config.BeforeClose
 	config.BeforeClose = func(c *pgx.Conn) {

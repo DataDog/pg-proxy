@@ -127,3 +127,20 @@ func TestBeforeConnectRejectionPreserved(t *testing.T) {
 	require.ErrorIs(t, cfg.BeforeConnect(t.Context(), cfg.ConnConfig.Copy()), want)
 	require.Zero(t, g.getTotalOpenConns())
 }
+
+type failingClose struct{ net.Conn }
+
+func (c failingClose) Close() error { _ = c.Conn.Close(); return errShutdown }
+
+var errShutdown = errors.New("transport shutdown failed")
+
+func TestCloseErrorStillRefundsSocket(t *testing.T) {
+	g := testGate(t, 1, nil)
+	c := testSocket(t, g)
+	c.Conn = failingClose{c.Conn}
+	require.ErrorIs(t, c.Close(), errShutdown)
+	require.Zero(t, g.getTotalOpenConns())
+	require.ErrorIs(t, c.Close(), net.ErrClosed)
+	require.Zero(t, g.getTotalOpenConns())
+	require.NoError(t, g.reserve(nil))
+}

@@ -135,6 +135,16 @@ func (g *resizableGate) consumeGrant(a *admission) {
 	}
 }
 
+// settle releases a grant whose caller now holds a pgx resource.
+func (g *resizableGate) settle(a *admission) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if a.gate == g && a.pending {
+		g.consumeGrant(a)
+		g.hint()
+	}
+}
+
 func (g *resizableGate) enqueue(a *admission) {
 	if a.ready == nil {
 		a.ready = make(chan struct{}, 1)
