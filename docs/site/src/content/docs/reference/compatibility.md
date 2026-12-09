@@ -58,7 +58,7 @@ This is not a complete reset of PostgreSQL session state: in every mode, it does
 
 The reset is also what discards the unnamed prepared statement. After a release where `dynamic` or `off` skipped the reset, the next checkout of that connection closes the unnamed statement before the client's first request that expects a reply, so a client cannot run the previous client's unnamed statement. A simple query needs no close, because it discards the unnamed statement itself.
 
-Client-issued `DISCARD ALL` or `DEALLOCATE ALL` can remove backend statements independently of the proxy's inventory. Do not use them as a replacement for the driver's protocol-level statement close operation.
+A client's `DISCARD ALL` or `DEALLOCATE ALL` removes every statement on its backend connection, including those that other clients reuse. The proxy sees the command's reply, forgets the client's statement names, and parses each statement again the next time a client uses it on that connection. Prefer the driver's protocol-level statement close operation, which leaves the backend statement for reuse.
 
 ## Related reference
 

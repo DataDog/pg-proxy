@@ -14,6 +14,7 @@ import (
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/actions"
 	"github.com/DataDog/pg-proxy/pkg/classifier"
+	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
 // ClientMessageAction is the portable action selected for a frontend message.
@@ -71,7 +72,16 @@ func (s *Session) actionState() actions.State {
 		DynamicRoutingEnabled:    s.dynamicRoutingEnabled,
 		AutoPreparedStmtsEnabled: s.autoPreparedStatementsEnabled(),
 		PreparedStatements:       s.pStmtState,
+		TxStatus:                 s.txStatus(),
 	}
+}
+
+// txStatus returns the held link's transaction status, or NoTxStatus without one.
+func (s *Session) txStatus() query.TxStatus {
+	if held := s.link.bare(); held != nil {
+		return held.TxStatus()
+	}
+	return query.NoTxStatus
 }
 
 // NewFlushErrorAction returns a ClientMessageAction that ensures PostgreSQL flushes pending messages

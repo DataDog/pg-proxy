@@ -27,6 +27,7 @@ type linkProtocol interface {
 	RecordNewNamedPreparedStmt(preparedStatement prepared.PreparedStatement) error
 	RecordExistingNamedPreparedStmtUsed(preparedStatement prepared.PreparedStatement) error
 	HasExistingNamedPreparedStmt(preparedStatement prepared.PreparedStatement) bool
+	ForgetNamedPreparedStmts()
 }
 
 // linkSender is the part of a link a traffic mirror must observe.

@@ -65,6 +65,9 @@ type PgMessageAction struct {
 	ReleaseLinkIfIdle bool
 	// Add a new prepared statement to the list of successfully parsed named prepared statements.
 	AddNewPreparedStatement bool
+	// If NamedStmtsDropped is true, Postgres reported a DEALLOCATE ALL or DISCARD ALL,
+	// which dropped every named prepared statement on the connection.
+	NamedStmtsDropped bool
 }
 
 // DecidePgMessageAction returns the set of actions to take to handle a message received
@@ -105,6 +108,7 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.CommandComplete:
+		action.NamedStmtsDropped = DropsNamedStmts(m.CommandTag)
 		if expectation == ExecuteReply {
 			action.ResolveReplyExpectation = true
 		} else if expectation == QueryReply {
@@ -246,4 +250,10 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 	}
 
 	return action, nil
+}
+
+// DropsNamedStmts reports whether a CommandComplete tag is that of a statement
+// that drops every named prepared statement in the session.
+func DropsNamedStmts(commandTag []byte) bool {
+	return string(commandTag) == "DEALLOCATE ALL" || string(commandTag) == "DISCARD ALL"
 }

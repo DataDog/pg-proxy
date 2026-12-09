@@ -47,12 +47,12 @@ This option defaults to `false`. It applies to extended-protocol statements; it 
 
 ## Closing and retaining statements
 
-A protocol `Close` removes a named statement from the client's mapping. The backend copy can remain available for reuse. When a backend connection is released, the link removes excess cached statements using usage and recency information.
+A protocol `Close` removes a named statement from the client's mapping. The backend copy can remain available for reuse. A simple query that is a single `DEALLOCATE name` or `DEALLOCATE PREPARE name` of a protocol-level statement works the same way: the proxy answers it without sending it to PostgreSQL, unless the transaction has failed. When a backend connection is released, the link removes excess cached statements using usage and recency information.
 
 The session runtime supplies a retention threshold of `100` statements per backend connection. Cleanup happens on release, so this is not a hard cap at every point during a transaction.
 
 ## Boundaries
 
-This mechanism handles protocol-level prepared statements. SQL commands such as `PREPARE`, `EXECUTE`, and `DEALLOCATE` sent as query text do not use the same name mapping. Do not rely on SQL-level prepared statements surviving across transactions.
+This mechanism handles protocol-level prepared statements. SQL commands such as `PREPARE` and `EXECUTE` sent as query text do not use the same name mapping, and neither does a `DEALLOCATE` of a name the client did not prepare through the protocol. Do not rely on SQL-level prepared statements surviving across transactions.
 
 Changing SQL comments for every execution also changes the statement's identity. Per-query trace comments on named statements reduce reuse; see [Tracing](../reference/observability/tracing.md).

@@ -575,3 +575,64 @@ func TestPingShortcutBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLDeallocateOfAClientStatement(t *testing.T) {
+	newState := func() State {
+		stmts := prepared.CreateProxyPreparedStmtsState(nil)
+		if err := stmts.AddConfirmedNamedStmt(CreateProxyPreparedStmt("stmt", "SELECT 1", nil, false)); err != nil {
+			t.Fatal(err)
+		}
+		return State{PreparedStatements: stmts}
+	}
+	reply := func(txStatus byte) *ClientMessageAction {
+		return &ClientMessageAction{
+			ReplyMsgsToClient: []pgproto3.BackendMessage{
+				&pgproto3.CommandComplete{CommandTag: []byte("DEALLOCATE")},
+				&pgproto3.ReadyForQuery{TxStatus: txStatus},
+			},
+			DeallocatePreparedStmt:        CreateProxyPreparedStmt("stmt", "SELECT 1", nil, false),
+			InvalidateUnnamedPreparedStmt: true,
+		}
+	}
+	forwarded := func(sql string) ClientMessageAction {
+		return ClientMessageAction{
+			ProxyMsgToPg:                  &pgproto3.Query{String: sql},
+			AddReplyExpectation:           query.QueryReply,
+			FlushPostgres:                 true,
+			InvalidateUnnamedPreparedStmt: true,
+		}
+	}
+	withLink := func(txStatus query.TxStatus) func(State) State {
+		return func(s State) State {
+			s.HasLink, s.TxStatus = true, txStatus
+			return s
+		}
+	}
+	cases := []struct {
+		name  string
+		sql   string
+		state func(State) State
+		want  ClientMessageAction
+	}{
+		{"without a link", "DEALLOCATE stmt", nil, *reply('I')},
+		{"with PREPARE", "DEALLOCATE PREPARE stmt;", nil, *reply('I')},
+		{"in a transaction", "DEALLOCATE stmt", withLink(query.InTransaction),
+			ClientMessageAction{ProxyMsgToPg: &pgproto3.Flush{}, FlushPostgres: true, AfterFlushAction: reply('T')}},
+		{"in a failed transaction", "DEALLOCATE stmt", withLink(query.InErroredTransaction), forwarded("DEALLOCATE stmt")},
+		{"an unknown name", "DEALLOCATE other", nil, forwarded("DEALLOCATE other")},
+		{"a name that differs in case", `DEALLOCATE "STMT"`, nil, forwarded(`DEALLOCATE "STMT"`)},
+		{"ALL", "DEALLOCATE ALL", nil, forwarded("DEALLOCATE ALL")},
+		{"with another statement", "DEALLOCATE stmt; SELECT 1", nil, forwarded("DEALLOCATE stmt; SELECT 1")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			state := newState()
+			if c.state != nil {
+				state = c.state(state)
+			}
+			action, err := DecideClientMessageAction(&pgproto3.Query{String: c.sql}, state, Hooks{})
+			assert.NoError(t, err)
+			assert.True(t, reflect.DeepEqual(action, c.want), "got %#v\nwant %#v", action, c.want)
+		})
+	}
+}
