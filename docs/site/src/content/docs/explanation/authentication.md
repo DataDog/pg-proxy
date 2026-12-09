@@ -14,9 +14,9 @@ Authentication decides whether a client may connect. TLS protects traffic on the
 The binary has two modes:
 
 - **Trust mode** (default). The proxy listens only on loopback and accepts any client that connects with the backend user name. Use it only for local development.
-- **Password mode.** With `proxy.password_auth_enabled`, clients authenticate with SCRAM-SHA-256 as users listed in the configuration file. Each user lists the logical databases it may use. TLS is required, and the proxy may listen on any address.
+- **Password mode.** With `proxy.password_auth_enabled`, clients authenticate with SCRAM-SHA-256 as users listed in the configuration file. Each user lists the logical databases it may use. TLS is required, and the proxy may listen on any IP address.
 
-Proxy users are separate from backend roles: every client of a logical database runs its queries as that database's configured backend user. See [Client authentication](../../reference/configuration/client-authentication/) and [Client TLS](../../reference/configuration/client-tls/) to set them up.
+Proxy users are separate from backend roles: every client of a logical database runs its queries as that database's configured backend user. See [Client authentication](../reference/configuration/client-authentication.md) and [Client TLS](../reference/configuration/client-tls.md) to set them up.
 
 ## In the Go library
 
@@ -45,8 +45,8 @@ PG Proxy's built-in SCRAM helper currently offers only `SCRAM-SHA-256`. A client
 
 Support varies across poolers. As checked in October 2026, [PgBouncer's SCRAM implementation](https://github.com/pgbouncer/pgbouncer/blob/master/src/scram.c) also rejects clients that require channel binding. This is not a constraint of pooling itself; check the implementation and version when comparing authentication support.
 
-See [Go library configuration](../../reference/configuration/library/) for listener integration and [Limitations](../../reference/limitations/) for other compatibility boundaries.
+See [Go library configuration](../reference/configuration/library.md) for listener integration and [Limitations](../reference/limitations.md) for other compatibility boundaries.
 
 ## Startup diagnostics
 
-Resolver hooks should wrap `listener.ErrLogicalDatabaseNotConfigured` or `listener.ErrBackendNotReady` so these failures log `reason=logical_database_not_configured` or `reason=backend_not_ready`. Client responses remain generic. Hooks should log safe resource and verified identity details where available; arbitrary hook errors and authentication payloads must stay out of client responses and startup logs.
+If you call `listener.New` directly, its `Config.Hooks.ResolveStartup` function should wrap `listener.ErrLogicalDatabaseNotConfigured` or `listener.ErrBackendNotReady` so these failures log `reason=logical_database_not_configured` or `reason=backend_not_ready`. `pkg/server` already does this. Client responses remain generic. Hooks should log safe resource and verified identity details where available; arbitrary hook errors and authentication payloads must stay out of client responses and startup logs.

@@ -44,6 +44,17 @@ type DatabaseSettings struct {
 	// ConnectionOptions is a map of connection options to be passed to the Postgres driver
 	// as libpq options (-c key=value). Nil inherits PGOPTIONS; an empty map clears it.
 	ConnectionOptions map[string]string `mapstructure:"connection_options" json:"connectionOptions" yaml:"connection_options"`
+	// ResetMode selects how a backend connection is reset when it returns to
+	// the pool. Empty selects the library default, ResetAlways. See ResetMode.
+	ResetMode ResetMode `mapstructure:"reset_mode" json:"resetMode,omitempty" yaml:"reset_mode,omitempty"`
+	// ResetAuditSettings adds custom settings, each named prefix.name, to the
+	// settings that ResetAudit checks on every audited release. pg_settings does
+	// not list custom settings, so its sampled full check cannot find them.
+	ResetAuditSettings []string `mapstructure:"reset_audit_settings" json:"resetAuditSettings,omitempty" yaml:"reset_audit_settings,omitempty"`
+	// ResetAuditRate is the share, from 0 to 1, of the releases ResetDynamic
+	// would skip that ResetAudit checks. The others get the plain reset. Zero
+	// selects the library default, a tenth.
+	ResetAuditRate float64 `mapstructure:"reset_audit_rate" json:"resetAuditRate,omitempty" yaml:"reset_audit_rate,omitempty"`
 }
 
 // PoolConfig contains additional standalone pool tuning options.
@@ -93,6 +104,14 @@ type ProxySettings struct {
 	JWTAuthEnabled        bool   `mapstructure:"jwt_auth_enabled" json:"jwtAuthEnabled" yaml:"jwt_auth_enabled"`
 	TLSRequired           bool   `mapstructure:"tls_required" json:"tlsRequired" yaml:"tls_required"`
 	PostgresMsgBufferSize int32  `mapstructure:"postgres_msg_pg_size" json:"postgresMsgBufferSize" yaml:"postgres_msg_buffer_size"`
+	// ClientDisconnectTimer makes each session check for a client disconnect
+	// during a backend checkout with one reusable timer, instead of a goroutine
+	// and a ticker for each checkout. False keeps the goroutine.
+	ClientDisconnectTimer bool `mapstructure:"client_disconnect_timer" json:"clientDisconnectTimer,omitempty" yaml:"client_disconnect_timer,omitempty"`
+	// ReplyBufferPool lets a reply of 512 bytes or more continue in a buffer from
+	// a pool that all sessions share, so that replies of many rows do not grow a
+	// new buffer each time. Off by default.
+	ReplyBufferPool bool `mapstructure:"reply_buffer_pool" json:"replyBufferPool,omitempty" yaml:"reply_buffer_pool,omitempty"`
 }
 
 // Proxy contains listener settings and TLS certificate file paths.

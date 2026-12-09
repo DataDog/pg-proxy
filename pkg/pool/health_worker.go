@@ -233,6 +233,9 @@ type SQLFallback struct {
 	TimeoutType      string
 	CachedPatroniAge time.Duration
 	HasCachedPatroni bool
+	// IndeterminateErrors contains unresolved, eligible probe errors for this decision.
+	// These may be cached observations; they are not necessarily new probe completions.
+	IndeterminateErrors []SQLHealthCheckResult
 }
 
 // SQLHealthWorkerHooks reports hybrid-routing decisions and leader-publication timing.
@@ -1375,10 +1378,11 @@ func (w *HealthWorker) reportHybridDecision(
 	}
 	if reportIteration && decision.routingResult == SQLRoutingResultCachedFallback && w.sqlHooks.CachedFallback != nil {
 		w.sqlHooks.CachedFallback(SQLFallback{
-			Reason:           decision.fallbackReason,
-			TimeoutType:      decision.timeoutType,
-			CachedPatroniAge: decision.cachedAge,
-			HasCachedPatroni: decision.hasCachedAge,
+			Reason:              decision.fallbackReason,
+			TimeoutType:         decision.timeoutType,
+			CachedPatroniAge:    decision.cachedAge,
+			HasCachedPatroni:    decision.hasCachedAge,
+			IndeterminateErrors: decision.fallbackErrors,
 		}, tags)
 	}
 	if decision.routingComparison != nil && w.sqlHooks.LeaderRoutingCompared != nil {

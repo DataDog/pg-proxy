@@ -48,7 +48,7 @@ When the page is ready to publish, add it to the relevant sidebar group in `astr
 
 For unfinished pages, add `draft: true` to the frontmatter. View the draft at its URL with the development server; production builds and search exclude it. Keep it out of the explicit sidebar and published page links until the draft flag is removed.
 
-Link to other pages with relative URLs, such as `../../how-to/local-development/` from `explanation/pooling.md`, so the site works at any path prefix. Link to repository files with full `https://github.com/DataDog/pg-proxy/blob/main/...` URLs.
+Link to other pages by their Markdown file with a relative path, such as `../how-to/local-development.md` from `explanation/pooling.md`. The link then works on GitHub, and the build rewrites it to a relative site URL so the site works at any path prefix. The build fails on site-style links such as `../../how-to/local-development/`. Link to repository files with full `https://github.com/DataDog/pg-proxy/blob/main/...` URLs.
 
 Sidebar page entries use `{ slug: "path/to/page" }` so their labels match the page title. Set the title in the page frontmatter rather than adding a separate navigation label.
 

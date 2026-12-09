@@ -18,7 +18,8 @@ valid TLS certificate/key pair. JSON calls these `passwordAuthEnabled` and
 including `0.0.0.0:15432` and `[::]:15432`. Authentication requires TLS even on
 loopback. JWT authentication remains a separate, unsupported mode.
 
-Each `users` entry requires a unique `static_credentials.username`, exactly one
+Each `users` entry requires a unique `static_credentials.username` of at most
+256 bytes, with no NUL byte, exactly one
 `password` or `scram_sha_256`, and an explicit list of logical `databases`.
 JSON uses `staticCredentials` and `scramSHA256`. Usernames and database names
 match exactly, including case. Unknown users and databases outside the user's
@@ -144,7 +145,7 @@ output directly to a `scram_sha_256_file`.
 This is a feature of the `pg-proxy` binary only. `pkg/config` and its
 `ReadJSON`/`ReadYAML` readers accept inline credentials only; embedding
 applications resolve their own references. See
-[adapting configuration](../adapting-configuration/).
+[adapting configuration](adapting-configuration.md).
 
 ## Connecting
 
@@ -155,7 +156,7 @@ psql "host=proxy.example.com port=15432 dbname=orders user=alice sslmode=verify-
 ```
 
 Enter Alice's client password when prompted. Bob uses `user=bob` and his client
-password. Neither client needs a backend password. See [client TLS](../client-tls/)
+password. Neither client needs a backend password. See [client TLS](client-tls.md)
 for certificate setup. SCRAM-SHA-256-PLUS/channel binding is not implemented.
 
 ## Defaults and failures

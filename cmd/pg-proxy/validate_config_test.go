@@ -39,6 +39,7 @@ func TestValidateConfigProcess(t *testing.T) {
 	}{
 		{"valid without network", string(data), "configuration valid", true},
 		{"invalid schema", `{"proxy":{"tlsRequred":true}}`, "proxy.tlsRequred", false},
+		{"duplicate JSON field", `{"proxy":{"tlsRequired":true,"tlsRequired":false}}`, "duplicate field", false},
 		{"invalid topology", `{"databases":[]}`, "must not be empty", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -98,6 +99,18 @@ func TestValidateConfigUsesStartupChecks(t *testing.T) {
 	shared.Proxy.TLSKeyFile = "does-not-exist.key"
 	_, err = (config{}).withSharedConfig(shared)
 	require.ErrorContains(t, err, "proxy.tls_cert_file")
+}
+
+func TestDuplicateJSONFieldsRejectedAtStartupAndValidation(t *testing.T) {
+	path := writeConfig(t, "json", `{"proxy":{"tlsRequired":true,"tlsRequired":false}}`)
+	for _, validateOnly := range []bool{false, true} {
+		args := []string{"-config", path, "-telemetry", "none"}
+		if validateOnly {
+			args = append(args, "-validate-config")
+		}
+		_, err := parseConfig(args)
+		require.ErrorContains(t, err, "duplicate field")
+	}
 }
 
 func TestValidateConfigReportsAllLocalIssues(t *testing.T) {
@@ -252,4 +265,26 @@ func TestValidationAcceptsTelemetryOverridesWithoutStartingProviders(t *testing.
 			require.True(t, cfg.validateOnly)
 		})
 	}
+}
+
+func TestResetModeConfiguration(t *testing.T) {
+	shared := ossConfig()
+	shared.Databases[0].ResetMode = pgconfig.ResetAudit
+	shared.Databases[0].ResetAuditSettings = []string{"app.tenant_id"}
+	cfg, err := (config{}).withSharedConfig(shared)
+	require.NoError(t, err)
+	require.Equal(t, pgconfig.ResetAudit, cfg.resets[shared.Databases[0].Name].Mode())
+
+	shared = ossConfig()
+	shared.Databases[0].ResetMode = "sometimes"
+	shared.Databases[0].ResetAuditSettings = []string{"work_mem"}
+	shared.Databases[0].ResetAuditRate = 2
+	_, err = (config{}).withSharedConfig(shared)
+	require.ErrorContains(t, err, `databases[0]: reset_mode: unknown mode "sometimes"; use one of always, audit, dynamic, off`)
+	require.ErrorContains(t, err, `databases[0]: reset_audit_settings[0]: "work_mem" is not a custom setting name`)
+	require.ErrorContains(t, err, `databases[0]: reset_audit_rate: 2 is not between 0 and 1`)
+
+	cfg, err = (config{}).withSharedConfig(ossConfig())
+	require.NoError(t, err)
+	require.Equal(t, pgconfig.ResetAlways, cfg.resets[shared.Databases[0].Name].Mode(), "an unset mode resets always")
 }

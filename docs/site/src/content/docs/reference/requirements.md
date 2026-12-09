@@ -28,13 +28,19 @@ CI builds and tests on Linux (Ubuntu 24.04, x86-64). The binary also builds and 
 
 | PostgreSQL | Status |
 | --- | --- |
-| 14 | Tested in CI on every change. |
-| 15, 16, 17, 18 | The full integration suite passes. Not yet tested in CI. |
+| 14, 18 | The integration and PostgreSQL regression suites run in CI on every change. |
+| 15, 16, 17 | The PostgreSQL regression suite runs in CI on every change. The full integration suite passes, but CI does not run it on these versions. |
 | 13 and older | Not tested. |
 
-PG Proxy speaks PostgreSQL wire protocol version 3.0, which every supported PostgreSQL version uses. Features that depend on session state have limits under transaction pooling; see [Transaction-pooling compatibility](../compatibility/).
+PG Proxy speaks PostgreSQL wire protocol version 3.0, which every supported PostgreSQL version uses. Features that depend on session state have limits under transaction pooling; see [Transaction-pooling compatibility](compatibility.md).
 
-To run the integration suite against another version, set `PG_PROXY_TEST_POSTGRES_IMAGE`:
+The integration suite runs against PostgreSQL 14 by default. To run it against another version that CI tests, set `PG_PROXY_TEST_POSTGRES_MAJOR`. It selects that version's image, pinned by digest in [internal/itest/images.go](https://github.com/DataDog/pg-proxy/blob/main/internal/itest/images.go):
+
+```sh
+PG_PROXY_TEST_POSTGRES_MAJOR=18 go test -tags=integration -count=1 ./...
+```
+
+To run it against any other image, set `PG_PROXY_TEST_POSTGRES_IMAGE`. It takes precedence over `PG_PROXY_TEST_POSTGRES_MAJOR`:
 
 ```sh
 PG_PROXY_TEST_POSTGRES_IMAGE=postgres:17-bookworm go test -tags=integration -count=1 ./...
@@ -46,9 +52,10 @@ Any PostgreSQL driver that uses protocol version 3.0 can connect, including libp
 
 | Client feature | Support |
 | --- | --- |
-| TLS (`sslmode`) | Supported. See [Client TLS](../configuration/client-tls/). |
-| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`. |
+| TLS (`sslmode`) | Supported. See [Client TLS](configuration/client-tls.md). |
+| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`, which also requires client TLS. See [Client authentication](configuration/client-authentication.md). |
 | SCRAM-SHA-256-PLUS (channel binding) | Not supported. Clients that require it (`channel_binding=require`) cannot connect. |
 | MD5, GSSAPI, SSPI, client certificates | Not supported. |
-| Named and unnamed prepared statements | Supported across backend connections. See [Prepared statements](../../explanation/prepared-statements/). |
-| Query cancellation | Supported. |
+| Protocol-level prepared statements, named and unnamed | Supported across backend connections. See [Prepared statements](../explanation/prepared-statements.md). |
+| SQL `PREPARE` and `EXECUTE` | Not kept across transactions. See [Transaction-pooling compatibility](compatibility.md). |
+| Query cancellation | Supported when the cancel request reaches the proxy instance that holds the session. See [Run in production](../how-to/run-in-production.md#7-restart-and-roll-out-changes). |

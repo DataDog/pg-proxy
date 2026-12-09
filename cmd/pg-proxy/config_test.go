@@ -53,7 +53,7 @@ func TestReadSharedConfigFiles(t *testing.T) {
 	}
 	t.Setenv("PG_PROXY_BACKEND_URL", "invalid-and-must-be-ignored")
 	for extension, contents := range map[string]string{
-		"json": `{"databases":[{"name":"primary","host":"localhost","dbName":"postgres","username":"postgres","password":"test-password","maxConns":2,"connectionOptions":{"statement_timeout":"5s"}}],"clusters":{"orders":{"primary":"primary"}},"logicalDatabases":{"client-db":{"cluster":"orders"}},"proxy":{"listenerAddress":"127.0.0.1:0","postgresMsgBufferSize":4096}}`,
+		"json": `{"databases":[{"name":"primary","host":"localhost","dbName":"postgres","username":"postgres","password":"test-password","maxConns":2,"connectionOptions":{"statement_timeout":"5s"}}],"clusters":{"orders":{"primary":"primary"}},"logicalDatabases":{"client-db":{"cluster":"orders"}},"proxy":{"listenerAddress":"127.0.0.1:0","postgresMsgBufferSize":4096,"clientDisconnectTimer":true}}`,
 		"yaml": `databases:
 - name: primary
   host: localhost
@@ -69,6 +69,7 @@ logical_databases:
 proxy:
   listener_address: '127.0.0.1:0'
   postgres_msg_buffer_size: 4096
+  client_disconnect_timer: true
 `,
 	} {
 		t.Run(extension, func(t *testing.T) {
@@ -85,6 +86,7 @@ proxy:
 			require.Equal(t, "primary", cfg.clusters["orders"].Primary)
 			require.Equal(t, "127.0.0.1:0", cfg.listenAddress)
 			require.Equal(t, 4096, cfg.messageBufferSize)
+			require.True(t, cfg.clientDisconnectTimer)
 			require.Equal(t, "test-password", cfg.databases["primary"].ConnConfig.Password)
 			require.Equal(t, int32(2), cfg.databases["primary"].MaxConns)
 			require.Equal(t, "-c statement_timeout=5s", cfg.databases["primary"].ConnConfig.RuntimeParams["options"])
@@ -94,6 +96,17 @@ proxy:
 			}
 		})
 	}
+}
+
+func TestClientDisconnectTimerDefaultsOff(t *testing.T) {
+	for _, signal := range []string{"TRACES", "METRICS", "LOGS"} {
+		t.Setenv("OTEL_"+signal+"_EXPORTER", "")
+	}
+	data, err := json.Marshal(ossConfig())
+	require.NoError(t, err)
+	cfg, err := parseConfig([]string{"-config", writeConfig(t, "json", string(data))})
+	require.NoError(t, err)
+	require.False(t, cfg.clientDisconnectTimer)
 }
 
 func TestTelemetryEnvironmentConfig(t *testing.T) {
@@ -470,6 +483,53 @@ func TestTraceParameterSelection(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.capture, cfg.telemetry.CaptureBindParameters, "args: %v", args)
 		}
+	}
+}
+
+func TestDatadogChildSpanMode(t *testing.T) {
+	data, err := json.Marshal(ossConfig())
+	require.NoError(t, err)
+	path := writeConfig(t, "json", string(data))
+	for _, env := range []string{"DD_SPAN_SAMPLING_RULES", "DD_SPAN_SAMPLING_RULES_FILE", "OTEL_TRACES_EXPORTER"} {
+		t.Setenv(env, "")
+	}
+	for _, tc := range []struct{ telemetry, mode, errorText string }{
+		{"datadog", "", ""},
+		{"datadog", "full", ""},
+		{"none", "full", ""},
+		{"datadog", "sampled", ""},
+		{"otel", "sampled", "requires -telemetry datadog"},
+		{"none", "sampled", "requires -telemetry datadog"},
+		{"datadog", "invalid", "must be full or sampled"},
+	} {
+		args := []string{"-config", path, "-telemetry", tc.telemetry}
+		if tc.mode != "" {
+			args = append(args, "-child-span-mode", tc.mode)
+		}
+		cfg, err := parseConfig(args)
+		if tc.errorText != "" {
+			require.ErrorContains(t, err, tc.errorText)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, tc.mode, string(cfg.telemetry.ChildSpanMode))
+		}
+	}
+	for key, value := range map[string]string{
+		"DD_SPAN_SAMPLING_RULES":      `[{"sample_rate":1}]`,
+		"DD_SPAN_SAMPLING_RULES_FILE": "rules.json",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			args := []string{"-config", path, "-telemetry", "datadog"}
+			cfg, err := parseConfig(args)
+			require.NoError(t, err)
+			require.Empty(t, cfg.telemetry.ChildSpanMode)
+			_, err = parseConfig(append(args, "-child-span-mode", "full"))
+			require.NoError(t, err)
+			cfg, err = parseConfig(append(args, "-child-span-mode", "sampled"))
+			require.NoError(t, err)
+			require.Equal(t, "sampled", string(cfg.telemetry.ChildSpanMode))
+		})
 	}
 }
 

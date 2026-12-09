@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/listener"
@@ -39,8 +40,31 @@ type SessionInfo struct {
 	PassthroughUser bool
 }
 
+// SessionObserverFactory builds an optional read-only observer for one
+// authenticated session. Returning nil disables that observer for the session.
+type SessionObserverFactory func(SessionInfo) session.Observer
+
+// newSessionObserver runs one observer factory. A nil factory, a nil observer or
+// a panic leaves that observer out of the session; a panic is counted and logged
+// instead of failing the connection.
+func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (observer session.Observer) {
+	if factory == nil {
+		return nil
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = pgproxy.Metrics().Count(session.MetricObserverPanic, 1, []string{"hook:factory"}, 1)
+			pgproxy.Logger().Error("session observer factory panicked; observer disabled",
+				"database", info.LogicalDatabase, "panic", recovered, "stack", string(debug.Stack()))
+		}
+	}()
+	return factory(info)
+}
+
 // SessionExtensions configures optional hooks and link decoration independently.
 // Its zero value leaves the portable session path unchanged.
+//
+// Deprecated: use Observers on RuntimeConfig instead.
 type SessionExtensions struct {
 	Hooks        session.Hooks
 	DecorateLink bool
@@ -48,6 +72,8 @@ type SessionExtensions struct {
 
 // SessionExtensionsFactory configures extensions for one authenticated session.
 // A nil factory leaves the portable session path unchanged.
+//
+// Deprecated: use SessionObserverFactory instead.
 type SessionExtensionsFactory func(SessionInfo) SessionExtensions
 
 // RuntimeConfig supplies routing inventory and application session integrations.
@@ -57,6 +83,7 @@ type RuntimeConfig struct {
 	// ParameterStatuses optionally updates a private copy of backend parameters in place.
 	// The callback must not retain the map.
 	ParameterStatuses func(map[string]string)
+	Observers         []SessionObserverFactory
 	SessionExtensions SessionExtensionsFactory
 	RandomInt         func(int) int
 	Mirroring         session.Mirroring
@@ -84,6 +111,7 @@ func (s ResolvedStartup) BackendCluster() string { return s.logicalDatabase.Clus
 // NewRuntime composes session construction around the caller-owned inventory.
 // Inventory is required. Optional integrations keep session's existing defaults.
 func NewRuntime(cfg RuntimeConfig) *Runtime {
+	cfg.Observers = append([]SessionObserverFactory(nil), cfg.Observers...) // the caller keeps its slice
 	return &Runtime{cfg: cfg, mirrorBudget: mirror.NewBudget(mirror.ComputeBudget())}
 }
 
@@ -128,14 +156,21 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		resolved.logicalDatabase,
 	)
 	readStates, _ := r.ResolveReadStates(resolved.logicalDatabase.ReadClusters)
+	info := SessionInfo{
+		User:            cfg.Request.User,
+		LogicalDatabase: cfg.Resolved.LogicalDatabase,
+		Service:         cfg.Service,
+		PassthroughUser: cfg.Request.Options.PassthroughUser,
+	}
 	var extensions SessionExtensions
 	if r.cfg.SessionExtensions != nil {
-		extensions = r.cfg.SessionExtensions(SessionInfo{
-			User:            cfg.Request.User,
-			LogicalDatabase: cfg.Resolved.LogicalDatabase,
-			Service:         cfg.Service,
-			PassthroughUser: cfg.Request.Options.PassthroughUser,
-		})
+		extensions = r.cfg.SessionExtensions(info)
+	}
+	var observers []session.Observer
+	for _, factory := range r.cfg.Observers {
+		if observer := newSessionObserver(factory, info); observer != nil {
+			observers = append(observers, observer)
+		}
 	}
 	session := session.New(session.Config{
 		Context:                  cfg.Context,
@@ -151,6 +186,8 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		Backend:                  resolved.backend.SessionBackend(),
 		DynamicRoutingEnabled:    dynamicRoutingEnabled,
 		PostgresMsgBufferSize:    r.cfg.Settings.PostgresMessageBufferSize,
+		ClientDisconnectTimer:    r.cfg.Settings.ClientDisconnectTimer,
+		ReplyBufferPool:          r.cfg.Settings.ReplyBufferPool,
 		PassthroughUser:          cfg.Request.Options.PassthroughUser,
 		Priority:                 cfg.Request.Options.Priority,
 		ReadStates:               readStates,
@@ -162,6 +199,7 @@ func (r *Runtime) NewSession(cfg listener.SessionConfig[ResolvedStartup]) (liste
 		Metrics:                  r.cfg.Metrics,
 		EnableTraceParameters:    r.cfg.EnableTraceParameters,
 		Hooks:                    extensions.Hooks,
+		Observers:                observers,
 		DecorateLink:             extensions.DecorateLink,
 	})
 	return session, nil

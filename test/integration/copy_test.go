@@ -9,12 +9,12 @@ package integration
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-// Known COPY bugs. Each case that hits one still runs against PostgreSQL
-// directly; remove proxySkip to reproduce it through the proxy.
+// Known COPY bugs, for protocolCase.proxySkip.
 const (
 	copyInUnderExecute = "TODO: proxy rejects CopyInResponse while it expects ExecuteReply " +
 		"and closes the client connection without an ErrorResponse (#12 reported 08006)"
@@ -69,7 +69,7 @@ func TestCopy(t *testing.T) {
 			ready(&pgproto3.Query{String: copyTo}),
 			selectRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				textCopyIn,
 				[]string{"CommandComplete COPY 3", "ReadyForQuery I"},
@@ -94,7 +94,7 @@ func TestCopy(t *testing.T) {
 			),
 			selectRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				[]string{"CopyInResponse 1 [1 1]"},
 				[]string{"CommandComplete COPY 2", "ReadyForQuery I"},
@@ -102,16 +102,29 @@ func TestCopy(t *testing.T) {
 			)
 		},
 	}, {
-		// Each error ends the COPY and the rows it copied, and the CopyData and
-		// CopyDone the client still sends are ignored.
-		name:      "simple errors",
-		setup:     setup,
-		proxySkip: copyFailNotFlushed,
+		// CopyFail ends the COPY and the rows it copied, and the CopyData and
+		// CopyDone the client still sends are ignored. A short step timeout
+		// turns a missing reply into a failure rather than a long wait.
+		name:        "simple CopyFail",
+		setup:       setup,
+		proxySkip:   copyFailNotFlushed,
+		stepTimeout: 2 * time.Second,
 		steps: []step{
 			copyIn(&pgproto3.Query{String: copyFrom}),
 			ready(clientFail...),
 			ready(&pgproto3.CopyData{Data: []byte("leftover\n")}, &pgproto3.CopyDone{},
 				countQuery),
+		},
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+			requireReplies(t, replies,
+				textCopyIn, []string{"ErrorResponse 57014", "ReadyForQuery I"}, zeroCount,
+			)
+		},
+	}, {
+		// Each data error ends the COPY and the rows it copied.
+		name:  "simple data errors",
+		setup: setup,
+		steps: []step{
 			copyIn(&pgproto3.Query{String: copyFrom}),
 			ready(badInt, &pgproto3.CopyDone{}),
 			countRows,
@@ -119,9 +132,8 @@ func TestCopy(t *testing.T) {
 			ready(duplicate, &pgproto3.CopyDone{}),
 			countRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
-				textCopyIn, []string{"ErrorResponse 57014", "ReadyForQuery I"}, zeroCount,
 				textCopyIn, []string{"ErrorResponse 22P02", "ReadyForQuery I"}, zeroCount,
 				textCopyIn, []string{"ErrorResponse 23505", "ReadyForQuery I"}, zeroCount,
 			)
@@ -140,7 +152,7 @@ func TestCopy(t *testing.T) {
 			ready(&pgproto3.Sync{}),
 			selectRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				extendedCopyIn,
 				[]string{"CommandComplete COPY 3", "ReadyForQuery I"},
@@ -162,7 +174,7 @@ func TestCopy(t *testing.T) {
 			ready(ignoredInsert...),
 			selectRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				extendedCopyIn, []string{"ErrorResponse 57014"}, []string{"ReadyForQuery I"},
 				extendedCopyIn, []string{"ErrorResponse 22P02"}, []string{"ReadyForQuery I"},
@@ -182,7 +194,7 @@ func TestCopy(t *testing.T) {
 			ready(&pgproto3.Query{String: "ROLLBACK"}),
 			selectRows,
 		},
-		check: func(t *testing.T, replies [][]pgproto3.BackendMessage) {
+		check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 			requireReplies(t, replies,
 				[]string{"CommandComplete BEGIN", "ReadyForQuery T"},
 				extendedCopyIn,

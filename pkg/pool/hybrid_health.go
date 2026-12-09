@@ -60,6 +60,7 @@ type hybridRoutingDecision struct {
 	publish        bool
 
 	fallbackReason string
+	fallbackErrors []SQLHealthCheckResult
 	timeoutType    string
 	cachedAge      time.Duration
 	hasCachedAge   bool
@@ -326,7 +327,7 @@ func (p *hybridHealthPolicy) observeSQLRoundWithRoutingEvidence(
 	if routingEvidence != nil {
 		routingOutcome = p.routingEligibleOutcomeLocked(*routingEvidence)
 	}
-	fallbackReason, timeoutType := sqlHealthFallback(routingOutcome)
+	fallbackReason, timeoutType, fallbackErrors := sqlHealthFallback(routingOutcome)
 	if !p.routingEnabled {
 		return decision
 	}
@@ -372,6 +373,7 @@ func (p *hybridHealthPolicy) observeSQLRoundWithRoutingEvidence(
 		}
 		p.awaitingPatroniLeader = ""
 		decision.routingResult = SQLRoutingResultCachedFallback
+		decision.fallbackErrors = fallbackErrors
 		decision.health = maps.Clone(p.patroniHealth)
 		p.applyRoutingBanlistLocked(decision.health)
 		p.excludeSupersededLeadersLocked(decision.health)
@@ -532,7 +534,7 @@ func (p *hybridHealthPolicy) applyRoutingBanlistLocked(health map[string]bool) {
 	}
 }
 
-func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
+func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string, []SQLHealthCheckResult) {
 	type ipEvidence struct {
 		deterministicRole    bool
 		primary              bool
@@ -576,10 +578,10 @@ func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
 		}
 	}
 	if conflictingRoles {
-		return SQLHealthFallbackConflictingRoles, SQLHealthTimeoutNone
+		return SQLHealthFallbackConflictingRoles, SQLHealthTimeoutNone, nil
 	}
 	if len(outcome.PrimaryIPs) > 1 {
-		return SQLHealthFallbackMultiplePrimaries, SQLHealthTimeoutNone
+		return SQLHealthFallbackMultiplePrimaries, SQLHealthTimeoutNone, nil
 	}
 
 	timeoutType := SQLHealthTimeoutNone
@@ -607,13 +609,22 @@ func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
 			timeoutType = SQLHealthTimeoutMixed
 		}
 	}
+	var failures []SQLHealthCheckResult
+	if timeoutType != SQLHealthTimeoutNone || hasIndeterminateError {
+		for _, result := range outcome.Results {
+			evidence := evidenceByIP[result.IP]
+			if result.Err != nil && !evidence.deterministicRole && !evidence.conclusiveUnroutable {
+				failures = append(failures, result)
+			}
+		}
+	}
 	if timeoutType != SQLHealthTimeoutNone {
-		return SQLHealthFallbackTimeout, timeoutType
+		return SQLHealthFallbackTimeout, timeoutType, failures
 	}
 	if hasIndeterminateError {
-		return SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone
+		return SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone, failures
 	}
-	return "", ""
+	return "", "", nil
 }
 
 func sqlHealthTimeoutType(err error) string {
