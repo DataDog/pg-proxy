@@ -107,7 +107,7 @@ func New(conn *pgxpool.Conn, opts Options) (Link, error) {
 		discardingUntilSync:        false,
 		readyForQuery:              true,
 		namedPreparedStmtThreshold: opts.MaxPreparedStmts,
-		createdTime:                time.Now().Nanosecond(),
+		createdTime:                time.Now(),
 		sessionLinkTags:            opts.MetricTags,
 		role:                       opts.Role,
 		reset:                      opts.Reset,
