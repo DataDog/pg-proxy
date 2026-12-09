@@ -1271,7 +1271,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		fresh := SQLHealthResultsSnapshot{
 			StartedAt: evidenceOutcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt, Results: evidenceOutcome.Results,
 		}
-		// DNS can discover another IP while this credential is running. An older poll
+		// DNS can discover another IP while this credential is running. A normal poll
 		// must not evaluate a partial IP set using cached data to fill that new address.
 		banState := policy.routingBanStateSnapshot()
 		completedIPs := make(map[string]bool, len(outcome.Results))
@@ -1284,10 +1284,8 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		}
 		for _, ip := range snapshot.retainedIPs {
 			banned := banState.isBanned(ip)
-			covered := completedIPs[ip] || (mode == sqlCompletePoll && banned)
-			if mode == sqlRecoveryPoll {
-				covered = slices.Contains(candidateIPs, ip)
-			}
+			// Recovery changes per-IP eligibility without selecting a route.
+			covered := mode == sqlRecoveryPoll || completedIPs[ip] || (mode == sqlCompletePoll && banned)
 			if !covered && !(mode == sqlRoutingPoll && banned) {
 				// A shutdown is useful per-IP evidence even without a complete topology.
 				decision = policy.observeSQLShutdowns(snapshot.retainedIPs, fresh)

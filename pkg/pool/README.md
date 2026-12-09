@@ -337,11 +337,13 @@ even if it finishes afterward; raw comparisons retain its original results.
 
 Recovery checks whether an IP can leave the banlist. It updates separate
 per-credential, per-IP ban evidence, including cached shutdowns that still veto
-recovery. It does not create a routing snapshot, replace a routing role, or
-refresh routing timestamps. Recovery also leaves SQL's saved health and
-last-known-healthy DNS protection unchanged. A successful unban resets only
-that IP's DNS-miss counter, giving normal polling a fresh absence window to
-revalidate it even if DNS still omits it. This applies to successful primary
+recovery. A new IP discovered during a recovery poll does not prevent recovery
+of an IP that poll checked. Full eligible-IP coverage is required for normal
+routing decisions, not for per-IP recovery. Recovery does not create a routing
+snapshot, replace a routing role, or refresh routing timestamps. It also leaves
+SQL's saved health and last-known-healthy DNS protection unchanged.
+A successful unban resets only that IP's DNS-miss counter, giving normal polling
+a fresh absence window to revalidate it even if DNS still omits it. This applies to successful primary
 and standby recovery; timeouts, DNS removal, and repeated successes without
 another unban do not reset the counter. Only a normal poll can grant new
 primary-based DNS protection. If revalidation remains delayed through another

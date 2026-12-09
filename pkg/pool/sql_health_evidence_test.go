@@ -37,7 +37,7 @@ func TestSQLRoutingSnapshotPreservesPollCandidatesThroughMembershipChanges(t *te
 }
 
 func TestRecoveryUnbanRequiresNewCompleteEligibleCoverage(t *testing.T) {
-	const a, b = "10.0.0.1", "10.0.0.2"
+	const a, b, c = "192.0.2.1", "192.0.2.2", "192.0.2.3"
 	health := newTestPoolHealth(a, b)
 	health.sqlHealthState = NewHealthState()
 	health.sqlHealthState.Track([]string{a, b})
@@ -48,10 +48,12 @@ func TestRecoveryUnbanRequiresNewCompleteEligibleCoverage(t *testing.T) {
 	target := &sqlHealthTarget{poolHealth: health}
 	health.hybridPolicy.routingBannedIPs[a] = sqlRoutingBan{bannedAt: now.Add(-time.Second)}
 	w.applyPatroniHealth(health, map[string]bool{a: false, b: true}, nil, []string{a, b}, now)
-	retained := map[string]struct{}{a: {}, b: {}}
+	// Discovery adds an unrelated IP after the recovery poll captured its candidates.
+	health.sqlHealthState.Track([]string{c})
+	retained := map[string]struct{}{a: {}, b: {}, c: {}}
 	outcome := SQLHealthCheckOutcome{StartedAt: now, PrimaryIPs: []string{a}, Results: []SQLHealthCheckResult{{IP: a, StartedAt: now, CompletedAt: now}}}
 	w.completeSQLHealthCheckMode(target, 0, now, []string{a, b}, retained, outcome, sqlRecoveryPoll, nil)
-	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a)
+	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a, "new discovery must not block per-IP recovery")
 	require.False(t, health.IsHealthy(a), "recovery alone must not publish a newly unbanned primary")
 	require.Empty(t, health.sqlRoutingLatest, "unbanning does not supply routing roles")
 	// This routing poll excluded A before it was unbanned. Cached recovery evidence cannot fill it in.
@@ -59,8 +61,8 @@ func TestRecoveryUnbanRequiresNewCompleteEligibleCoverage(t *testing.T) {
 	require.False(t, health.IsHealthy(a))
 	require.False(t, health.sqlRoutingActive, "an unchecked newly eligible IP prevents SQL publication")
 	require.Equal(t, []string{a}, health.sqlRoutingLatest[target].BannedIPs)
-	// A later poll checks both and sees two primaries: it must use Patroni fallback.
-	w.completeSQLHealthCheck(target, 0, now.Add(time.Second), []string{a, b}, retained, SQLHealthCheckOutcome{StartedAt: now.Add(time.Second), PrimaryIPs: []string{a, b}, Results: []SQLHealthCheckResult{{IP: a}, {IP: b}}})
+	// A later poll covers all IPs and sees two primaries: it must use Patroni fallback.
+	w.completeSQLHealthCheck(target, 0, now.Add(time.Second), []string{a, b, c}, retained, SQLHealthCheckOutcome{StartedAt: now.Add(time.Second), PrimaryIPs: []string{a, b}, Results: []SQLHealthCheckResult{{IP: a}, {IP: b}, {IP: c, InRecovery: true}}})
 	require.False(t, health.sqlRoutingActive)
 	require.False(t, health.IsHealthy(a))
 	require.True(t, health.IsHealthy(b))
