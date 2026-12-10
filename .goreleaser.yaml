@@ -1,0 +1,49 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
+
+# Builds the release archives. .github/workflows/release.yml runs GoReleaser in
+# the goreleaser-cross image, which provides the C cross-compilers that cgo
+# (libpg_query) needs. The image's glibc is newer than many distributions ship,
+# so the binaries link it statically; the CI "Static Linux build" job uses the
+# same flags.
+version: 2
+project_name: pg-proxy
+
+builds:
+  - id: linux-amd64
+    main: ./cmd/pg-proxy
+    binary: pg-proxy
+    goos: [linux]
+    goarch: [amd64]
+    env: [CGO_ENABLED=1, CC=x86_64-linux-gnu-gcc]
+    flags: [-trimpath]
+    tags: [netgo, osusergo]
+    # The go command records the tag as the module version, which -version
+    # prints, so no -X flags are needed.
+    ldflags: [-s -w -linkmode=external -extldflags=-static]
+  - id: linux-arm64
+    main: ./cmd/pg-proxy
+    binary: pg-proxy
+    goos: [linux]
+    goarch: [arm64]
+    env: [CGO_ENABLED=1, CC=aarch64-linux-gnu-gcc]
+    flags: [-trimpath]
+    tags: [netgo, osusergo]
+    ldflags: [-s -w -linkmode=external -extldflags=-static]
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, NOTICE, LICENSE-3rdparty.csv, README.md]
+
+checksum:
+  name_template: SHA256SUMS
+
+# The release workflow creates the draft release with gh, after the archives
+# pass the smoke tests on both architectures.
+release:
+  disable: true
+changelog:
+  disable: true

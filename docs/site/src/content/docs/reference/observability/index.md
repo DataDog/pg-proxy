@@ -125,6 +125,8 @@ env -u OTEL_TRACES_EXPORTER \
   -telemetry datadog
 ```
 
+Release binaries are statically linked, so the tracer cannot load the library it uses for Application Security Monitoring. At startup it logs `appsec: could not start because of an unexpected error`. PG Proxy does not use that product, and tracing is not affected. Set `DD_APPSEC_ENABLED=false` to stop the message.
+
 ### Identity and destination
 
 | Variable | Default | Purpose |
