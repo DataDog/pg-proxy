@@ -444,7 +444,6 @@ func TestLateRecoveryCannotChangeDisabledTarget(t *testing.T) {
 	require.False(t, w.recordSQLCompletePoll(target, 0, now, now, []string{ip}, outcome))
 	require.Empty(t, health.sqlComparisonLatest)
 	require.Empty(t, health.sqlRoutingLatest)
-	require.Empty(t, health.sqlBanLatest)
 }
 
 func TestRetentionKeepsPoolsUsedByRecovery(t *testing.T) {

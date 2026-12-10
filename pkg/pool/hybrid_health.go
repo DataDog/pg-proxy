@@ -267,51 +267,14 @@ func (p *hybridHealthPolicy) clearRoutingBansForEmptyDiscovery() hybridRoutingDe
 	return hybridRoutingDecision{
 		routingEnabled: p.routingEnabled,
 		routingBanChanges: p.routingBannedIPs.update(
-			nil, SQLHealthCheckOutcome{}, SQLHealthResultsSnapshot{},
+			nil, SQLHealthResultsSnapshot{},
 		),
 	}
 }
 
-// observeSQLShutdowns records shutdown evidence even when discovery has added an IP
-// this poll did not check. Partial evidence cannot select a route or clear a ban
-// with a successful role result.
-func (p *hybridHealthPolicy) observeSQLShutdowns(candidateIPs []string, fresh SQLHealthResultsSnapshot) hybridRoutingDecision {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	decision := hybridRoutingDecision{routingEnabled: p.routingEnabled, routingResult: p.publishedRoutingResult}
-	if decision.routingResult == "" {
-		decision.routingResult = SQLRoutingResultCachedFallback
-	}
-	var shutdowns []SQLHealthCheckResult
-	for _, result := range fresh.Results {
-		if isPostgresShutdownError(result.Err) {
-			shutdowns = append(shutdowns, result)
-		}
-	}
-	if len(shutdowns) != 0 {
-		fresh.Results = shutdowns
-		decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, SQLHealthCheckOutcome{Results: shutdowns}, fresh)
-	}
-	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
-	return decision
-}
-
-// observeSQLRound separates probe completion (raw detection and bans), evaluation
-// (routing history and cache age), and worker publication (hybrid timing). Only a
-// successful poll scheduled after a ban may clear it.
+// observeSQLRound evaluates routing roles after applying fresh per-IP ban changes.
 func (p *hybridHealthPolicy) observeSQLRound(
-	candidateIPs []string,
-	outcome SQLHealthCheckOutcome,
-	fresh SQLHealthResultsSnapshot,
-	evaluatedAt time.Time,
-) hybridRoutingDecision {
-	return p.observeSQLRoundWithRoutingEvidence(candidateIPs, outcome, nil, fresh, evaluatedAt)
-}
-
-// Ban evidence includes recovery results and cached shutdowns from every
-// credential. Separate routing evidence contains only normal routing polls.
-func (p *hybridHealthPolicy) observeSQLRoundWithRoutingEvidence(
-	candidateIPs []string, outcome SQLHealthCheckOutcome, routingEvidence *SQLHealthCheckOutcome,
+	candidateIPs []string, outcome SQLHealthCheckOutcome,
 	fresh SQLHealthResultsSnapshot, evaluatedAt time.Time,
 ) hybridRoutingDecision {
 	p.mu.Lock()
@@ -321,12 +284,9 @@ func (p *hybridHealthPolicy) observeSQLRoundWithRoutingEvidence(
 		routingEnabled: p.routingEnabled,
 		routingResult:  SQLRoutingResultShadow,
 	}
-	decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, outcome, fresh)
+	decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, fresh)
 	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	routingOutcome := p.routingEligibleOutcomeLocked(outcome)
-	if routingEvidence != nil {
-		routingOutcome = p.routingEligibleOutcomeLocked(*routingEvidence)
-	}
 	fallbackReason, timeoutType, fallbackErrors := sqlHealthFallback(routingOutcome)
 	if !p.routingEnabled {
 		return decision

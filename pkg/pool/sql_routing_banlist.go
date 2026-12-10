@@ -29,11 +29,12 @@ type SQLRoutingBanChange struct {
 }
 
 type sqlRoutingBan struct {
-	bannedAt   time.Time
-	unbannedAt time.Time
+	bannedAt             time.Time
+	unbannedAt           time.Time
+	lastSuccessStartedAt time.Time
 }
 
-// sqlRoutingBanlist keeps active bans and one recovery boundary per retained IP.
+// sqlRoutingBanlist keeps eligibility and ordering boundaries per retained IP.
 // The owner serializes updates; removed candidates retain no history.
 type sqlRoutingBanlist map[string]sqlRoutingBan
 
@@ -52,33 +53,28 @@ func (b sqlRoutingBanlist) bannedSnapshot() map[string]time.Time {
 	return active
 }
 
-func (b sqlRoutingBanlist) update(
-	candidateIPs []string,
-	outcome SQLHealthCheckOutcome,
-	fresh SQLHealthResultsSnapshot,
-) []SQLRoutingBanChange {
+// rejects keeps delayed shutdowns from replacing proven newer health. The
+// success boundary is shared across credentials; routing roles remain separate.
+func (entry sqlRoutingBan) rejects(result SQLHealthCheckResult, pollStartedAt time.Time) bool {
+	if !entry.unbannedAt.IsZero() && !result.probeStartedAt(pollStartedAt).After(entry.unbannedAt) {
+		return true
+	}
+	return isPostgresShutdownError(result.Err) && result.hasProbeInterval() &&
+		entry.lastSuccessStartedAt.After(result.CompletedAt)
+}
+
+func (result SQLHealthCheckResult) probeStartedAt(pollStartedAt time.Time) time.Time {
+	if !result.StartedAt.IsZero() {
+		return result.StartedAt
+	}
+	return pollStartedAt
+}
+
+func (b sqlRoutingBanlist) update(candidateIPs []string, fresh SQLHealthResultsSnapshot) []SQLRoutingBanChange {
 	candidates := make(map[string]struct{}, len(candidateIPs))
 	for _, ip := range candidateIPs {
 		candidates[ip] = struct{}{}
 	}
-	successfulResults := make(map[string]struct{})
-	shutdownResults := make(map[string]struct{})
-	for _, result := range fresh.Results {
-		if result.Err == nil {
-			successfulResults[result.IP] = struct{}{}
-		}
-	}
-	// Conflicting successful roles cannot establish recovery.
-	_, conflictingIPs := aggregateSQLComparisonRoles(outcome.Results)
-	for _, ip := range conflictingIPs {
-		delete(successfulResults, ip)
-	}
-	for _, result := range outcome.Results {
-		if isPostgresShutdownError(result.Err) {
-			shutdownResults[result.IP] = struct{}{}
-		}
-	}
-
 	var changes []SQLRoutingBanChange
 	for ip, entry := range b {
 		if _, retained := candidates[ip]; !retained {
@@ -88,38 +84,40 @@ func (b sqlRoutingBanlist) update(
 			}
 		}
 	}
-	for ip := range shutdownResults {
-		if _, retained := candidates[ip]; !retained {
-			continue
-		}
-		entry := b[ip]
-		if entry.bannedAt.IsZero() {
-			entry.bannedAt = fresh.ObservedAt
-			b[ip] = entry
-			changes = append(changes, SQLRoutingBanChange{IP: ip, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown})
-		}
-	}
-	// Repeated fresh shutdown evidence moves the recovery boundary without emitting another
-	// transition. Cached shutdown results must not keep moving that boundary on unrelated polls.
+	// Process shutdowns first so a successful result in the same completion cannot
+	// erase the newly observed shutdown. Only a later-started probe may recover.
 	for _, result := range fresh.Results {
-		if isPostgresShutdownError(result.Err) {
-			if entry := b[result.IP]; !entry.bannedAt.IsZero() && fresh.ObservedAt.After(entry.bannedAt) {
-				entry.bannedAt = fresh.ObservedAt
-				b[result.IP] = entry
-			}
-		}
-	}
-	for ip := range successfulResults {
-		// Any shutdown evidence for this IP vetoes recovery, including another credential's
-		// cached result from an earlier round. Even a provably later success must wait until
-		// that shutdown snapshot is replaced or removed from the aggregate.
-		if _, shuttingDown := shutdownResults[ip]; shuttingDown {
+		if _, retained := candidates[result.IP]; !retained || !isPostgresShutdownError(result.Err) {
 			continue
 		}
-		if entry := b[ip]; !entry.bannedAt.IsZero() && fresh.ScheduledAt.After(entry.bannedAt) {
+		entry := b[result.IP]
+		if entry.rejects(result, fresh.StartedAt) {
+			continue
+		}
+		if entry.bannedAt.IsZero() {
+			changes = append(changes, SQLRoutingBanChange{IP: result.IP, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown})
+		}
+		if fresh.ObservedAt.After(entry.bannedAt) {
+			entry.bannedAt = fresh.ObservedAt
+		}
+		b[result.IP] = entry
+	}
+	for _, result := range fresh.Results {
+		if _, retained := candidates[result.IP]; !retained || result.Err != nil {
+			continue
+		}
+		entry := b[result.IP]
+		if entry.rejects(result, fresh.StartedAt) {
+			continue
+		}
+		if result.hasProbeInterval() && result.StartedAt.After(entry.lastSuccessStartedAt) {
+			entry.lastSuccessStartedAt = result.StartedAt
+			b[result.IP] = entry
+		}
+		if !entry.bannedAt.IsZero() && result.probeStartedAt(fresh.StartedAt).After(entry.bannedAt) {
 			entry.bannedAt, entry.unbannedAt = time.Time{}, fresh.ObservedAt
-			b[ip] = entry
-			changes = append(changes, SQLRoutingBanChange{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult})
+			b[result.IP] = entry
+			changes = append(changes, SQLRoutingBanChange{IP: result.IP, Reason: SQLRoutingUnbanReasonConclusiveResult})
 		}
 	}
 	slices.SortFunc(changes, func(a, b SQLRoutingBanChange) int { return strings.Compare(a.IP, b.IP) })

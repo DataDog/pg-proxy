@@ -206,7 +206,7 @@ func TestLateShutdownDoesNotRebanRecoveredPrimary(t *testing.T) {
 				}})
 			}
 			require.True(t, health.IsHealthy(leader))
-			stored := health.sqlBanLatest[target][leader].result
+			stored := health.hybridPolicy.routingBannedIPs[leader]
 			oldAt := now.Add(-time.Second)
 			shutdown := SQLHealthCheckResult{IP: leader, StartedAt: oldAt, CompletedAt: oldAt.Add(time.Millisecond), Err: &pgconn.PgError{Code: "57P01"}}
 			old := SQLHealthCheckOutcome{StartedAt: oldAt, Results: []SQLHealthCheckResult{shutdown}}
@@ -221,7 +221,7 @@ func TestLateShutdownDoesNotRebanRecoveredPrimary(t *testing.T) {
 			require.Empty(t, bans)
 			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), leader)
 			require.True(t, health.IsHealthy(leader), "a delayed shutdown must not remove the newer confirmed primary")
-			require.Equal(t, stored, health.sqlBanLatest[target][leader].result)
+			require.Equal(t, stored, health.hybridPolicy.routingBannedIPs[leader])
 			require.Equal(t, shutdown, old.Results[0], "filtering must not mutate original probe results")
 			if tc.mode == sqlCompletePoll {
 				require.Equal(t, shutdown, health.sqlComparisonLatest[target].Results[0], "raw comparison evidence must retain the actual shutdown")
@@ -244,31 +244,31 @@ func TestLateSQLShutdownFilterKeepsUncertainEvidence(t *testing.T) {
 		successStart        time.Time
 		successErr          error
 		missingShutdownTime bool
-		otherCredential     bool
+		otherIP             bool
 	}{
 		{name: "overlapping probes", successStart: at.Add(500 * time.Millisecond)},
 		{name: "touching intervals", successStart: at.Add(time.Second)},
 		{name: "newer error", successStart: at.Add(2 * time.Second), successErr: context.DeadlineExceeded},
 		{name: "unknown success start"},
 		{name: "unknown shutdown start", successStart: at.Add(2 * time.Second), missingShutdownTime: true},
-		{name: "different credential", successStart: at.Add(2 * time.Second), otherCredential: true},
+		{name: "different IP", successStart: at.Add(2 * time.Second), otherIP: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, other := &sqlHealthTarget{}, &sqlHealthTarget{}
-			storedFor := target
-			if tc.otherCredential {
-				storedFor = other
+			health := &PoolHealth{hybridPolicy: newHybridHealthPolicy(true)}
+			storedIP := ip
+			if tc.otherIP {
+				storedIP = "192.0.2.2"
 			}
-			health := &PoolHealth{sqlBanLatest: map[*sqlHealthTarget]map[string]sqlBanEvidence{
-				storedFor: {ip: {result: SQLHealthCheckResult{IP: ip, StartedAt: tc.successStart, CompletedAt: at.Add(3 * time.Second), Err: tc.successErr}}},
-			}}
+			if tc.successErr == nil {
+				health.hybridPolicy.routingBannedIPs[storedIP] = sqlRoutingBan{lastSuccessStartedAt: tc.successStart}
+			}
 			shutdown := SQLHealthCheckResult{IP: ip, StartedAt: at, CompletedAt: at.Add(time.Second), Err: &pgconn.PgError{Code: "57P01"}}
 			if tc.missingShutdownTime {
 				shutdown.StartedAt = time.Time{}
 			}
 			outcome := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{shutdown}}
 			health.sqlComparisonMu.Lock()
-			filtered := health.filterOldSQLResultsLocked(target, outcome)
+			filtered := health.filterOldSQLResultsLocked(outcome)
 			health.sqlComparisonMu.Unlock()
 			require.Equal(t, outcome.Results, filtered.Results, "uncertain evidence must retain shutdown precedence")
 		})
@@ -304,7 +304,7 @@ func TestSQLRoutingOutcomeRequiresPostUnbanEvidence(t *testing.T) {
 			outcome := snapshot.routingOutcome([]string{recovered, other}, bans)
 			require.Len(t, outcome.Results, tc.wantLen)
 			health.sqlComparisonMu.Lock()
-			incoming := health.filterOldSQLResultsLocked(&sqlHealthTarget{}, SQLHealthCheckOutcome{StartedAt: tc.poll, Results: snapshot.Results})
+			incoming := health.filterOldSQLResultsLocked(SQLHealthCheckOutcome{StartedAt: tc.poll, Results: snapshot.Results})
 			health.sqlComparisonMu.Unlock()
 			require.Len(t, incoming.Results, tc.wantLen, "incoming evidence and cached routing roles must use the same boundary")
 			require.Equal(t, tc.start, snapshot.Results[0].StartedAt, "filtering must preserve raw evidence")
@@ -353,31 +353,50 @@ func TestRoutingFreshnessIgnoresBannedOnlyCredentials(t *testing.T) {
 	}
 }
 
-func TestRecoveryKeepsOtherCredentialsShutdownEvidence(t *testing.T) {
-	const a, b = "10.0.0.1", "10.0.0.2"
-	ips := []string{a, b}
-	retained := map[string]struct{}{a: {}, b: {}}
-	health := newTestPoolHealth(a, b)
-	health.sqlHealthState = NewHealthState()
-	health.sqlHealthState.Track(ips)
-	health.hybridPolicy = newHybridHealthPolicy(true)
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
-	w := newTestWorker(nil)
-	now := time.Now()
-	w.applyPatroniHealth(health, map[string]bool{a: false, b: true}, nil, ips, now)
-	first, second := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
-	shutdown := SQLHealthCheckOutcome{StartedAt: now, PrimaryIPs: []string{b}, Results: []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}, {IP: b}}}
-	w.completeSQLHealthCheck(first, 0, now, ips, retained, shutdown)
-	w.completeSQLHealthCheck(second, 0, now, ips, retained, shutdown)
-	recovery := SQLHealthCheckOutcome{StartedAt: now.Add(time.Second), Results: []SQLHealthCheckResult{{IP: a, InRecovery: true}}}
-	w.completeSQLHealthCheckMode(first, 0, now.Add(time.Second), ips, retained, recovery, sqlRecoveryPoll, nil)
-	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a, "the second credential still has shutdown evidence")
-	w.completeSQLHealthCheckMode(second, 0, now.Add(2*time.Second), ips, retained, SQLHealthCheckOutcome{StartedAt: now.Add(2 * time.Second), Results: []SQLHealthCheckResult{{IP: b}}}, sqlRoutingPoll, nil)
-	w.completeSQLHealthCheckMode(first, 0, now.Add(3*time.Second), ips, retained, recovery, sqlRecoveryPoll, nil)
-	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a, "routing polls must preserve cached shutdown evidence on excluded IPs")
-	w.completeSQLHealthCheckMode(second, 0, now.Add(4*time.Second), ips, retained, recovery, sqlRecoveryPoll, nil)
-	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), a)
-	require.True(t, health.IsHealthy(b))
+func TestAnyCredentialCanUnbanWithFreshSQLSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		standby bool
+		mode    sqlPollMode
+	}{
+		{"recovery primary", false, sqlRecoveryPoll},
+		{"recovery standby", true, sqlRecoveryPoll},
+		{"partial normal primary", false, sqlCompletePoll},
+		{"partial normal standby", true, sqlCompletePoll},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const recovering, leader = "192.0.2.1", "192.0.2.2"
+			ips := []string{recovering, leader}
+			retained := map[string]struct{}{recovering: {}, leader: {}}
+			health := newTestPoolHealth(ips...)
+			health.sqlHealthState = NewHealthState()
+			health.sqlHealthState.Track(ips)
+			health.hybridPolicy = newHybridHealthPolicy(true)
+			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+			w := newTestWorker(nil)
+			w.applyPatroniHealth(health, map[string]bool{recovering: false, leader: true}, nil, ips, time.Now())
+			first, second := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
+			at := time.Now()
+			shutdown := SQLHealthCheckOutcome{StartedAt: at, Results: []SQLHealthCheckResult{
+				{IP: recovering, StartedAt: at, CompletedAt: at, Err: &pgconn.PgError{Code: "57P01"}}, {IP: leader},
+			}}
+			w.completeSQLHealthCheck(first, 0, at, ips, retained, shutdown)
+			w.completeSQLHealthCheck(second, 0, at, ips, retained, shutdown)
+			require.Contains(t, health.hybridPolicy.routingBanSnapshot(), recovering)
+			freshAt := time.Now()
+			w.completeSQLHealthCheckMode(first, 0, freshAt, ips, retained, SQLHealthCheckOutcome{StartedAt: freshAt, Results: []SQLHealthCheckResult{
+				{IP: recovering, StartedAt: freshAt, CompletedAt: freshAt, InRecovery: tc.standby},
+			}}, tc.mode, nil)
+			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), recovering, "another credential's cached shutdown must not veto fresh recovery")
+			require.Equal(t, shutdown.Results, health.sqlComparisonLatest[second].Results, "raw comparison evidence remains unchanged")
+			next := time.Now()
+			w.completeSQLHealthCheckMode(second, 0, next, ips, retained, SQLHealthCheckOutcome{StartedAt: next, Results: []SQLHealthCheckResult{{IP: leader}}}, sqlRoutingPoll, nil)
+			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), recovering, "cached shutdowns must not recreate a cleared ban")
+			w.completeSQLHealthCheck(second, 0, at, ips, retained, shutdown)
+			require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), recovering, "delayed pre-unban shutdowns must remain ignored")
+			require.True(t, health.IsHealthy(leader))
+		})
+	}
 }
 
 func TestRecoveryDoesNotEvaluateTheRoutingFlag(t *testing.T) {
@@ -432,15 +451,13 @@ func TestCapturedBansDoNotReviveAnotherCredentialsCachedPrimary(t *testing.T) {
 	for _, snapshot := range health.sqlRoutingLatest {
 		eligible = append(eligible, snapshot.routingOutcome(ips, nil))
 	}
-	raw := health.sqlBanOutcomeLocked(ips)
 	routing := aggregateSQLHealthCheckOutcomes(eligible).Outcome
-	require.Contains(t, raw.PrimaryIPs, a, "ban evidence must remain separate from routing")
 	require.NotContains(t, routing.PrimaryIPs, a)
 	policy := newHybridHealthPolicy(true)
 	policy.patroniHealth = map[string]bool{a: false, b: true}
 	policy.patroniRecoveryAt = at(10)
 	policy.patroniLeaderChangedAt = at(10)
-	decision := policy.observeSQLRoundWithRoutingEvidence(ips, raw, &routing, SQLHealthResultsSnapshot{}, at(30))
+	decision := policy.observeSQLRound(ips, routing, SQLHealthResultsSnapshot{}, at(30))
 	require.False(t, decision.health[a])
 	require.True(t, decision.health[b], "the timeout must use Patroni rather than revive cached A")
 	require.Equal(t, SQLRoutingResultCachedFallback, decision.routingResult)
@@ -551,7 +568,7 @@ func TestRecoveryDoesNotRefreshRoutingTimestamp(t *testing.T) {
 	routing := aggregateSQLHealthCheckOutcomes([]SQLHealthCheckOutcome{stored.routingOutcome(ips, nil)}).Outcome
 	policy := newHybridHealthPolicy(true)
 	policy.patroniRecoveryAt = at(10)
-	decision := policy.observeSQLRoundWithRoutingEvidence(ips, routing, &routing, SQLHealthResultsSnapshot{}, at(30))
+	decision := policy.observeSQLRound(ips, routing, SQLHealthResultsSnapshot{}, at(30))
 	require.Equal(t, SQLRoutingResultPatroniRecovery, decision.routingResult)
 	require.False(t, decision.publish)
 }
@@ -608,39 +625,30 @@ func TestRoutingFreshnessIgnoresOnlyEmptyCredentialOutcomes(t *testing.T) {
 	}
 }
 
-func TestOldRecoveryCannotEraseShutdownEvidence(t *testing.T) {
-	const ip = "10.0.0.1"
-	for _, shutdownScheduled := range []int{1, 3} {
-		name := "probe_started_before_shutdown"
-		if shutdownScheduled == 3 {
-			name = "older_poll"
-		}
-		t.Run(name, func(t *testing.T) {
-			base := time.Now().Add(-time.Minute)
-			at := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
-			health := newTestPoolHealth(ip)
-			health.sqlHealthState = NewHealthState()
-			health.sqlHealthState.Track([]string{ip})
-			target := &sqlHealthTarget{poolHealth: health}
+func TestBanRecoveryUsesActualProbeStart(t *testing.T) {
+	const ip = "192.0.2.1"
+	base := time.Now().Add(-time.Minute)
+	at := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+	for _, tc := range []struct {
+		name               string
+		scheduled, started int
+		wantUnbanned       bool
+	}{
+		{"old probe delivered after shutdown", 7, 2, false},
+		{"probe starts at shutdown boundary", 7, 5, false},
+		{"delayed schedule with fresh probe", 2, 7, true},
+		{"fresh probe", 7, 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			policy := newHybridHealthPolicy(true)
 			policy.routingBannedIPs[ip] = sqlRoutingBan{bannedAt: at(5)}
-			shutdown := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, Err: &pgconn.PgError{Code: "57P01"}}}}
-			health.recordSQLPollEvidenceLocked(target, at(shutdownScheduled), at(5), []string{ip}, shutdown, sqlRecoveryPoll, nil)
-			// Recovery was scheduled at 2, before shutdown was observed at 5.
-			success := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, InRecovery: true}}}
-			health.recordSQLPollEvidenceLocked(target, at(2), at(6), []string{ip}, success, sqlRecoveryPoll, nil)
-			fresh := SQLHealthResultsSnapshot{ScheduledAt: at(2), ObservedAt: at(6), Results: success.Results}
-			decision := policy.observeSQLRecovery([]string{ip}, health.sqlBanOutcomeLocked([]string{ip}), fresh)
-			require.Contains(t, decision.routingBannedIPs, ip)
-			require.True(t, isPostgresShutdownError(health.sqlBanLatest[target][ip].result.Err))
-
-			// A new recovery scheduled after shutdown can replace the evidence
-			// and clear the ban without supplying a routing role.
-			health.recordSQLPollEvidenceLocked(target, at(7), at(8), []string{ip}, success, sqlRecoveryPoll, nil)
-			fresh.ScheduledAt, fresh.ObservedAt = at(7), at(8)
-			decision = policy.observeSQLRecovery([]string{ip}, health.sqlBanOutcomeLocked([]string{ip}), fresh)
-			require.NotContains(t, decision.routingBannedIPs, ip)
-			require.Empty(t, health.sqlRoutingLatest)
+			decision := policy.observeSQLBanEvidence([]string{ip}, SQLHealthResultsSnapshot{
+				ScheduledAt: at(tc.scheduled), ObservedAt: at(8), Results: []SQLHealthCheckResult{{
+					IP: ip, InRecovery: true, StartedAt: at(tc.started), CompletedAt: at(8),
+				}},
+			})
+			require.Equal(t, !tc.wantUnbanned, policy.routingBannedIPs.isBanned(ip))
+			require.False(t, decision.publish, "unbanning cannot select a routing role")
 		})
 	}
 }

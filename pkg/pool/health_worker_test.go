@@ -3420,7 +3420,6 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 				require.Equal(t, results[:1], cached.Results)
 				require.Equal(t, at, cached.ObservedAt)
 				require.Equal(t, results[:1], s.sqlRoutingLatest[target].Results)
-				require.NotContains(t, s.sqlBanLatest[target], "B")
 			}
 			// Snapshots already handed to hooks must remain independent of cache pruning.
 			for _, snapshot := range published.results {
