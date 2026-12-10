@@ -458,7 +458,7 @@ func TestSQLHealthCheckerDoesNotRetryAdministrativeTermination(t *testing.T) {
 			assert.ErrorIs(t, outcome.Results[0].Err, shutdown)
 			assert.False(t, outcome.Results[0].HealthyPrimary())
 			bans := make(sqlRoutingBanlist)
-			bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
+			bans.update([]string{ip}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 			assert.Contains(t, bans, ip)
 		})
 	}

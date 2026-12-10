@@ -314,7 +314,7 @@ type PoolHealth struct {
 	// checks themselves run after this lock is released.
 	sqlScheduleMu sync.Mutex
 	// sqlComparisonMu protects target lifecycle generations, complete raw snapshots,
-	// eligible-IP routing snapshots, and separate per-IP ban evidence.
+	// eligible-IP routing snapshots, and per-IP ban transitions.
 	// Aggregate roles are derived from these results, never cached independently.
 	// It also serializes invalidation with retention changes and hybrid policy evaluation.
 	// When both are needed, acquire sqlScheduleMu before sqlComparisonMu; DNS lookup itself
@@ -322,7 +322,6 @@ type PoolHealth struct {
 	sqlComparisonMu     sync.Mutex
 	sqlComparisonLatest map[*sqlHealthTarget]SQLHealthResultsSnapshot
 	sqlRoutingLatest    map[*sqlHealthTarget]SQLHealthResultsSnapshot
-	sqlBanLatest        map[*sqlHealthTarget]map[string]sqlBanEvidence
 	// Potential timing is telemetry-only and protected by sqlComparisonMu.
 	potentialTiming sqlPotentialTimingState
 	// subscriptionTargets associates each pool subscription with its SQL connection string.
@@ -364,7 +363,6 @@ func (s *PoolHealth) disableSQLComparisonTarget(target *sqlHealthTarget) {
 	s.resetSQLPotentialTargetLocked(target)
 	delete(s.sqlComparisonLatest, target)
 	delete(s.sqlRoutingLatest, target)
-	delete(s.sqlBanLatest, target)
 }
 
 func (s *PoolHealth) retireSQLComparisonTarget(target *sqlHealthTarget) {
@@ -374,7 +372,6 @@ func (s *PoolHealth) retireSQLComparisonTarget(target *sqlHealthTarget) {
 	s.resetSQLPotentialTargetLocked(target)
 	delete(s.sqlComparisonLatest, target)
 	delete(s.sqlRoutingLatest, target)
-	delete(s.sqlBanLatest, target)
 }
 
 func (s *PoolHealth) currentSQLComparisonGeneration(target *sqlHealthTarget) uint64 {
@@ -402,7 +399,7 @@ func (s *PoolHealth) reserveSQLComparisonPoll(
 		s.resetSQLPotentialTargetLocked(target)
 		delete(s.sqlComparisonLatest, target)
 		delete(s.sqlRoutingLatest, target)
-		delete(s.sqlBanLatest, target)
+		return target.sqlComparisonGeneration, false, true
 	}
 	return target.sqlComparisonGeneration, target.tryStartSQLRound(scheduledAt), true
 }
@@ -423,9 +420,6 @@ func (s *PoolHealth) refreshSQLResolved(trackPotential bool, resolved []string, 
 				snapshot.BannedIPs = slices.DeleteFunc(snapshot.BannedIPs, func(banned string) bool { return banned == ip })
 				latest[target] = snapshot
 			}
-		}
-		for _, byIP := range s.sqlBanLatest {
-			delete(byIP, ip)
 		}
 	})
 	if trackPotential && !s.isReadReplica {
@@ -1145,6 +1139,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 					ObservedAt:  scheduledAt,
 					Disabled:    true,
 				})
+				plan.target.releaseSQLPoolsIfIdle(plan.generation)
 			}
 			continue
 		}
@@ -1179,7 +1174,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 			if plan.enabled && w.checkSQLHealthWithRecovery(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, waitForStartedChecks) {
 				return
 			}
-			outcome, completed := w.checkSQLHealth(plan.target, toProbe, plan.enabled, scheduledAt)
+			outcome, completed := w.checkSQLHealth(plan.target, toProbe, scheduledAt)
 			if plan.enabled && completed {
 				w.completeSQLHealthCheck(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, outcome)
 			}
@@ -1226,7 +1221,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
-		evidenceOutcome := poolHealth.filterOldSQLResultsLocked(target, outcome)
+		evidenceOutcome := poolHealth.filterOldSQLResultsLocked(outcome)
 		// Recovery must not replace the normal poll's DNS protection. Successful
 		// unbans restart only that IP's DNS absence window below.
 		if mode != sqlRecoveryPoll {
@@ -1287,28 +1282,31 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			// Recovery changes per-IP eligibility without selecting a route.
 			covered := mode == sqlRecoveryPoll || completedIPs[ip] || (mode == sqlCompletePoll && banned)
 			if !covered && !(mode == sqlRoutingPoll && banned) {
-				// A shutdown is useful per-IP evidence even without a complete topology.
-				decision = policy.observeSQLShutdowns(snapshot.retainedIPs, fresh)
+				// Per-IP eligibility can change even without a complete routing topology.
+				decision = policy.observeSQLBanEvidence(snapshot.retainedIPs, fresh)
+				poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 				poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
 				return false
 			}
 		}
-		aggregate := poolHealth.sqlBanOutcomeLocked(snapshot.retainedIPs)
 		if mode == sqlRecoveryPoll {
-			decision = policy.observeSQLRecovery(snapshot.retainedIPs, aggregate, fresh)
+			decision = policy.observeSQLBanEvidence(snapshot.retainedIPs, fresh)
 			poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
 			return false
 		}
 		routingOutcomes := make([]SQLHealthCheckOutcome, 0, len(snapshot.results))
 		for _, credential := range snapshot.results {
-			// A credential with no included results must not age the other evidence.
-			if outcome := credential.routingOutcome(snapshot.retainedIPs, banState); len(outcome.Results) != 0 {
+			// Evidence for only banned IPs must not age the eligible routing evidence.
+			outcome := credential.routingOutcome(snapshot.retainedIPs, banState)
+			if slices.ContainsFunc(outcome.Results, func(result SQLHealthCheckResult) bool {
+				return !banState.isBanned(result.IP)
+			}) {
 				routingOutcomes = append(routingOutcomes, outcome)
 			}
 		}
 		routingAggregate := aggregateSQLHealthCheckOutcomes(routingOutcomes).Outcome
-		decision = policy.observeSQLRoundWithRoutingEvidence(snapshot.retainedIPs, aggregate, &routingAggregate, fresh, time.Now())
+		decision = policy.observeSQLRound(snapshot.retainedIPs, routingAggregate, fresh, time.Now())
 		poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 		if !decision.publish && decision.routingResult == SQLRoutingResultPatroniRecovery {
 			// Old SQL evidence cannot replace the recovery route, but shutdown bans
@@ -1445,7 +1443,6 @@ func publishMissedSQLAvailability(target *sqlHealthTarget, scheduledAt time.Time
 func (w *HealthWorker) checkSQLHealth(
 	target *sqlHealthTarget,
 	toProbe []string,
-	checksEnabled bool,
 	scheduledAt time.Time,
 ) (SQLHealthCheckOutcome, bool) {
 	poolHealth := target.poolHealth
@@ -1453,25 +1450,11 @@ func (w *HealthWorker) checkSQLHealth(
 	var writablePublished atomic.Bool
 	var outcome SQLHealthCheckOutcome
 	observation, ok := func() (SQLHealthObservation, bool) {
-		if !checksEnabled {
-			target.sqlCheckMu.Lock()
-			defer target.sqlCheckMu.Unlock()
-		} else {
-			target.sqlCheckMu.RLock()
-			defer target.sqlCheckMu.RUnlock()
-		}
+		target.sqlCheckMu.RLock()
+		defer target.sqlCheckMu.RUnlock()
 		if target.sqlClosed || target.checker == nil || target.connStringForIP == nil {
 			return SQLHealthObservation{}, false
 		}
-		if !checksEnabled {
-			target.checker.ReleasePools()
-			return SQLHealthObservation{
-				ScheduledAt: scheduledAt,
-				ObservedAt:  time.Now(),
-				Disabled:    true,
-			}, true
-		}
-
 		patroniHealth := poolHealth.patroniHealthState.Snapshot().Health
 		outcome = target.checker.Check(
 			ctx,
@@ -1505,7 +1488,26 @@ func (w *HealthWorker) checkSQLHealth(
 	if ok {
 		target.publishSQLHealth(observation)
 	}
-	return outcome, checksEnabled && (ok || writablePublished.Load())
+	return outcome, ok || writablePublished.Load()
+}
+
+func (s *sqlHealthTarget) releaseSQLPoolsIfIdle(generation uint64) {
+	// A queued writer would also block new routing readers behind a recovery probe.
+	// A later disabled tick retries cleanup when the checker is idle.
+	if !s.sqlCheckMu.TryLock() {
+		return
+	}
+	defer s.sqlCheckMu.Unlock()
+	s.poolHealth.sqlComparisonMu.Lock()
+	valid := s.acceptsSQLRoundLocked(generation)
+	s.poolHealth.sqlComparisonMu.Unlock()
+	if valid && !s.sqlRoundRunning() && !s.sqlClosed && s.checker != nil {
+		pools := s.checker.pools.detach()
+		if len(pools) != 0 {
+			// Connection cleanup must not delay scheduling or close pools created after re-enable.
+			go closeSQLHealthCheckPools(pools)
+		}
+	}
 }
 
 func (s *PoolHealth) removeSQLTarget(target *sqlHealthTarget, subscription HealthUpdates) {
@@ -1523,7 +1525,6 @@ func (s *PoolHealth) removeSQLTarget(target *sqlHealthTarget, subscription Healt
 		s.resetSQLPotentialTargetLocked(target)
 		delete(s.sqlComparisonLatest, target)
 		delete(s.sqlRoutingLatest, target)
-		delete(s.sqlBanLatest, target)
 		if len(s.subscriptionTargets) == 0 {
 			s.routingMu.Lock()
 			s.disableSQLRoutingLocked()

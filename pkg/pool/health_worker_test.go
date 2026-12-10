@@ -1551,8 +1551,15 @@ func TestRefreshSQLFeatureFlagReleasesAndRecreatesPools(t *testing.T) {
 	w.RefreshSQL()
 	assert.Zero(t, pools.Len(), "disabling SQL checks must release existing probe pools")
 	assert.Equal(t, 1, sqlProber.callCount(), "disabled SQL checks must not reach GetOrAdd")
-	_, err := firstPool.Acquire(context.Background())
-	require.ErrorIs(t, err, puddle.ErrClosedPool)
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		conn, err := firstPool.Acquire(ctx)
+		if conn != nil {
+			conn.Release()
+		}
+		return errors.Is(err, puddle.ErrClosedPool)
+	}, time.Second, time.Millisecond, "detached pools must finish closing in the background")
 
 	enabled = true
 	w.RefreshSQL()
@@ -3420,7 +3427,6 @@ func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T)
 				require.Equal(t, results[:1], cached.Results)
 				require.Equal(t, at, cached.ObservedAt)
 				require.Equal(t, results[:1], s.sqlRoutingLatest[target].Results)
-				require.NotContains(t, s.sqlBanLatest[target], "B")
 			}
 			// Snapshots already handed to hooks must remain independent of cache pruning.
 			for _, snapshot := range published.results {

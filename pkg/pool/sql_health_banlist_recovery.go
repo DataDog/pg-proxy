@@ -75,21 +75,25 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 	type completedPoll struct {
 		outcome    SQLHealthCheckOutcome
 		observedAt time.Time
+		ok         bool
 	}
-	recoveryDone := make(chan completedPoll, 1)
+	recoveryResults := make(chan completedPoll, 1)
+	var recoveryProcessed, routingProcessed, finished chan struct{}
 	if startRecovery {
+		recoveryProcessed = make(chan struct{})
+		routingProcessed = make(chan struct{})
+		finished = make(chan struct{})
 		go func() {
+			defer close(recoveryProcessed)
 			outcome, observedAt, ok := check(recoveryIPs)
+			// Availability needs the probe results, not completion of routing callbacks.
+			recoveryResults <- completedPoll{outcome: outcome, observedAt: observedAt, ok: ok}
 			if ok {
 				w.completeSQLHealthCheckMode(target, generation, scheduledAt, ips, resolvedSet, outcome, sqlRecoveryPoll, recoveryIPs)
 			}
-			recoveryDone <- completedPoll{outcome: outcome, observedAt: observedAt}
 		}()
 	}
 	routingOutcome, observedAt, ok := check(routingIPs)
-	if ok {
-		w.completeSQLHealthCheckMode(target, generation, scheduledAt, ips, resolvedSet, routingOutcome, sqlRoutingPoll, recoveryIPs)
-	}
 	// This tick has no full-poll completion when an older recovery is still busy.
 	// Report its incomplete availability rather than retaining an earlier writable result.
 	if !startRecovery && ok && !writable.Load() {
@@ -100,13 +104,24 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 			publishMissedSQLAvailability(target, scheduledAt)
 		}
 	}
-	// Recovery must not keep the credential reserved and make its next routing tick miss.
-	target.finishSQLRound(scheduledAt)
 	if startRecovery {
 		finish := func() {
+			defer close(finished)
 			defer func() { target.recoveryMu.Lock(); target.recoveryRunning = false; target.recoveryMu.Unlock() }()
-			recovered := <-recoveryDone
+			recovered := <-recoveryResults
 			combined := aggregateSQLHealthCheckOutcomes([]SQLHealthCheckOutcome{routingOutcome, recovered.outcome}).Outcome
+			if ok && recovered.ok && !writable.Load() {
+				target.poolHealth.sqlComparisonMu.Lock()
+				valid := target.acceptsSQLRoundLocked(generation) &&
+					!target.poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt)
+				target.poolHealth.sqlComparisonMu.Unlock()
+				if valid {
+					target.publishSQLHealth(newSQLHealthObservation(scheduledAt, time.Now(), combined))
+				}
+			}
+			// Comparison reporting and the next recovery still wait for both halves to be applied.
+			<-recoveryProcessed
+			<-routingProcessed
 			// Each half already reports its own multiple primaries. Report the
 			// combined anomaly only when it was visible in neither half alone.
 			if multiplePrimaries != nil && len(combined.PrimaryIPs) > 1 &&
@@ -114,18 +129,24 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 				tags := append(slices.Clone(target.tags), "pool_role:primary")
 				multiplePrimaries(combined.PrimaryIPs, tags)
 			}
-			if recovered.observedAt.After(observedAt) {
-				observedAt = recovered.observedAt
+			combinedObservedAt := observedAt
+			if recovered.observedAt.After(combinedObservedAt) {
+				combinedObservedAt = recovered.observedAt
 			}
-			if w.recordSQLCompletePoll(target, generation, scheduledAt, observedAt, ips, combined) && !writable.Load() {
-				target.publishSQLHealth(newSQLHealthObservation(scheduledAt, time.Now(), combined))
-			}
+			w.recordSQLCompletePoll(target, generation, scheduledAt, combinedObservedAt, ips, combined)
 		}
-		if waitForRecovery {
-			finish()
-		} else {
-			go finish()
-		}
+		go finish()
+	}
+	if ok {
+		w.completeSQLHealthCheckMode(target, generation, scheduledAt, ips, resolvedSet, routingOutcome, sqlRoutingPoll, recoveryIPs)
+	}
+	if startRecovery {
+		close(routingProcessed)
+	}
+	// Recovery must not keep the credential reserved and make its next routing tick miss.
+	target.finishSQLRound(scheduledAt)
+	if startRecovery && waitForRecovery {
+		<-finished
 	}
 	return true
 }

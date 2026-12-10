@@ -1412,8 +1412,12 @@ func TestHybridHealthBannedPatroniLeaderDoesNotInvalidateSQLLeader(t *testing.T)
 // observeSQL models a policy decision immediately published at observedAt.
 // Production uses observeSQLRound and records the actual worker publication separately.
 func (p *hybridHealthPolicy) observeSQL(candidateIPs []string, outcome SQLHealthCheckOutcome, observedAt time.Time) hybridRoutingDecision {
+	startedAt := outcome.StartedAt
+	if startedAt.IsZero() {
+		startedAt = observedAt
+	}
 	decision := p.observeSQLRound(candidateIPs, outcome, SQLHealthResultsSnapshot{
-		ScheduledAt: observedAt, ObservedAt: observedAt, Results: outcome.Results,
+		StartedAt: startedAt, ScheduledAt: observedAt, ObservedAt: observedAt, Results: outcome.Results,
 	}, observedAt)
 	if decision.publish {
 		decision.routingComparison = p.observePublishedRouting(decision.health, observedAt, decision.routingResult)
@@ -1477,7 +1481,7 @@ func TestPartialShutdownBanPreservesPublishedSource(t *testing.T) {
 			p := newHybridHealthPolicy(true)
 			at := time.Now()
 			p.observePublishedRouting(map[string]bool{"A": true}, at, source)
-			decision := p.observeSQLShutdowns([]string{"A", "B"}, SQLHealthResultsSnapshot{
+			decision := p.observeSQLBanEvidence([]string{"A", "B"}, SQLHealthResultsSnapshot{
 				ObservedAt: at.Add(time.Second), Results: []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P02"}}},
 			})
 			assert.Equal(t, source, decision.routingResult)
@@ -1498,7 +1502,7 @@ func TestPartialShutdownBanPreservesPublishedSource(t *testing.T) {
 	p.observePublishedRouting(both, at.Add(time.Second), SQLRoutingResultCachedFallback)
 	s := &PoolHealth{state: NewHealthState()}
 	s.state.ReplaceRoutingSnapshot(both, []string{"A", "B"})
-	decision := p.observeSQLShutdowns([]string{"A", "B"}, SQLHealthResultsSnapshot{
+	decision := p.observeSQLBanEvidence([]string{"A", "B"}, SQLHealthResultsSnapshot{
 		ObservedAt: at.Add(2 * time.Second), Results: []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P02"}}},
 	})
 	s.routingMu.Lock()

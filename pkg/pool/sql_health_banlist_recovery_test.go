@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -168,12 +170,34 @@ func TestBannedRecoveryDoesNotBlockRoutingOrAvailability(t *testing.T) {
 	probe.mu.Lock()
 	probe.responses[c] = fakeSQLHealthProbeResponse{inRecovery: true}
 	probe.mu.Unlock()
-	w.RefreshSQL()
+	callbackStarted, callbackRelease, refreshDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var callbackOnce, releaseCallbackOnce sync.Once
+	releaseCallback := func() { releaseCallbackOnce.Do(func() { close(callbackRelease) }) }
+	w.sqlHooks.Iteration = func(SQLIteration, []string) {
+		callbackOnce.Do(func() { close(callbackStarted) })
+		<-callbackRelease
+	}
+	t.Cleanup(func() {
+		releaseCallback()
+		select {
+		case <-refreshDone:
+		case <-time.After(time.Second):
+			t.Error("routing refresh did not finish")
+		}
+	})
+	go func() { defer close(refreshDone); w.RefreshSQL() }()
+	select {
+	case <-callbackStarted:
+	case <-time.After(time.Second):
+		t.Fatal("routing callback did not start")
+	}
 	unavailable := receiveSQLHealthObservation(t, subscriber)
 	require.False(t, unavailable.Writable)
 	require.ErrorIs(t, unavailable.Err, ErrSQLHealthCheckMissed)
 	require.True(t, unavailable.ScheduledAt.After(baseline.ScheduledAt))
 	require.Equal(t, unavailable.ScheduledAt, unavailable.ObservedAt)
+	releaseCallback()
+	<-refreshDone
 	require.Zero(t, raw.Load())
 	require.Zero(t, missed.Load(), "eligible probes ran; the scheduler did not miss this tick")
 
@@ -422,7 +446,6 @@ func TestLateRecoveryCannotChangeDisabledTarget(t *testing.T) {
 	require.False(t, w.recordSQLCompletePoll(target, 0, now, now, []string{ip}, outcome))
 	require.Empty(t, health.sqlComparisonLatest)
 	require.Empty(t, health.sqlRoutingLatest)
-	require.Empty(t, health.sqlBanLatest)
 }
 
 func TestRetentionKeepsPoolsUsedByRecovery(t *testing.T) {
@@ -459,4 +482,263 @@ func TestRetentionKeepsPoolsUsedByRecovery(t *testing.T) {
 	}
 	checker.RetainIPs(nil)
 	require.Zero(t, pools.Len(), "the next retention pass must close the departed IP's idle pool")
+}
+
+func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
+	const formerLeader, replacement = "192.0.2.1", "192.0.2.2"
+	w, health, probe, updates := newSQLRecoveryWorker(t, formerLeader, replacement)
+	probe.mu.Lock()
+	probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
+	probe.responses[replacement] = fakeSQLHealthProbeResponse{}
+	probe.mu.Unlock()
+	w.RefreshSQL()
+	target := health.sqlTargetValues()[0]
+	var enabled atomic.Bool
+	enabled.Store(true)
+	target.checksEnabled = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(enabled.Load()) }
+	subscriber, err := health.SubscribeSQLHealth(updates)
+	require.NoError(t, err)
+	t.Cleanup(subscriber.Close)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		unblock()
+		require.Eventually(t, func() bool {
+			target.recoveryMu.Lock()
+			busy := target.recoveryRunning
+			target.recoveryMu.Unlock()
+			return !busy && !target.sqlRoundRunning()
+		}, time.Second, time.Millisecond)
+	})
+	probe.mu.Lock()
+	probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
+	probe.started = map[string]chan struct{}{formerLeader: started}
+	probe.release = map[string]chan struct{}{formerLeader: release}
+	probe.startOnce = map[string]*sync.Once{formerLeader: {}}
+	probe.mu.Unlock()
+	group := w.sqlHealthGroups()[0]
+	w.runSQLHealthGroup(group, time.Now(), false)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("recovery did not start")
+	}
+	require.True(t, receiveSQLHealthObservation(t, subscriber).Writable)
+	require.Eventually(t, func() bool { return !target.sqlRoundRunning() }, time.Second, time.Millisecond)
+	enabled.Store(false)
+	w.runSQLHealthGroup(group, time.Now(), false)
+	require.True(t, receiveSQLHealthObservation(t, subscriber).Disabled, "disable notification must not wait for recovery")
+	require.False(t, target.sqlRoundRunning(), "disabled cleanup must not reserve routing")
+	require.True(t, target.sqlCheckMu.TryRLock(), "cleanup must not queue a writer behind recovery")
+	target.sqlCheckMu.RUnlock()
+	before := probe.callCount(replacement)
+	enabled.Store(true)
+	w.runSQLHealthGroup(group, time.Now(), false)
+	require.Eventually(t, func() bool { return probe.callCount(replacement) > before }, time.Second, time.Millisecond)
+}
+
+func TestDisabledPoolCleanupDoesNotDelayEnabledProbes(t *testing.T) {
+	const ip = "192.0.2.1"
+	w, health, probe, _ := newSQLRecoveryWorker(t, ip)
+	enabled := health.sqlTargetValues()[0]
+	pools := newTestSQLHealthCheckPools(t)
+	connecting, release, scheduled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var connectOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	cfg, err := sqlHealthCheckPoolConfig(testSQLHealthCheckConnString, "test-probe")
+	require.NoError(t, err)
+	// Hold a warm-connection attempt so pgx Close must wait even with no active probe.
+	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		connectOnce.Do(func() { close(connecting) })
+		<-release
+		return context.Canceled
+	}
+	oldPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		unblock()
+		oldPool.Close()
+		select {
+		case <-scheduled:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not finish after pool cleanup was released")
+		}
+	})
+	pools.pools[ip] = sqlHealthCheckPoolEntry{connString: testSQLHealthCheckConnString, pool: oldPool}
+	select {
+	case <-connecting:
+	case <-time.After(time.Second):
+		t.Fatal("warm connection did not start")
+	}
+	var checksEnabled atomic.Bool
+	disabled := &sqlHealthTarget{
+		poolHealth: health,
+		checker: NewSQLHealthChecker(context.Background(), SQLHealthCheckPoolsConfig{}, SQLHealthCheckerConfig{
+			Pools: pools, Prober: &poolCreatingSQLHealthProber{pools: pools},
+		}),
+		connStringForIP: func(string) string { return testSQLHealthCheckConnString },
+		checksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			return validSQLHealthFeatureFlag(checksEnabled.Load())
+		},
+	}
+	before := probe.callCount(ip)
+	group := sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{enabled, disabled}}
+	go func() {
+		defer close(scheduled)
+		w.runSQLHealthGroup(group, time.Now(), true)
+	}()
+	select {
+	case <-scheduled:
+	case <-time.After(time.Second):
+		t.Fatal("disabled pool cleanup delayed the enabled credential's probes")
+	}
+	require.Greater(t, probe.callCount(ip), before)
+	require.False(t, enabled.sqlRoundRunning())
+	require.Zero(t, pools.Len())
+	require.True(t, disabled.sqlCheckMu.TryLock(), "cleanup must not hold the checker lock")
+	disabled.sqlCheckMu.Unlock()
+
+	checksEnabled.Store(true)
+	w.runSQLHealthGroup(sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{disabled}}, time.Now(), true)
+	replacement, err := pools.GetOrAdd(ip, testSQLHealthCheckConnString)
+	require.NoError(t, err)
+	require.NotSame(t, oldPool, replacement)
+	unblock()
+	oldPool.Close()
+	current, err := pools.GetOrAdd(ip, testSQLHealthCheckConnString)
+	require.NoError(t, err)
+	require.Same(t, replacement, current, "old cleanup must not remove re-enabled pools")
+}
+
+func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
+	for _, stage := range []string{"routing_flag", "routing_callback", "comparison_callback"} {
+		t.Run(stage, func(t *testing.T) {
+			const formerLeader, standby = "192.0.2.1", "192.0.2.2"
+			w, health, probe, updates := newSQLRecoveryWorker(t, formerLeader, standby)
+			probe.mu.Lock()
+			probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
+			probe.mu.Unlock()
+			w.RefreshSQL()
+			target := health.sqlTargetValues()[0]
+			subscriber, err := health.SubscribeSQLHealth(updates)
+			require.NoError(t, err)
+			t.Cleanup(subscriber.Close)
+			probe.mu.Lock()
+			probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
+			probe.mu.Unlock()
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			block := func() {
+				once.Do(func() { close(entered) })
+				<-release
+			}
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			switch stage {
+			case "routing_flag":
+				health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
+					block()
+					return validSQLHealthFeatureFlag(true)
+				}
+			case "routing_callback":
+				w.sqlHooks.Iteration = func(SQLIteration, []string) { block() }
+			case "comparison_callback":
+				w.hooks.SQLPatroniCompared = func(SQLPatroniHealthSnapshot, []string) { block() }
+			}
+			t.Cleanup(func() {
+				unblock()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Error("split poll did not finish")
+				}
+				require.Eventually(t, func() bool {
+					target.recoveryMu.Lock()
+					defer target.recoveryMu.Unlock()
+					return !target.recoveryRunning
+				}, time.Second, time.Millisecond)
+			})
+			now := time.Now()
+			require.True(t, target.tryStartSQLRound(now))
+			go func() {
+				defer close(done)
+				w.checkSQLHealthWithRecovery(target, 0, now, []string{formerLeader, standby}, map[string]struct{}{formerLeader: {}, standby: {}}, false)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("callback was not reached")
+			}
+			observation := receiveSQLHealthObservation(t, subscriber)
+			require.False(t, observation.Writable)
+			require.Equal(t, now, observation.ScheduledAt)
+			unblock()
+			require.Eventually(t, func() bool {
+				target.recoveryMu.Lock()
+				defer target.recoveryMu.Unlock()
+				return !target.recoveryRunning
+			}, time.Second, time.Millisecond)
+			select {
+			case duplicate := <-subscriber.Updates():
+				t.Fatalf("duplicate availability observation: %+v", duplicate)
+			default:
+			}
+		})
+	}
+}
+
+func TestPendingSplitAvailabilityRejectsInvalidatedTarget(t *testing.T) {
+	for _, name := range []string{"disabled", "retired", "newer_complete_poll"} {
+		t.Run(name, func(t *testing.T) {
+			const formerLeader, standby = "192.0.2.1", "192.0.2.2"
+			w, health, probe, updates := newSQLRecoveryWorker(t, formerLeader, standby)
+			probe.mu.Lock()
+			probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: &pgconn.PgError{Code: "57P01"}}
+			probe.mu.Unlock()
+			w.RefreshSQL()
+			target := health.sqlTargetValues()[0]
+			subscriber, err := health.SubscribeSQLHealth(updates)
+			require.NoError(t, err)
+			t.Cleanup(subscriber.Close)
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			probe.mu.Lock()
+			probe.responses[formerLeader] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
+			probe.started = map[string]chan struct{}{formerLeader: started}
+			probe.release = map[string]chan struct{}{formerLeader: release}
+			probe.startOnce = map[string]*sync.Once{formerLeader: {}}
+			probe.mu.Unlock()
+			scheduledAt := time.Now()
+			w.runSQLHealthGroup(w.sqlHealthGroups()[0], scheduledAt, false)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("recovery did not start")
+			}
+			require.Eventually(t, func() bool { return !target.sqlRoundRunning() }, time.Second, time.Millisecond)
+			switch name {
+			case "retired":
+				health.retireSQLComparisonTarget(target)
+			case "disabled":
+				health.disableSQLComparisonTarget(target)
+			case "newer_complete_poll":
+				later := scheduledAt.Add(time.Second)
+				require.NotNil(t, health.recordSQLComparisonPoll(false, target, 0, later, later, []string{formerLeader, standby}, SQLHealthCheckOutcome{StartedAt: later}))
+			}
+			unblock()
+			require.Eventually(t, func() bool {
+				target.recoveryMu.Lock()
+				defer target.recoveryMu.Unlock()
+				return !target.recoveryRunning
+			}, time.Second, time.Millisecond)
+			select {
+			case observation := <-subscriber.Updates():
+				t.Fatalf("invalidated poll published availability: %+v", observation)
+			default:
+			}
+		})
+	}
 }
