@@ -263,10 +263,12 @@ available to raw SQL comparisons, but cannot select routes or mutate bans, even
 after an off/on cycle. Routing aggregates exclude other credentials' snapshots
 from older generations too.
 
-Re-enabling preserves Patroni ownership until a fresh complete SQL decision can
-take over. No active SQL targets, or no targets with enabled checks, keeps routing
-on Patroni. Recreating a target or re-enabling its checks permits fresh routing
-again; neither can reuse pre-transition evidence.
+Re-enabling preserves unfiltered Patroni routing until a fresh complete SQL
+decision can take over. Partial and recovery polls can update bans during the
+handoff, and those bans affect client routing once the first complete decision
+is published. No active SQL targets, or no targets with enabled checks, keeps
+routing on Patroni. Recreating a target or re-enabling its checks permits fresh
+routing again; neither can reuse pre-transition evidence.
 
 After enable, routing timing waits for fresh SQL evidence agreeing with a unique
 Patroni leader. That agreement establishes a baseline and emits no comparison.

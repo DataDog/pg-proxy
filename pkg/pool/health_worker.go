@@ -331,6 +331,7 @@ type PoolHealth struct {
 	// Lock order: sqlMu -> sqlComparisonMu -> routingMu; none may cover network probes or hooks.
 	routingMu                sync.Mutex
 	sqlRoutingActive         bool // Conclusive or retained SQL owns routing; Patroni decisions can recover it.
+	awaitingSQLDecision      bool // Patroni remains authoritative during the handoff after enable.
 	routingGeneration        uint64
 	routingRequested         bool
 	sqlChecksDisabled        bool
@@ -880,7 +881,7 @@ func (s *PoolHealth) publishRoutingSnapshot(health map[string]bool, resolved []s
 // publishRoutingBanExclusionsLocked removes banned IPs from the current route
 // without selecting a replacement or changing routing ownership. The caller holds routingMu.
 func (s *PoolHealth) publishRoutingBanExclusionsLocked(policy *hybridHealthPolicy, decision *hybridRoutingDecision) {
-	if !decision.routingEnabled || len(decision.routingBannedIPs) == 0 {
+	if s.awaitingSQLDecision || !decision.routingEnabled || len(decision.routingBannedIPs) == 0 {
 		return
 	}
 	current := s.state.Snapshot()
@@ -954,6 +955,7 @@ func (s *PoolHealth) reconcileSQLRoutingModeLocked() hybridRoutingDecision {
 	changes := policy.setRoutingEnabled(enabled)
 	s.routingGeneration++
 	s.sqlRoutingActive = false
+	s.awaitingSQLDecision = enabled
 	if !enabled {
 		snapshot := s.patroniHealthState.Snapshot()
 		s.publishRoutingSnapshot(snapshot.Health, snapshot.Resolved)
@@ -989,7 +991,9 @@ func (w *HealthWorker) applyPatroniHealth(s *PoolHealth, health map[string]bool,
 	routingHealth := patroniHealth.Health
 	if policy != nil {
 		decision = policy.observePatroni(patroniHealth.Health, observedAt)
-		routingHealth = decision.health
+		if !s.awaitingSQLDecision {
+			routingHealth = decision.health
+		}
 	}
 	// A rejected stale observation has nil health and must not clear the published route.
 	if (policy == nil || decision.health != nil) && (!s.sqlRoutingActive || decision.publish) {
@@ -1379,6 +1383,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
 		}
 		if decision.publish {
+			poolHealth.awaitingSQLDecision = false
 			poolHealth.sqlRoutingActive = decision.routingResult == SQLRoutingResultConclusive || decision.routingResult == SQLRoutingResultRetainedSQL
 			resolved := snapshot.retainedIPs
 			if !poolHealth.sqlRoutingActive {

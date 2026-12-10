@@ -400,6 +400,51 @@ func TestDynamicRoutingFiltersCachedAndInFlightEvidence(t *testing.T) {
 	assert.True(t, s.sqlRoutingActive)
 }
 
+func TestDynamicRoutingKeepsPatroniThroughPartialPollsAfterEnable(t *testing.T) {
+	w, health, flag := newDynamicRoutingHealth(t)
+	target := &sqlHealthTarget{poolHealth: health}
+	flag.Store(false)
+	w.syncSQLRoutingMode(health)
+	flag.Store(true)
+	w.syncSQLRoutingMode(health)
+
+	pollStartedAt := time.Now()
+	health.sqlHealthState.Track([]string{"C"})
+	shutdown := &pgconn.PgError{Code: "57P01"}
+	w.completeSQLHealthCheck(target, 0, pollStartedAt, []string{"A", "B"}, nil, SQLHealthCheckOutcome{
+		routingGeneration: health.routingGeneration,
+		StartedAt:         pollStartedAt,
+		Results:           []SQLHealthCheckResult{{IP: "A", Err: shutdown}, {IP: "B"}},
+	})
+	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), "A")
+	assert.True(t, health.IsHealthy("A"), "a partial poll cannot remove the Patroni route during handoff")
+	assert.False(t, health.IsHealthy("B"), "a partial poll cannot select a SQL route")
+
+	ips := []string{"A", "B", "C"}
+	health.trackNewIPs(ips)
+	w.applyPatroniHealth(health, map[string]bool{"A": true, "B": false, "C": false}, nil, ips, pollStartedAt.Add(time.Second))
+	assert.True(t, health.IsHealthy("A"), "Patroni refreshes must also publish unfiltered health during handoff")
+	assert.ElementsMatch(t, ips, health.Snapshot().Resolved)
+
+	freshAt := pollStartedAt.Add(2 * time.Second)
+	w.completeSQLHealthCheckMode(target, 0, freshAt, ips, nil, SQLHealthCheckOutcome{
+		routingGeneration: health.routingGeneration,
+		StartedAt:         freshAt,
+		Results:           []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C"}},
+	}, sqlRoutingPoll, []string{"A"})
+	require.True(t, health.IsHealthy("C"), "a complete poll of the eligible IPs can take over")
+	assert.False(t, health.IsHealthy("A"))
+
+	laterAt := freshAt.Add(time.Second)
+	health.sqlHealthState.Track([]string{"D"})
+	w.completeSQLHealthCheckMode(target, 0, laterAt, ips, nil, SQLHealthCheckOutcome{
+		routingGeneration: health.routingGeneration,
+		StartedAt:         laterAt,
+		Results:           []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C", Err: shutdown}},
+	}, sqlRoutingPoll, []string{"A"})
+	assert.False(t, health.IsHealthy("C"), "shutdown bans take effect after the handoff")
+}
+
 func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	const a, b, c = "10.0.0.1", "10.0.0.2", "10.0.0.3"
 	w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)
