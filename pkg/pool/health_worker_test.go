@@ -686,7 +686,6 @@ func TestHybridEvaluationUsesCompleteCredentialSnapshots(t *testing.T) {
 				patroniHealthState: NewHealthState(),
 				sqlHealthState:     state,
 				hybridPolicy:       newHybridHealthPolicy(true),
-				routingEnabledFn:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 			}
 			fast := &sqlHealthTarget{poolHealth: health}
 			slow := &sqlHealthTarget{poolHealth: health}
@@ -727,7 +726,6 @@ func TestHybridEvaluationLateTimeoutDoesNotOverwriteOtherCredentials(t *testing.
 		patroniHealthState: NewHealthState(),
 		sqlHealthState:     state,
 		hybridPolicy:       newHybridHealthPolicy(true),
-		routingEnabledFn:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 	}
 	a, b, c := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
 	var iterations []SQLIteration
@@ -789,7 +787,6 @@ func TestHybridEvaluationWaitsForNewlyDiscoveredIP(t *testing.T) {
 		patroniHealthState: NewHealthState(),
 		sqlHealthState:     state,
 		hybridPolicy:       newHybridHealthPolicy(true),
-		routingEnabledFn:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 	}
 	target := &sqlHealthTarget{poolHealth: health}
 	var iterations int
@@ -828,7 +825,7 @@ func TestHybridEvaluationRejectsInvalidatedCredentialPoll(t *testing.T) {
 			})
 			health := receivePoolHealth(t, updates)
 			t.Cleanup(func() { w.Unsubscribe(updates) })
-			policy, _ := health.routingPolicy()
+			policy := health.routingPolicy()
 			scheduledAt := time.Now()
 			policy.observePatroni(map[string]bool{oldIP: true}, scheduledAt)
 			policy.observeSQL([]string{oldIP}, SQLHealthCheckOutcome{PrimaryIPs: []string{oldIP}}, scheduledAt)
@@ -888,7 +885,6 @@ func TestPatroniRefreshAppliesRoutingDisableWhenSQLChecksAreSkipped(t *testing.T
 	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
 		return newTestSQLHealthChecker(t, &fakeSQLHealthProber{}, 1, SQLHealthCheckHooks{})
 	}
-	checksEnabled := false
 	routingEnabled := true
 	var routingComparisons []LeaderRoutingComparison
 	w.sqlHooks.LeaderRoutingCompared = func(comparison LeaderRoutingComparison, _ []string) {
@@ -897,19 +893,17 @@ func TestPatroniRefreshAppliesRoutingDisableWhenSQLChecksAreSkipped(t *testing.T
 
 	updates := w.Subscribe("primary.local", false, "mydb", nil, &SQLHealthConfig{
 		ConnStringForIP: func(ip string) string { return ip },
-		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
-			return validSQLHealthFeatureFlag(checksEnabled)
-		},
 		RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
 			return validSQLHealthFeatureFlag(routingEnabled)
 		},
 	})
 	poolHealth := receivePoolHealth(t, updates)
 	t.Cleanup(func() { w.Unsubscribe(updates) })
-	policy, _ := poolHealth.routingPolicy()
+	policy := poolHealth.routingPolicy()
 	require.NotNil(t, policy)
 
 	started := time.Now()
+	policy.establishRoutingTimingBaselineLocked(SQLHealthCheckOutcome{StartedAt: started, PrimaryIPs: []string{oldPrimary}}, "", started)
 	policy.observeSQL([]string{oldPrimary}, SQLHealthCheckOutcome{PrimaryIPs: []string{oldPrimary}}, started)
 	policy.observeSQL([]string{newPrimary}, SQLHealthCheckOutcome{PrimaryIPs: []string{newPrimary}}, started.Add(time.Second))
 	require.NotEmpty(t, policy.routingTiming.pending)
@@ -921,7 +915,7 @@ func TestPatroniRefreshAppliesRoutingDisableWhenSQLChecksAreSkipped(t *testing.T
 	patroniProber.healthyIPs[oldPrimary] = false
 	patroniProber.healthyIPs[newPrimary] = true
 	patroniProber.mu.Unlock()
-	w.checkPoolHealth(poolHealth)
+	w.Refresh()
 
 	assert.False(t, policy.isRoutingEnabled())
 	assert.Empty(t, policy.routingTiming.pending)
@@ -1299,6 +1293,8 @@ func TestScheduleSQLRefreshPublishesDisabledObservationWhileRoundIsBusy(t *testi
 		comparisons <- snapshot
 	}
 
+	group := w.sqlHealthGroups()[0]
+	w.refreshSQLFlags(group, false)
 	firstScheduledAt := time.Now()
 	w.scheduleSQLRefresh(firstScheduledAt)
 	select {
@@ -1308,6 +1304,7 @@ func TestScheduleSQLRefreshPublishesDisabledObservationWhileRoundIsBusy(t *testi
 	}
 
 	checksEnabled.Store(false)
+	w.refreshSQLFlags(group, false)
 	disabledAt := time.Now()
 	w.scheduleSQLRefresh(disabledAt)
 	disabled := receiveSQLHealthObservation(t, sqlUpdates)
@@ -1317,6 +1314,7 @@ func TestScheduleSQLRefreshPublishesDisabledObservationWhileRoundIsBusy(t *testi
 	assert.Equal(t, 2, sqlProber.callCount(), "disabled interval must not start another check")
 
 	checksEnabled.Store(true)
+	w.refreshSQLFlags(group, false)
 	releaseRetry()
 	late := receiveSQLHealthObservation(t, sqlUpdates)
 	assert.Equal(t, firstScheduledAt, late.ScheduledAt)
@@ -2414,7 +2412,7 @@ func TestSQLComparisonDoesNotRestoreRetiredTarget(t *testing.T) {
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, InRecovery: true}}})
 	assert.Nil(t, late, "a completion after the last unsubscribe must not restore the target")
 	assert.NotContains(t, poolHealth.sqlComparisonLatest, target)
-	_, started, _ := poolHealth.reserveSQLComparisonPoll(target, now, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
+	_, started := poolHealth.reserveSQLComparisonPoll(target, now)
 	assert.False(t, started, "a retired target cannot start another poll")
 
 	// A new subscription with the same tags has a distinct identity; the old role is gone.
@@ -2430,9 +2428,9 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	state := NewHealthState()
 	state.Track([]string{ip})
 	poolHealth := &PoolHealth{sqlHealthState: state}
-	target := &sqlHealthTarget{}
+	target := &sqlHealthTarget{sqlProbeEnabled: true}
 	oldRound := time.Now()
-	plan, started, _ := poolHealth.reserveSQLComparisonPoll(target, oldRound, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
+	plan, started := poolHealth.reserveSQLComparisonPoll(target, oldRound)
 	require.True(t, started)
 	poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound, []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
@@ -2445,7 +2443,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	assert.Empty(t, current.health, "disabling removes this credential's contribution to the aggregate")
 
 	// Re-enabling while the old check is busy cannot start a competing check.
-	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, oldRound.Add(time.Second), validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
+	_, started = poolHealth.reserveSQLComparisonPoll(target, oldRound.Add(time.Second))
 	assert.False(t, started)
 	late := poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound.Add(time.Second), []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
@@ -2454,7 +2452,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 
 	// Even a regressed wall clock is valid in the new lifecycle: no timestamp cutoff applies.
 	newRound := oldRound.Add(-time.Second)
-	freshPlan, started, _ := poolHealth.reserveSQLComparisonPoll(target, newRound, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
+	freshPlan, started := poolHealth.reserveSQLComparisonPoll(target, newRound)
 	require.True(t, started)
 	require.NotEqual(t, plan.generation, freshPlan.generation)
 	fresh := poolHealth.recordSQLComparisonPoll(false, target, freshPlan.generation, newRound, newRound, []string{ip},
@@ -2465,7 +2463,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	target.finishSQLRound(newRound)
 
 	poolHealth.retireSQLComparisonTarget(target)
-	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, newRound.Add(time.Second), validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
+	_, started = poolHealth.reserveSQLComparisonPoll(target, newRound.Add(time.Second))
 	assert.False(t, started, "a retired target cannot start another poll")
 }
 
@@ -2480,8 +2478,7 @@ func TestHybridEvaluationIncludesPrimaryRestoredByLateSuccess(t *testing.T) {
 	require.ElementsMatch(t, []string{oldIP}, state.Snapshot().Resolved)
 	health := &PoolHealth{
 		state: NewHealthState(), patroniHealthState: NewHealthState(), sqlHealthState: state,
-		hybridPolicy:     newHybridHealthPolicy(true),
-		routingEnabledFn: func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
+		hybridPolicy: newHybridHealthPolicy(true),
 	}
 	var comparison SQLPatroniHealthSnapshot
 	var iterations []SQLIteration
@@ -2524,7 +2521,7 @@ func TestSQLDiscoverySerializesRetentionWithEvaluation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		w.runSQLHealthGroup(sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{{poolHealth: health}}}, time.Now(), true)
+		w.runSQLHealthGroup(sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{{poolHealth: health, sqlProbeEnabled: true}}}, time.Now(), true)
 	}()
 	select {
 	case unlocked := <-lookup:
@@ -2566,8 +2563,7 @@ func TestHybridTelemetryUsesDecisionRoutingMode(t *testing.T) {
 			state.Track([]string{ip})
 			health := &PoolHealth{
 				state: NewHealthState(), patroniHealthState: NewHealthState(), sqlHealthState: state,
-				hybridPolicy:     newHybridHealthPolicy(tc.enabled),
-				routingEnabledFn: func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(tc.enabled) },
+				hybridPolicy: newHybridHealthPolicy(tc.enabled),
 			}
 			var iterationCount, errorCount, fallbackCount int
 			w := &HealthWorker{
@@ -2617,7 +2613,7 @@ func TestPatroniPublishesNewLeaderWhileSQLUsesCachedFallback(t *testing.T) {
 	w := newTestWorker(patroniProber)
 	sqlProber := &credentialSQLHealthProber{
 		responses: map[string]fakeSQLHealthProbeResponse{
-			"timeout": {err: context.DeadlineExceeded},
+			newPrimary: {inRecovery: true},
 		},
 		started:   map[string]chan struct{}{},
 		release:   map[string]chan struct{}{},
@@ -2627,11 +2623,13 @@ func TestPatroniPublishesNewLeaderWhileSQLUsesCachedFallback(t *testing.T) {
 		return newTestSQLHealthChecker(t, sqlProber, 1, SQLHealthCheckHooks{})
 	}
 	subscription := w.Subscribe("primary.local", false, "db", nil, &SQLHealthConfig{
-		ConnStringForIP: func(string) string { return "timeout" },
+		ConnStringForIP: func(ip string) string { return ip },
 		RoutingEnabled:  func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 	})
 	health := receivePoolHealth(t, subscription)
 	t.Cleanup(func() { w.Unsubscribe(subscription) })
+	w.RefreshSQL() // Establish the timing baseline with SQL and Patroni agreeing.
+	sqlProber.responses[oldPrimary] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
 
 	var comparisons []LeaderRoutingComparison
 	w.sqlHooks.LeaderRoutingCompared = func(c LeaderRoutingComparison, _ []string) { comparisons = append(comparisons, c) }
@@ -2763,6 +2761,9 @@ func TestHybridRoutingRestoresPatroniWhenAllSQLCandidatesAreEvicted(t *testing.T
 	})
 	health := receivePoolHealth(t, subscription)
 	t.Cleanup(func() { w.Unsubscribe(subscription) })
+
+	baselineAt := time.Now()
+	health.hybridPolicy.establishRoutingTimingBaselineLocked(SQLHealthCheckOutcome{StartedAt: baselineAt, PrimaryIPs: []string{primary}}, "", baselineAt)
 
 	// An all-standby SQL result owns routing but protects no IP from DNS eviction.
 	w.RefreshSQL()
@@ -3300,13 +3301,13 @@ func TestDisableRestoresRawPatroniFromFilteredFallback(t *testing.T) {
 				w.Unsubscribe(sqlUpdates)
 			} else {
 				enabled.Store(false)
-				w.syncSQLRoutingMode(health)
+				w.refreshRoutingFlag(health, false)
 			}
 			require.True(t, health.IsHealthy(a), "disable must restore raw Patroni without another probe")
 			assert.False(t, health.IsHealthy(b))
 			assert.False(t, health.hybridPolicy.isRoutingEnabled())
 			require.Same(t, health, receivePoolHealth(t, patroniUpdates))
-			w.syncSQLRoutingMode(health)
+			w.refreshRoutingFlag(health, false)
 			select {
 			case <-patroniUpdates:
 				t.Fatal("an already-disabled policy must not republish routing")
@@ -3336,7 +3337,7 @@ func TestAggregatedSQLDecisionsControlPublishedRouting(t *testing.T) {
 			health.sqlHealthState = NewHealthState()
 			health.sqlHealthState.Track([]string{a, b})
 			health.hybridPolicy = newHybridHealthPolicy(true)
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			w := newTestWorker(nil)
 			w.applyPatroniHealth(health, map[string]bool{a: true, b: false}, nil, []string{a, b}, time.Now())
 			now := time.Now()
@@ -3360,7 +3361,7 @@ func TestPublishedRoutingPreservesRetentionExclusionsAndPatroniRecovery(t *testi
 	health.sqlHealthState = NewHealthState()
 	health.sqlHealthState.Track(candidates)
 	health.hybridPolicy = newHybridHealthPolicy(true)
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 	w := newTestWorker(nil)
 	patroni := func(leader string) {
 		w.applyPatroniHealth(health, map[string]bool{a: leader == a, b: leader == b, c: leader == c}, nil, candidates, time.Now())
@@ -3475,44 +3476,19 @@ func TestSQLRefreshOrdersRoutingSnapshotsByProbeStart(t *testing.T) {
 	}
 	checker := newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
 	w.newSQLChecker = func(context.Context) *SQLHealthChecker { return checker }
-	var evaluations atomic.Int32
-	blocked, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	defer unblock()
 	updates := w.Subscribe("primary.local", false, "app_db", nil, &SQLHealthConfig{
 		ConnStringForIP: func(ip string) string { return ip },
+		RoutingEnabled:  func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 	})
 	health := receivePoolHealth(t, updates)
 	t.Cleanup(func() { w.Unsubscribe(updates) })
-	health.hybridPolicy = newHybridHealthPolicy(true)
-	health.routingRequested = true
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
-		if evaluations.Add(1) == 1 {
-			close(blocked)
-			<-release
-		}
-		return validSQLHealthFeatureFlag(true)
-	}
 	group := w.sqlHealthGroups()[0]
 	oldAt := time.Now()
-	done := make(chan struct{})
-	go func() { defer close(done); w.runSQLHealthGroup(group, oldAt, true) }()
-	select {
-	case <-blocked:
-	case <-time.After(time.Second):
-		t.Fatal("first tick did not block during flag evaluation")
-	}
-	w.runSQLHealthGroup(group, time.Now(), true)
+	w.runSQLHealthGroup(group, oldAt.Add(time.Second), true)
 	require.True(t, health.IsHealthy(a))
 	target := health.sqlTargetValues()[0]
 	previous := health.sqlRoutingLatest[target]
-	unblock()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("delayed tick did not finish")
-	}
+	w.runSQLHealthGroup(group, oldAt, true)
 	require.Equal(t, 2, probe.callCount(a))
 	require.Equal(t, 2, probe.callCount(b))
 	require.True(t, health.IsHealthy(b), "the delayed tick's newer SQL evidence must replace the old primary")
@@ -3520,80 +3496,6 @@ func TestSQLRefreshOrdersRoutingSnapshotsByProbeStart(t *testing.T) {
 	stored := health.sqlRoutingLatest[target]
 	require.True(t, stored.StartedAt.After(previous.StartedAt))
 	require.Equal(t, oldAt, stored.ScheduledAt)
-}
-
-func TestSQLRefreshRejectsFlagEvaluationFromBeforeDisable(t *testing.T) {
-	const ip = "10.0.0.1"
-	w := newTestWorker(newMockProber(map[string][]string{"primary.local": {ip}}, ip))
-	prober := &fakeSQLHealthProber{
-		responses: map[string][]fakeSQLHealthProbeResponse{"conn": {{}}},
-		calls:     make(map[string]int),
-	}
-	checker := newTestSQLHealthChecker(t, prober, 1, SQLHealthCheckHooks{})
-	w.newSQLChecker = func(context.Context) *SQLHealthChecker { return checker }
-	var enabled atomic.Bool
-	enabled.Store(true)
-	var evaluations atomic.Int32
-	flagRead := make(chan struct{})
-	releaseFlag := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseFlag) }) }
-	defer release()
-	healthUpdates := w.Subscribe("primary.local", false, "mydb", nil, &SQLHealthConfig{
-		ConnStringForIP: func(string) string { return "conn" },
-		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
-			value := enabled.Load()
-			if evaluations.Add(1) == 1 {
-				close(flagRead)
-				<-releaseFlag
-			}
-			return validSQLHealthFeatureFlag(value)
-		},
-	})
-	health := receivePoolHealth(t, healthUpdates)
-	t.Cleanup(func() { w.Unsubscribe(healthUpdates) })
-	sqlUpdates, err := health.SubscribeSQLHealth()
-	require.NoError(t, err)
-	t.Cleanup(sqlUpdates.Close)
-	var comparisons, missed atomic.Int32
-	w.hooks.SQLPatroniCompared = func(SQLPatroniHealthSnapshot, []string) { comparisons.Add(1) }
-	w.hooks.SQLCheckMissed = func([]string) { missed.Add(1) }
-	w.hooks.SQLPotentialCompared = func(SQLPotentialComparison, []string) { comparisons.Add(1) }
-	group := w.sqlHealthGroups()[0]
-	oldAt := time.Now()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		w.runSQLHealthGroup(group, oldAt, true)
-	}()
-	select {
-	case <-flagRead:
-	case <-time.After(time.Second):
-		t.Fatal("older tick did not evaluate the check flag")
-	}
-	enabled.Store(false)
-	w.runSQLHealthGroup(group, oldAt.Add(time.Second), true)
-	require.True(t, receiveSQLHealthObservation(t, sqlUpdates).Disabled)
-	release()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("older tick did not finish")
-	}
-	assert.Zero(t, prober.callCount("conn"), "stale enabled flag must not start a SQL check")
-	assert.Empty(t, health.sqlComparisonLatest, "stale tick must not restore SQL evidence")
-	assert.Empty(t, health.potentialTiming.leaderComparisons.sqlLeaders, "stale tick must not restore timing evidence")
-	assert.Zero(t, comparisons.Load(), "stale tick must not publish comparison telemetry")
-	assert.Zero(t, missed.Load(), "a stale flag evaluation is not a missed observation")
-	select {
-	case observation := <-sqlUpdates.Updates():
-		t.Fatalf("stale tick published an availability observation: %+v", observation)
-	default:
-	}
-	enabled.Store(true)
-	w.RefreshSQL()
-	assert.Equal(t, 1, prober.callCount("conn"), "a fresh enabled tick must still run")
-	assert.Equal(t, int32(1), comparisons.Load())
 }
 
 // Per-credential caching must preserve the oldest probe start time, including unknown
@@ -3609,7 +3511,6 @@ func TestHybridEvaluationPreservesCredentialStartTimesAfterPatroniRecovery(t *te
 				patroniHealthState: NewHealthState(),
 				sqlHealthState:     state,
 				hybridPolicy:       newHybridHealthPolicy(true),
-				routingEnabledFn:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
 			}
 			policy := health.hybridPolicy
 			before := time.Now().Add(-time.Second)
@@ -3652,7 +3553,7 @@ func TestHybridEvaluationRejectsCachedSQLBeforePatroniLeaderChange(t *testing.T)
 			health := newTestPoolHealth(a, b)
 			health.sqlHealthState = state
 			health.hybridPolicy = policy
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			var iterations []SQLIteration
 			var selections []LeaderRoutingComparison
 			w := &HealthWorker{absenceThreshold: 1, sqlHooks: SQLHealthWorkerHooks{
@@ -3930,7 +3831,7 @@ func TestPartialSQLShutdownRejectsInvalidPoll(t *testing.T) {
 			case "retired":
 				health.retireSQLComparisonTarget(target)
 			case "routing mode changed":
-				health.routingGeneration++
+				health.routingModeChangedAt = scheduledAt.Add(time.Second)
 			}
 			w := &HealthWorker{sqlHooks: SQLHealthWorkerHooks{
 				RoutingBanChanged: func(SQLRoutingBanChange, []string) { t.Error("invalid poll reported a ban") },
@@ -4007,8 +3908,7 @@ func TestHybridEvaluationReconcilesOrderedCredentialRoles(t *testing.T) {
 	sqlState.Track([]string{ip})
 	health := &PoolHealth{
 		state: NewHealthState(), patroniHealthState: NewHealthState(), sqlHealthState: sqlState,
-		hybridPolicy:     newHybridHealthPolicy(true),
-		routingEnabledFn: func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
+		hybridPolicy: newHybridHealthPolicy(true),
 	}
 	var comparisons []SQLPatroniHealthSnapshot
 	var iterations []SQLIteration
@@ -4043,67 +3943,7 @@ func TestHybridEvaluationReconcilesOrderedCredentialRoles(t *testing.T) {
 	assert.Empty(t, iterations[2].FallbackReason)
 }
 
-func TestSQLRoutingTimestampFollowsFlagEvaluation(t *testing.T) {
-	for _, replacement := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replacement_%t", replacement), func(t *testing.T) {
-			const a, b = "10.0.0.1", "10.0.0.2"
-			ips := []string{a, b}
-			s := &PoolHealth{
-				state: NewHealthState(), patroniHealthState: NewHealthState(), sqlHealthState: NewHealthState(),
-				hybridPolicy: newHybridHealthPolicy(true),
-			}
-			s.refreshSQLResolved(true, ips, 1)
-			target := &sqlHealthTarget{poolHealth: s}
-			w := &HealthWorker{}
-			complete := func(primary string) {
-				at := time.Now()
-				w.completeSQLHealthCheck(target, 0, at, ips, map[string]struct{}{a: {}, b: {}}, SQLHealthCheckOutcome{
-					StartedAt: at, Results: []SQLHealthCheckResult{
-						{IP: a, InRecovery: primary != a, StartedAt: at, CompletedAt: at},
-						{IP: b, InRecovery: primary != b, StartedAt: at, CompletedAt: at},
-					},
-				})
-			}
-			w.applyPatroniHealth(s, map[string]bool{a: true, b: false}, nil, ips, time.Now())
-			complete(a)
-			entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			release := func() { once.Do(func() { close(resume) }) }
-			t.Cleanup(release)
-			s.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
-				close(entered)
-				<-resume
-				return validSQLHealthFeatureFlag(true)
-			}
-			go func() {
-				defer close(done)
-				primary := ""
-				if replacement {
-					primary = b
-				}
-				complete(primary)
-			}()
-			select {
-			case <-entered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("flag evaluation did not start")
-			}
-			require.True(t, s.IsHealthy(a), "the old route remains published while flag evaluation waits")
-			boundary := time.Now()
-			release()
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("SQL completion did not finish")
-			}
-			completedAt := s.sqlComparisonLatest[target].ObservedAt
-			assert.True(t, completedAt.Before(boundary), "raw SQL keeps probe completion time")
-			if replacement {
-				assert.False(t, s.hybridPolicy.routingTiming.pending[b].candidateAt.Before(boundary), "hybrid timing starts at actual publication")
-			} else {
-				assert.False(t, s.hybridPolicy.sqlNoPrimaryAt.Before(boundary), "routing history starts after evaluation waits")
-				assert.False(t, s.hybridPolicy.routingDowntimeStartedAt.Before(boundary), "hybrid downtime starts at actual publication")
-			}
-		})
-	}
+func (w *HealthWorker) checkSQLHealthGroup(group sqlHealthGroup, scheduledAt time.Time) {
+	w.refreshSQLFlags(group, false)
+	w.runSQLHealthGroup(group, scheduledAt, true)
 }

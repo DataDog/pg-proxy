@@ -42,7 +42,7 @@ func TestRecoveryUnbanRequiresNewCompleteEligibleCoverage(t *testing.T) {
 	health.sqlHealthState = NewHealthState()
 	health.sqlHealthState.Track([]string{a, b})
 	health.hybridPolicy = newHybridHealthPolicy(true)
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 	w := newTestWorker(nil)
 	now := time.Now()
 	target := &sqlHealthTarget{poolHealth: health}
@@ -82,7 +82,7 @@ func TestUnbanRejectsPreBanRoutingRoles(t *testing.T) {
 			health.sqlHealthState = NewHealthState()
 			health.sqlHealthState.Track(ips)
 			health.hybridPolicy = newHybridHealthPolicy(true)
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			w := newTestWorker(nil)
 			first, second := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
 			oldAt := time.Now().Add(-time.Second)
@@ -143,7 +143,7 @@ func TestRoutingCoverageExemptsOnlyCurrentlyBannedIPs(t *testing.T) {
 			health.sqlHealthState = NewHealthState()
 			health.sqlHealthState.Track(ips)
 			health.hybridPolicy = newHybridHealthPolicy(true)
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			startedAt := time.Now().Add(-10 * time.Second)
 			ban := sqlRoutingBan{unbannedAt: startedAt.Add(2 * time.Second)}
 			if tc.banned {
@@ -187,7 +187,7 @@ func TestLateShutdownDoesNotRebanRecoveredPrimary(t *testing.T) {
 			health.sqlHealthState = NewHealthState()
 			health.sqlHealthState.Track(ips)
 			health.hybridPolicy = newHybridHealthPolicy(true)
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			target := &sqlHealthTarget{poolHealth: health}
 			w := newTestWorker(nil)
 			now := time.Now()
@@ -372,7 +372,7 @@ func TestAnyCredentialCanUnbanWithFreshSQLSuccess(t *testing.T) {
 			health.sqlHealthState = NewHealthState()
 			health.sqlHealthState.Track(ips)
 			health.hybridPolicy = newHybridHealthPolicy(true)
-			health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+
 			w := newTestWorker(nil)
 			w.applyPatroniHealth(health, map[string]bool{recovering: false, leader: true}, nil, ips, time.Now())
 			first, second := &sqlHealthTarget{poolHealth: health}, &sqlHealthTarget{poolHealth: health}
@@ -406,10 +406,10 @@ func TestRecoveryDoesNotEvaluateTheRoutingFlag(t *testing.T) {
 	health.sqlHealthState.Track([]string{ip})
 	health.hybridPolicy = newHybridHealthPolicy(true)
 	health.hybridPolicy.routingBannedIPs[ip] = sqlRoutingBan{bannedAt: time.Now().Add(-time.Second)}
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
+	health.routingFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
 		t.Error("recovery must not block routing through the flag evaluator")
 		return validSQLHealthFeatureFlag(true)
-	}
+	})
 	target := &sqlHealthTarget{poolHealth: health}
 	now := time.Now()
 	w := newTestWorker(nil)
