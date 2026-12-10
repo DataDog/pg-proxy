@@ -764,10 +764,10 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 				tags:                 targetTags,
 				connStringForIP:      sql.ConnStringForIP,
 				checksEnabled:        sql.ChecksEnabled,
-				sqlChecksEnabled:     sql.ChecksEnabled == nil,
 				checker:              w.newSQLChecker(context.Background()),
 				sqlSubscribers:       make(map[*sqlHealthUpdates]struct{}),
 			}
+			target.sqlChecksEnabled = target.checker != nil && target.checksEnabled == nil
 		}
 		target.refcount++
 		poolHealth.subscriptionTargets[subscription] = target

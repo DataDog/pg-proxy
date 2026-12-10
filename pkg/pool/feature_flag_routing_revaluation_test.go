@@ -125,6 +125,43 @@ func TestDynamicRoutingKeepsRouteAcrossAlwaysEnabledCredentialRotation(t *testin
 	assert.True(t, health.IsHealthy("B"))
 }
 
+func TestDynamicRoutingIgnoresCredentialWithoutChecker(t *testing.T) {
+	w := newTestWorker(newMockProber(map[string][]string{"db.example.com": {"A", "B"}}, "A"))
+	calls := 0
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		calls++
+		if calls == 2 {
+			return nil
+		}
+		return newTestSQLHealthChecker(t, &fakeSQLHealthProber{
+			responses: map[string][]fakeSQLHealthProbeResponse{"A": {{inRecovery: true}}, "B": {{}}},
+			calls:     make(map[string]int),
+		}, 1, SQLHealthCheckHooks{})
+	}
+	enabled := true
+	routing := func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+	runnable := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		ChecksEnabled:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(enabled) },
+		RoutingEnabled:  routing,
+	})
+	defer w.Unsubscribe(runnable)
+	health := receivePoolHealth(t, runnable)
+	w.RefreshSQL()
+	require.True(t, health.IsHealthy("B"))
+	skipped := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return "skipped" + ip },
+		RoutingEnabled:  routing,
+	})
+	defer w.Unsubscribe(skipped)
+	require.Same(t, health, receivePoolHealth(t, skipped))
+	require.Len(t, w.sqlHealthGroups()[0].targets, 1)
+	enabled = false
+	w.RefreshSQL()
+	assert.True(t, health.IsHealthy("A"), "disabling the last runnable credential restores Patroni")
+	assert.False(t, health.IsHealthy("B"))
+}
+
 func TestDynamicRoutingIgnoresOlderChecksDisable(t *testing.T) {
 	_, s, _ := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: s}
