@@ -1360,7 +1360,9 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 				return false
 			}
 		}
-		if mode == sqlRecoveryPoll {
+		// A split poll with only recovery work cannot complete the routing handoff.
+		if mode == sqlRecoveryPoll ||
+			(poolHealth.awaitingSQLDecision && mode == sqlRoutingPoll && len(outcome.Results) == 0) {
 			decision = policy.observeSQLBanEvidence(snapshot.retainedIPs, fresh)
 			poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
