@@ -574,12 +574,14 @@ type sqlHealthTarget struct {
 	recoveryRunning bool
 	// sqlComparisonRetired prevents a check that finishes after its last unsubscribe from restoring
 	// the target's raw result in the host-level comparison cache.
-	// Both fields are protected by PoolHealth.sqlComparisonMu. Disabling advances the generation
-	// so a pre-disable completion is rejected even after re-enable; retirement is permanent.
+	// PoolHealth.sqlComparisonMu protects these fields. Disabling advances the generation
+	// so a pre-disable completion is rejected even after re-enable.
 	sqlComparisonRetired    bool
 	sqlComparisonGeneration uint64
 	sqlChecksEnabled        bool // Last valid flag result.
 	sqlProbeEnabled         bool // A failed evaluation can still supply a probing fallback.
+	sqlChecksChangedAt      time.Time
+	awaitingSQLAvailability bool
 
 	// sqlRoundMu protects the active round separately from sqlCheckMu so the scheduler can decide
 	// whether a missed tick represents unavailability while a SQL probe is still running.
@@ -1119,14 +1121,14 @@ func (w *HealthWorker) runSQLHealthGroup(
 		} else if plan.probeEnabled {
 			w.recordSQLCheckMissed(target)
 			// Legacy availability consumers use missed intervals to open downtime windows.
-			publishMissedSQLAvailability(target, scheduledAt)
+			publishMissedSQLAvailability(target, plan.generation, scheduledAt)
 		} else {
 			// Advance the availability cutoff even while an older round is still running.
-			target.publishSQLHealth(SQLHealthObservation{
+			target.publishSQLAvailability(plan.generation, SQLHealthObservation{
 				ScheduledAt: scheduledAt,
 				ObservedAt:  scheduledAt,
 				Disabled:    true,
-			})
+			}, false)
 			if !plan.routingAllowed {
 				target.releaseSQLPoolsIfIdle(plan.generation)
 			}
@@ -1155,7 +1157,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 			if plan.routingAllowed && w.checkSQLHealthWithRecovery(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, waitForStartedChecks) {
 				return
 			}
-			outcome, completed := w.checkSQLHealth(plan.target, toProbe, scheduledAt)
+			outcome, completed := w.checkSQLHealth(plan.target, plan.generation, toProbe, scheduledAt)
 			if !completed {
 				return
 			}
@@ -1417,19 +1419,17 @@ func (w *HealthWorker) recordSQLCheckMissed(target *sqlHealthTarget) {
 
 // publishMissedSQLAvailability preserves the existing availability/downtime contract. Comparison
 // only consumes completed polls; a missed tick neither replaces results nor invalidates a poll.
-func publishMissedSQLAvailability(target *sqlHealthTarget, scheduledAt time.Time) {
-	if target.activeSQLRoundPublishedWritable() {
-		return
-	}
-	target.publishSQLHealth(SQLHealthObservation{
+func publishMissedSQLAvailability(target *sqlHealthTarget, generation uint64, scheduledAt time.Time) {
+	target.publishSQLAvailability(generation, SQLHealthObservation{
 		ScheduledAt: scheduledAt,
 		ObservedAt:  scheduledAt,
 		Err:         ErrSQLHealthCheckMissed,
-	})
+	}, false)
 }
 
 func (w *HealthWorker) checkSQLHealth(
 	target *sqlHealthTarget,
+	generation uint64,
 	toProbe []string,
 	scheduledAt time.Time,
 ) (SQLHealthCheckOutcome, bool) {
@@ -1453,16 +1453,9 @@ func (w *HealthWorker) checkSQLHealth(
 			func(result SQLHealthCheckResult) {
 				// Availability is optimistic: publish as soon as any IP is confirmed writable.
 				// The full round still detects and reports multiple primaries separately.
-				if !result.HealthyPrimary() ||
-					!target.markSQLRoundWritable(scheduledAt) {
-					return
+				if result.HealthyPrimary() {
+					target.publishSQLRoundWritable(generation, scheduledAt, &writablePublished)
 				}
-				writablePublished.Store(true)
-				target.publishSQLHealth(SQLHealthObservation{
-					ScheduledAt: scheduledAt,
-					ObservedAt:  time.Now(),
-					Writable:    true,
-				})
 			},
 		)
 		// Reconcile dedicated pools against the current SQL discovery snapshot. Patroni refresh never
@@ -1474,7 +1467,7 @@ func (w *HealthWorker) checkSQLHealth(
 		return newSQLHealthObservation(scheduledAt, time.Now(), outcome), true
 	}()
 	if ok {
-		target.publishSQLHealth(observation)
+		target.publishSQLAvailability(generation, observation, true)
 	}
 	return outcome, ok || writablePublished.Load()
 }
@@ -1659,6 +1652,47 @@ func (s *sqlHealthTarget) closeSQL() {
 		s.checker.Close()
 	}
 	s.sqlCheckMu.Unlock()
+}
+
+// Publication and a valid checks transition share sqlComparisonMu so a stale
+// result cannot slip past the generation check while a disable is applied.
+func (t *sqlHealthTarget) acceptsSQLAvailabilityLocked(generation uint64, scheduledAt time.Time, disabled bool) bool {
+	if !t.acceptsSQLRoundLocked(generation) || scheduledAt.Before(t.sqlChecksChangedAt) {
+		return false
+	}
+	if disabled {
+		return !t.sqlProbeEnabled
+	}
+	return t.sqlChecksEnabled || t.sqlChecksChangedAt.IsZero()
+}
+
+func (t *sqlHealthTarget) publishSQLRoundWritable(generation uint64, scheduledAt time.Time, published *atomic.Bool) {
+	t.poolHealth.sqlComparisonMu.Lock()
+	defer t.poolHealth.sqlComparisonMu.Unlock()
+	if !t.acceptsSQLAvailabilityLocked(generation, scheduledAt, false) ||
+		t.awaitingSQLAvailability || !published.CompareAndSwap(false, true) {
+		return
+	}
+	t.markSQLRoundWritable(scheduledAt)
+	t.publishSQLHealth(SQLHealthObservation{ScheduledAt: scheduledAt, ObservedAt: time.Now(), Writable: true})
+}
+
+func (t *sqlHealthTarget) publishSQLAvailability(generation uint64, observation SQLHealthObservation, complete bool) {
+	health := t.poolHealth
+	health.sqlComparisonMu.Lock()
+	defer health.sqlComparisonMu.Unlock()
+	if !t.acceptsSQLAvailabilityLocked(generation, observation.ScheduledAt, observation.Disabled) {
+		return
+	}
+	if complete {
+		if health.sqlComparisonLatest[t].ScheduledAt.After(observation.ScheduledAt) {
+			return
+		}
+		t.awaitingSQLAvailability = false
+	} else if !observation.Disabled && (t.awaitingSQLAvailability || t.activeSQLRoundPublishedWritable()) {
+		return
+	}
+	t.publishSQLHealth(observation)
 }
 
 func (s *sqlHealthTarget) publishSQLHealth(observation SQLHealthObservation) {

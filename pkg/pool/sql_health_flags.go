@@ -97,8 +97,12 @@ func (s *PoolHealth) applySQLChecksFlag(target *sqlHealthTarget, evaluation SQLH
 	}
 	s.routingMu.Lock()
 	defer s.routingMu.Unlock()
-	changed := target.sqlChecksEnabled != evaluation.Enabled
+	changed := target.sqlChecksEnabled != evaluation.Enabled || target.sqlChecksChangedAt.IsZero()
 	target.sqlChecksEnabled = evaluation.Enabled
+	if changed {
+		target.awaitingSQLAvailability = evaluation.Enabled && !target.sqlChecksChangedAt.IsZero()
+		target.sqlChecksChangedAt = time.Now()
+	}
 	if !evaluation.Enabled {
 		target.sqlComparisonGeneration++
 		s.resetSQLPotentialTargetLocked(target)
@@ -108,5 +112,13 @@ func (s *PoolHealth) applySQLChecksFlag(target *sqlHealthTarget, evaluation SQLH
 	if !changed {
 		return hybridRoutingDecision{}
 	}
-	return s.reconcileSQLTargetsLocked()
+	decision := s.reconcileSQLTargetsLocked()
+	if !evaluation.Enabled {
+		target.publishSQLHealth(SQLHealthObservation{
+			ScheduledAt: target.sqlChecksChangedAt,
+			ObservedAt:  target.sqlChecksChangedAt,
+			Disabled:    true,
+		})
+	}
+	return decision
 }

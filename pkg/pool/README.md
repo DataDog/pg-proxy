@@ -67,10 +67,12 @@ for recovery. Each credential waits for all eligible IPs before evaluating its
 routing result, but neither that decision nor the next routing tick waits for
 the banned IPs. At most one recovery poll runs per credential.
 
-Disabling a credential publishes its disabled observation immediately. Once its
-checker is idle, the worker detaches its old probe pools and closes them in the
-background, so cleanup cannot delay enabled credentials. Re-enabling creates new
-pools that are separate from any old pools still closing.
+Applying a valid checks disable publishes the credential's disabled observation
+immediately and rejects availability results from earlier rounds. After
+re-enable, availability waits for the credential's first complete SQL round.
+Once the disabled checker is idle, the worker detaches its probe pools and
+closes them in the background, so cleanup cannot delay enabled credentials.
+Re-enabling creates new pools that are separate from any old pools still closing.
 
 For raw comparisons, a completed poll replaces the credential's previous complete
 snapshot, including old successes becoming errors. Each completed routing poll
@@ -84,8 +86,8 @@ separate routing, availability, and raw-comparison behavior.
 
 These results feed SQL/Patroni comparison metrics and, when SQL routing is enabled,
 routing decisions. Availability subscribers can hear about a successful primary
-earlier, as soon as that probe finishes. Routing still requires complete coverage
-of the eligible IPs and the decision rules below.
+earlier, as soon as that probe finishes during steady operation. Routing
+requires complete coverage of the eligible IPs and the decision rules below.
 
 ### Combining results
 
@@ -256,8 +258,8 @@ flight. Patroni and SQL polls use the latest applied flag results while reads
 are in progress. Invalid routing reads preserve the last valid result. If a
 checks read fails, its cached value controls whether to probe and the last valid
 value determines routing authority. A diagnostic probe can update DNS retention
-and report availability and comparisons even if a valid enable arrives before
-it completes.
+and report comparisons even if a valid enable arrives before it completes.
+Availability after re-enable requires a fresh, complete round.
 
 Routing decisions and bans use only SQL polls scheduled at or after the current
 routing mode took effect. The same cutoff applies to in-flight polls and cached
@@ -364,10 +366,11 @@ on this tick still reports writable immediately. This availability update does
 not create a complete raw comparison or count as a missed scheduling tick.
 Availability waits for the probe results it needs, but not for routing flag
 evaluation or routing/comparison callbacks. The complete poll publishes no
-second availability observation after an early writable result. Disabled checks
-publish their disabled observation without reserving a routing poll or waiting
-for recovery. Probe pools are released when the checker is idle; a busy checker
-is retried on the next disabled tick so cleanup cannot block new routing probes.
+second availability observation after an early writable result. The first round
+after re-enable waits for both halves when probes are split. Applying a valid
+disable publishes an observation without waiting for recovery. Probe pools are
+released when the checker is idle. A busy checker is retried on the next
+disabled tick so cleanup cannot block new routing probes.
 
 Each credential's routing snapshot captures the banned IPs it skipped. Another
 credential unbanning an IP does not fill that gap: a new normal routing poll

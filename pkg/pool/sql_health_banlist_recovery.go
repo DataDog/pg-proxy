@@ -51,15 +51,8 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 
 	var writable atomic.Bool
 	onResult := func(result SQLHealthCheckResult) {
-		if !result.HealthyPrimary() || !writable.CompareAndSwap(false, true) {
-			return
-		}
-		target.poolHealth.sqlComparisonMu.Lock()
-		valid := target.acceptsSQLRoundLocked(generation)
-		target.poolHealth.sqlComparisonMu.Unlock()
-		if valid {
-			target.markSQLRoundWritable(scheduledAt)
-			target.publishSQLHealth(SQLHealthObservation{ScheduledAt: scheduledAt, ObservedAt: time.Now(), Writable: true})
+		if result.HealthyPrimary() {
+			target.publishSQLRoundWritable(generation, scheduledAt, &writable)
 		}
 	}
 	check := func(candidates []string) (SQLHealthCheckOutcome, time.Time, bool) {
@@ -97,12 +90,7 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 	// This tick has no full-poll completion when an older recovery is still busy.
 	// Report its incomplete availability rather than retaining an earlier writable result.
 	if !startRecovery && ok && !writable.Load() {
-		target.poolHealth.sqlComparisonMu.Lock()
-		valid := target.acceptsSQLRoundLocked(generation)
-		target.poolHealth.sqlComparisonMu.Unlock()
-		if valid {
-			publishMissedSQLAvailability(target, scheduledAt)
-		}
+		publishMissedSQLAvailability(target, generation, scheduledAt)
 	}
 	if startRecovery {
 		finish := func() {
@@ -111,13 +99,7 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 			recovered := <-recoveryResults
 			combined := aggregateSQLHealthCheckOutcomes([]SQLHealthCheckOutcome{routingOutcome, recovered.outcome}).Outcome
 			if ok && recovered.ok && !writable.Load() {
-				target.poolHealth.sqlComparisonMu.Lock()
-				valid := target.acceptsSQLRoundLocked(generation) &&
-					!target.poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt)
-				target.poolHealth.sqlComparisonMu.Unlock()
-				if valid {
-					target.publishSQLHealth(newSQLHealthObservation(scheduledAt, time.Now(), combined))
-				}
+				target.publishSQLAvailability(generation, newSQLHealthObservation(scheduledAt, time.Now(), combined), true)
 			}
 			// Comparison reporting and the next recovery still wait for both halves to be applied.
 			<-recoveryProcessed

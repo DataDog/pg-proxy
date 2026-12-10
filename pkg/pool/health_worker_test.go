@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -1260,7 +1261,7 @@ func TestScheduleSQLRefreshReportsMissedBeforeBlockedLookupCompletes(t *testing.
 	}, time.Second, time.Millisecond)
 }
 
-func TestScheduleSQLRefreshPublishesDisabledObservationWhileRoundIsBusy(t *testing.T) {
+func TestSQLChecksFlagPublishesDisabledAndDropsOldAvailability(t *testing.T) {
 	const ip = "10.0.0.1"
 	patroniProber := newMockProber(map[string][]string{"primary.local": {ip}}, ip)
 	w := newTestWorker(patroniProber)
@@ -1305,36 +1306,102 @@ func TestScheduleSQLRefreshPublishesDisabledObservationWhileRoundIsBusy(t *testi
 
 	checksEnabled.Store(false)
 	w.refreshSQLFlags(group, false)
-	disabledAt := time.Now()
-	w.scheduleSQLRefresh(disabledAt)
 	disabled := receiveSQLHealthObservation(t, sqlUpdates)
-	assert.Equal(t, disabledAt, disabled.ScheduledAt)
-	assert.Equal(t, disabledAt, disabled.ObservedAt)
-	assert.True(t, disabled.Disabled)
-	assert.Equal(t, 2, sqlProber.callCount(), "disabled interval must not start another check")
+	require.True(t, disabled.Disabled, "flag application must notify without a scheduler tick")
+	require.True(t, disabled.ScheduledAt.After(firstScheduledAt))
+	assert.Equal(t, disabled.ScheduledAt, disabled.ObservedAt)
+	assert.Equal(t, 2, sqlProber.callCount())
 
 	checksEnabled.Store(true)
 	w.refreshSQLFlags(group, false)
 	releaseRetry()
-	late := receiveSQLHealthObservation(t, sqlUpdates)
-	assert.Equal(t, firstScheduledAt, late.ScheduledAt)
-	assert.True(t, late.Writable)
 	target := health.sqlTargetValues()[0]
 	require.Eventually(t, func() bool { return !target.sqlRoundRunning() }, time.Second, time.Millisecond)
+	select {
+	case late := <-sqlUpdates.Updates():
+		t.Fatalf("pre-disable completion published availability after re-enable: %+v", late)
+	default:
+	}
 	select {
 	case <-comparisons:
 		t.Fatal("pre-disable completion restored the comparison after re-enable")
 	default:
 	}
 	w.RefreshSQL()
+	fresh := receiveSQLHealthObservation(t, sqlUpdates)
+	require.True(t, fresh.Writable)
+	require.True(t, fresh.ScheduledAt.After(disabled.ScheduledAt))
 	select {
 	case comparison := <-comparisons:
 		assert.Equal(t, map[string]bool{ip: true}, comparison.SQLHealth)
 		require.Len(t, comparison.SQLResults, 1)
-		assert.True(t, comparison.SQLResults[0].ScheduledAt.After(disabledAt))
+		assert.Equal(t, fresh.ScheduledAt, comparison.SQLResults[0].ScheduledAt)
 	case <-time.After(time.Second):
 		t.Fatal("fresh poll after re-enable did not publish a comparison")
 	}
+}
+
+func TestSQLAvailabilityWaitsForFirstFullRoundAfterReenable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host, a, b = "db.example.com", "192.0.2.1", "192.0.2.2"
+		w := newTestWorker(newMockProber(map[string][]string{host: {a, b}}, a))
+		probe := &partiallyBlockingSQLHealthProber{
+			blockingIP: a, blockingRecovery: true,
+			blocked: make(chan struct{}), release: make(chan struct{}),
+		}
+		w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+			return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+		}
+		enabled := true
+		updates := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(ip string) string { return ip },
+			ChecksEnabled:   func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(enabled) },
+			RoutingEnabled:  func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
+		})
+		defer w.Unsubscribe(updates)
+		health := receivePoolHealth(t, updates)
+		availability, err := health.SubscribeSQLHealth(updates)
+		require.NoError(t, err)
+		defer availability.Close()
+
+		group := w.sqlHealthGroups()[0]
+		w.refreshSQLFlags(group, false)
+		enabled = false
+		w.refreshSQLFlags(group, false)
+		require.True(t, receiveSQLHealthObservation(t, availability).Disabled)
+		enabled = true
+		w.refreshSQLFlags(group, false)
+
+		unblock := sync.OnceFunc(func() { close(probe.release) })
+		defer unblock()
+		done := make(chan struct{})
+		go func() { w.RefreshSQL(); close(done) }()
+		<-probe.blocked
+		synctest.Wait()
+		require.Empty(t, availability.Updates(), "a writable IP must wait for the first round to finish")
+		require.True(t, health.IsHealthy(a), "Patroni still owns routing during the first round")
+
+		w.runSQLHealthGroup(group, time.Now(), true)
+		require.Empty(t, availability.Updates(), "a missed tick cannot replace the disabled observation during handoff")
+		unblock()
+		<-done
+		require.True(t, receiveSQLHealthObservation(t, availability).Writable)
+		require.True(t, health.IsHealthy(b))
+
+		// Hold a standby again to verify the steady-state writable fast path resumes.
+		probe.blocked = make(chan struct{})
+		probe.release = make(chan struct{})
+		probe.blockedOnce = sync.Once{}
+		releaseSteady := sync.OnceFunc(func() { close(probe.release) })
+		defer releaseSteady()
+		steadyDone := make(chan struct{})
+		go func() { w.RefreshSQL(); close(steadyDone) }()
+		<-probe.blocked
+		require.True(t, receiveSQLHealthObservation(t, availability).Writable)
+		releaseSteady()
+		<-steadyDone
+		require.Empty(t, availability.Updates(), "the full round must not publish a duplicate")
+	})
 }
 
 func TestSQLHealthRoundRejectsStaleWritableResult(t *testing.T) {
