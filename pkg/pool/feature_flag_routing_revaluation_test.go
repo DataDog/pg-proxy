@@ -84,6 +84,47 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 	assert.False(t, health.IsHealthy("B"))
 }
 
+func TestDynamicRoutingKeepsRouteAcrossAlwaysEnabledCredentialRotation(t *testing.T) {
+	w := newTestWorker(newMockProber(map[string][]string{"db.example.com": {"A", "B"}}, "A"))
+	probe := &fakeSQLHealthProber{
+		responses: map[string][]fakeSQLHealthProbeResponse{
+			"oldA": {{inRecovery: true}}, "oldB": {{}},
+			"newA": {{inRecovery: true}}, "newB": {{}},
+		},
+		calls: make(map[string]int),
+	}
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	}
+	routingEnabled := func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) }
+	old := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return "old" + ip },
+		RoutingEnabled:  routingEnabled,
+	})
+	t.Cleanup(func() { w.Unsubscribe(old) })
+	health := receivePoolHealth(t, old)
+	w.RefreshSQL()
+	require.True(t, health.IsHealthy("B"))
+	generation := health.routingGeneration
+
+	replacement := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return "new" + ip },
+		RoutingEnabled:  routingEnabled,
+	})
+	t.Cleanup(func() { w.Unsubscribe(replacement) })
+	require.Same(t, health, receivePoolHealth(t, replacement))
+	w.Unsubscribe(old)
+
+	require.Zero(t, probe.callCount("newB"), "the replacement has not had its first tick")
+	assert.True(t, health.IsHealthy("B"), "the replacement keeps the current SQL route")
+	assert.False(t, health.IsHealthy("A"), "credential rotation must not restore the old Patroni route")
+	assert.Equal(t, generation, health.routingGeneration)
+
+	w.RefreshSQL()
+	require.Equal(t, 1, probe.callCount("newB"))
+	assert.True(t, health.IsHealthy("B"))
+}
+
 func TestDynamicRoutingIgnoresOlderChecksDisable(t *testing.T) {
 	_, s, _ := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: s}
