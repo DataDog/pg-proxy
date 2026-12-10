@@ -518,6 +518,7 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	probe.startOnce = map[string]*sync.Once{formerLeader: {}}
 	probe.mu.Unlock()
 	group := w.sqlHealthGroups()[0]
+	w.refreshSQLFlags(group, false)
 	w.runSQLHealthGroup(group, time.Now(), false)
 	select {
 	case <-started:
@@ -579,7 +580,8 @@ func TestDisabledPoolCleanupDoesNotDelayEnabledProbes(t *testing.T) {
 		checker: NewSQLHealthChecker(context.Background(), SQLHealthCheckPoolsConfig{}, SQLHealthCheckerConfig{
 			Pools: pools, Prober: &poolCreatingSQLHealthProber{pools: pools},
 		}),
-		connStringForIP: func(string) string { return testSQLHealthCheckConnString },
+		connStringForIP:     func(string) string { return testSQLHealthCheckConnString },
+		checksFlagEvaluated: true,
 		checksFlag: newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
 			return validSQLHealthFeatureFlag(checksEnabled.Load())
 		}),

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -110,6 +111,59 @@ func TestBackgroundFlagReadsDoNotBlockHealthChecks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("background routing flag read did not return")
 	}
+}
+
+func TestRoutingFlagReadWaitsForReplacedReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host, ip = "db.example.com", "192.0.2.1"
+		w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+		w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+			return newTestSQLHealthChecker(t, &credentialSQLHealthProber{}, 1, SQLHealthCheckHooks{})
+		}
+		w.running.Store(true)
+		patroni := w.Subscribe(host, false, "app_db", nil, nil)
+		defer w.Unsubscribe(patroni)
+		health := receivePoolHealth(t, patroni)
+
+		firstStarted, firstRelease := make(chan struct{}), make(chan struct{})
+		releaseFirst := sync.OnceFunc(func() { close(firstRelease) })
+		first := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(string) string { return "first" },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				close(firstStarted)
+				<-firstRelease
+				return validSQLHealthFeatureFlag(true)
+			},
+		})
+		defer w.Unsubscribe(first)
+		defer releaseFirst()
+		require.Same(t, health, receivePoolHealth(t, first))
+		w.refreshRoutingFlag(health, true)
+		<-firstStarted
+
+		w.Unsubscribe(first)
+		var replacementReads int
+		replacement := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(string) string { return "replacement" },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				replacementReads++
+				return validSQLHealthFeatureFlag(true)
+			},
+		})
+		defer w.Unsubscribe(replacement)
+		require.Same(t, health, receivePoolHealth(t, replacement))
+		w.refreshRoutingFlag(health, true)
+		synctest.Wait()
+		require.Zero(t, replacementReads, "the replaced reader still owns the host's read slot")
+
+		releaseFirst()
+		synctest.Wait()
+		require.False(t, health.routingRequested, "a replaced reader must not apply its result")
+		w.refreshRoutingFlag(health, true)
+		synctest.Wait()
+		require.Equal(t, 1, replacementReads)
+		require.True(t, health.routingRequested)
+	})
 }
 
 func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {

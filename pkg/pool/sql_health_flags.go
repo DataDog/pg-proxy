@@ -12,7 +12,6 @@ import (
 )
 
 type sqlFlagReader struct {
-	mu       sync.Mutex
 	evaluate func(context.Context) SQLHealthFeatureFlagEvaluation
 }
 
@@ -41,17 +40,28 @@ func (w *HealthWorker) runSQLFlagChecks() {
 func (w *HealthWorker) refreshSQLFlags(group sqlHealthGroup, background bool) {
 	w.refreshRoutingFlag(group.poolHealth, background)
 	for _, target := range group.targets {
-		w.readSQLFlag(group.poolHealth, target.checksFlag, background, func(evaluation SQLHealthFeatureFlagEvaluation) hybridRoutingDecision {
+		reader := target.checksFlag
+		if reader == nil || !target.checksFlagReadMu.TryLock() {
+			continue
+		}
+		w.readSQLFlag(group.poolHealth, reader, &target.checksFlagReadMu, background, func(evaluation SQLHealthFeatureFlagEvaluation) hybridRoutingDecision {
 			return group.poolHealth.applySQLChecksFlag(target, evaluation)
 		})
 	}
 }
 
 func (w *HealthWorker) refreshRoutingFlag(s *PoolHealth, background bool) {
+	if !s.routingFlagReadMu.TryLock() {
+		return
+	}
 	s.routingMu.Lock()
 	reader := s.routingFlag
 	s.routingMu.Unlock()
-	w.readSQLFlag(s, reader, background, func(evaluation SQLHealthFeatureFlagEvaluation) hybridRoutingDecision {
+	if reader == nil {
+		s.routingFlagReadMu.Unlock()
+		return
+	}
+	w.readSQLFlag(s, reader, &s.routingFlagReadMu, background, func(evaluation SQLHealthFeatureFlagEvaluation) hybridRoutingDecision {
 		s.routingMu.Lock()
 		defer s.routingMu.Unlock()
 		if s.routingFlag != reader || !evaluation.Valid {
@@ -62,13 +72,11 @@ func (w *HealthWorker) refreshRoutingFlag(s *PoolHealth, background bool) {
 	})
 }
 
-func (w *HealthWorker) readSQLFlag(s *PoolHealth, reader *sqlFlagReader, background bool, apply func(SQLHealthFeatureFlagEvaluation) hybridRoutingDecision) {
-	if reader == nil || !reader.mu.TryLock() {
-		return
-	}
+// readSQLFlag takes ownership of the caller's read lock until the result is applied.
+func (w *HealthWorker) readSQLFlag(s *PoolHealth, reader *sqlFlagReader, readMu *sync.Mutex, background bool, apply func(SQLHealthFeatureFlagEvaluation) hybridRoutingDecision) {
 	read := func() {
 		decision := func() hybridRoutingDecision {
-			defer reader.mu.Unlock()
+			defer readMu.Unlock()
 			return apply(reader.evaluate(context.Background()))
 		}()
 		if len(decision.routingBanChanges) > 0 {
@@ -91,6 +99,7 @@ func (s *PoolHealth) applySQLChecksFlag(target *sqlHealthTarget, evaluation SQLH
 		return hybridRoutingDecision{}
 	}
 
+	target.checksFlagEvaluated = true
 	target.sqlProbeEnabled = evaluation.Enabled
 	if !evaluation.Valid {
 		return hybridRoutingDecision{}

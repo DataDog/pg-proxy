@@ -337,6 +337,8 @@ type PoolHealth struct {
 	sqlChecksDisabled    bool
 	hybridPolicy         *hybridHealthPolicy
 	routingFlag          *sqlFlagReader
+
+	routingFlagReadMu sync.Mutex // Serializes reads across reader replacement.
 }
 
 type healthSubscription struct {
@@ -385,7 +387,7 @@ func (s *PoolHealth) currentSQLComparisonGeneration(target *sqlHealthTarget) uin
 func (s *PoolHealth) reserveSQLComparisonPoll(target *sqlHealthTarget, scheduledAt time.Time) (sqlHealthCheckPlan, bool) {
 	s.sqlComparisonMu.Lock()
 	defer s.sqlComparisonMu.Unlock()
-	if target.sqlComparisonRetired {
+	if target.sqlComparisonRetired || (target.checksFlag != nil && !target.checksFlagEvaluated) {
 		return sqlHealthCheckPlan{}, false
 	}
 	plan := sqlHealthCheckPlan{
@@ -561,6 +563,7 @@ type sqlHealthTarget struct {
 	tags                 []string
 	connStringForIP      func(string) string
 	checksFlag           *sqlFlagReader
+	checksFlagReadMu     sync.Mutex
 	checker              *SQLHealthChecker
 	refcount             int
 
@@ -578,6 +581,7 @@ type sqlHealthTarget struct {
 	// so a pre-disable completion is rejected even after re-enable.
 	sqlComparisonRetired    bool
 	sqlComparisonGeneration uint64
+	checksFlagEvaluated     bool // Includes failed evaluations.
 	sqlChecksEnabled        bool // Last valid flag result.
 	sqlProbeEnabled         bool // A failed evaluation can still supply a probing fallback.
 	sqlChecksChangedAt      time.Time

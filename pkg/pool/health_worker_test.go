@@ -1261,6 +1261,80 @@ func TestScheduleSQLRefreshReportsMissedBeforeBlockedLookupCompletes(t *testing.
 	}, time.Second, time.Millisecond)
 }
 
+func TestSQLAvailabilityWaitsForFirstChecksFlagRead(t *testing.T) {
+	for name, enabled := range map[string]bool{"enabled": true, "disabled": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const host, ip = "db.example.com", "192.0.2.1"
+				w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+				probeRelease := make(chan struct{})
+				releaseProbe := sync.OnceFunc(func() { close(probeRelease) })
+				probe := &credentialSQLHealthProber{release: map[string]chan struct{}{"existing": probeRelease}}
+				w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+					return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+				}
+
+				existing := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+					ConnStringForIP: func(string) string { return "existing" },
+				})
+				defer w.Unsubscribe(existing)
+				defer releaseProbe()
+				health := receivePoolHealth(t, existing)
+				existingSQL, err := health.SubscribeSQLHealth(existing)
+				require.NoError(t, err)
+				defer existingSQL.Close()
+
+				scheduledAt := time.Now()
+				w.scheduleSQLRefresh(scheduledAt)
+				synctest.Wait()
+				require.Equal(t, 1, probe.callCount("existing"))
+
+				flagRelease := make(chan struct{})
+				releaseFlag := sync.OnceFunc(func() { close(flagRelease) })
+				added := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+					ConnStringForIP: func(string) string { return "added" },
+					ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+						<-flagRelease
+						return validSQLHealthFeatureFlag(enabled)
+					},
+				})
+				defer w.Unsubscribe(added)
+				defer releaseFlag()
+				require.Same(t, health, receivePoolHealth(t, added))
+				addedSQL, err := health.SubscribeSQLHealth(added)
+				require.NoError(t, err)
+				defer addedSQL.Close()
+
+				group := w.sqlHealthGroups()[0]
+				w.refreshSQLFlags(group, true)
+				synctest.Wait()
+				releaseProbe()
+				synctest.Wait()
+				existingObservation := receiveSQLHealthObservation(t, existingSQL)
+				require.True(t, existingObservation.Writable)
+				require.Equal(t, scheduledAt, existingObservation.ScheduledAt)
+
+				w.runSQLHealthGroup(group, time.Now(), true)
+				require.True(t, receiveSQLHealthObservation(t, existingSQL).Writable)
+				require.Empty(t, addedSQL.Updates(), "a pending first read must not report Disabled")
+				require.Zero(t, probe.callCount("added"))
+
+				releaseFlag()
+				synctest.Wait()
+				if enabled {
+					require.Empty(t, addedSQL.Updates())
+					w.runSQLHealthGroup(group, time.Now(), true)
+					require.True(t, receiveSQLHealthObservation(t, addedSQL).Writable)
+					require.Equal(t, 1, probe.callCount("added"))
+				} else {
+					require.True(t, receiveSQLHealthObservation(t, addedSQL).Disabled)
+					require.Zero(t, probe.callCount("added"))
+				}
+			})
+		})
+	}
+}
+
 func TestSQLChecksFlagPublishesDisabledAndDropsOldAvailability(t *testing.T) {
 	const ip = "10.0.0.1"
 	patroniProber := newMockProber(map[string][]string{"primary.local": {ip}}, ip)

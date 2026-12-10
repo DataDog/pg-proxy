@@ -253,13 +253,16 @@ checks can record new diagnostic bans while routing is off, but these cannot
 filter Patroni and are cleared again on enable.
 
 A background loop reads the routing flag for each host and the checks flag for
-each credential on the SQL check cadence. Each flag has at most one read in
-flight. Patroni and SQL polls use the latest applied flag results while reads
-are in progress. Invalid routing reads preserve the last valid result. If a
-checks read fails, its cached value controls whether to probe and the last valid
-value determines routing authority. A diagnostic probe can update DNS retention
-and report comparisons even if a valid enable arrives before it completes.
-Availability after re-enable requires a fresh, complete round.
+each credential on the SQL check cadence. Each host allows one routing flag
+read in flight across credential replacement. Each credential allows one checks
+flag read in flight. Patroni and SQL polls use the latest applied flag results
+while reads are in progress. A new credential with a checks flag waits for its
+first evaluation before scheduling probes or publishing availability. Invalid
+routing reads preserve the last valid result. If a checks read fails, its cached
+value controls whether to probe and the last valid value determines routing
+authority. A diagnostic probe can update DNS retention and report comparisons
+even if a valid enable arrives before it completes. Availability after re-enable
+requires a fresh, complete round.
 
 Routing decisions and bans use only SQL polls scheduled at or after the current
 routing mode took effect. The same cutoff applies to in-flight polls and cached
