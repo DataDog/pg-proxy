@@ -50,7 +50,7 @@ type SQLHealthConfig struct {
 	ConnStringForIP func(ip string) string
 	// ChecksEnabled is evaluated before each SQL poll. When no target has enabled checks,
 	// Patroni supplies routing. Invalid evaluations use the callback's last-known value for
-	// probing. Nil preserves enabled checks.
+	// probing and preserve the last accepted checks state for routing. Nil enables checks.
 	ChecksEnabled func(context.Context) SQLHealthFeatureFlagEvaluation
 	// RoutingEnabled allows conclusive aggregated SQL snapshots to own client routing. A valid
 	// false restores Patroni immediately; a later valid true permits fresh SQL polls to take
@@ -397,7 +397,7 @@ func (s *PoolHealth) beginSQLChecksEvaluation(target *sqlHealthTarget) uint64 {
 func (s *PoolHealth) reserveSQLComparisonPoll(
 	target *sqlHealthTarget,
 	scheduledAt time.Time,
-	enabled bool,
+	evaluation SQLHealthFeatureFlagEvaluation,
 	evaluationSequence uint64,
 ) (sqlHealthCheckPlan, bool, hybridRoutingDecision) {
 	s.sqlMu.RLock()
@@ -410,14 +410,17 @@ func (s *PoolHealth) reserveSQLComparisonPoll(
 
 	s.routingMu.Lock()
 	defer s.routingMu.Unlock()
-	checksChanged := target.sqlChecksEvaluationApplied == 0 || target.sqlChecksEnabled != enabled
+	checksChanged := target.sqlChecksEvaluationApplied == 0
 	target.sqlChecksEvaluationApplied = evaluationSequence
-	target.sqlChecksEnabled = enabled
-	if !enabled {
-		target.sqlComparisonGeneration++
-		s.resetSQLPotentialTargetLocked(target)
-		delete(s.sqlComparisonLatest, target)
-		delete(s.sqlRoutingLatest, target)
+	if evaluation.Valid {
+		checksChanged = checksChanged || target.sqlChecksEnabled != evaluation.Enabled
+		target.sqlChecksEnabled = evaluation.Enabled
+		if !evaluation.Enabled {
+			target.sqlComparisonGeneration++
+			s.resetSQLPotentialTargetLocked(target)
+			delete(s.sqlComparisonLatest, target)
+			delete(s.sqlRoutingLatest, target)
+		}
 	}
 	var decision hybridRoutingDecision
 	if checksChanged {
@@ -427,8 +430,9 @@ func (s *PoolHealth) reserveSQLComparisonPoll(
 		target:            target,
 		generation:        target.sqlComparisonGeneration,
 		routingGeneration: s.routingGeneration,
+		routingAllowed:    target.sqlChecksEnabled,
 	}
-	return plan, enabled && target.tryStartSQLRound(scheduledAt), decision
+	return plan, evaluation.Enabled && target.tryStartSQLRound(scheduledAt), decision
 }
 
 // refreshSQLResolved makes DNS eviction and timing invalidation indivisible to observations.
@@ -1151,6 +1155,7 @@ type sqlHealthCheckPlan struct {
 	target            *sqlHealthTarget
 	generation        uint64
 	routingGeneration uint64
+	routingAllowed    bool // Another credential can keep the host generation unchanged across a checks toggle.
 }
 
 type completedSQLHealthCheck struct {
@@ -1180,7 +1185,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 		if target.checksEnabled != nil {
 			evaluation = target.checksEnabled(ctx)
 		}
-		plan, started, decision := group.poolHealth.reserveSQLComparisonPoll(target, scheduledAt, evaluation.Enabled, sequence)
+		plan, started, decision := group.poolHealth.reserveSQLComparisonPoll(target, scheduledAt, evaluation, sequence)
 		if plan.target == nil {
 			continue
 		}
@@ -1200,7 +1205,9 @@ func (w *HealthWorker) runSQLHealthGroup(
 				ObservedAt:  scheduledAt,
 				Disabled:    true,
 			})
-			target.releaseSQLPoolsIfIdle(plan.generation)
+			if !plan.routingAllowed {
+				target.releaseSQLPoolsIfIdle(plan.generation)
+			}
 		}
 	}
 	for _, decision := range decisions {
@@ -1226,14 +1233,19 @@ func (w *HealthWorker) runSQLHealthGroup(
 		go func(plan sqlHealthCheckPlan) {
 			defer wg.Done()
 			defer plan.target.finishSQLRound(scheduledAt)
-			if w.checkSQLHealthWithRecovery(plan.target, plan.generation, plan.routingGeneration, scheduledAt, toProbe, resolvedSet, waitForStartedChecks) {
+			if plan.routingAllowed && w.checkSQLHealthWithRecovery(plan.target, plan.generation, plan.routingGeneration, scheduledAt, toProbe, resolvedSet, waitForStartedChecks) {
 				return
 			}
 			outcome, completed := w.checkSQLHealth(plan.target, toProbe, scheduledAt)
-			if completed {
-				outcome.routingGeneration = plan.routingGeneration
-				w.completeSQLHealthCheck(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, outcome)
+			if !completed {
+				return
 			}
+			outcome.routingGeneration = plan.routingGeneration
+			if !plan.routingAllowed {
+				w.recordSQLCompletePoll(plan.target, plan.generation, scheduledAt, time.Now(), toProbe, outcome)
+				return
+			}
+			w.completeSQLHealthCheck(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, outcome)
 		}(plan)
 	}
 	if !waitForStartedChecks {

@@ -2414,7 +2414,7 @@ func TestSQLComparisonDoesNotRestoreRetiredTarget(t *testing.T) {
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, InRecovery: true}}})
 	assert.Nil(t, late, "a completion after the last unsubscribe must not restore the target")
 	assert.NotContains(t, poolHealth.sqlComparisonLatest, target)
-	_, started, _ := poolHealth.reserveSQLComparisonPoll(target, now, true, poolHealth.beginSQLChecksEvaluation(target))
+	_, started, _ := poolHealth.reserveSQLComparisonPoll(target, now, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
 	assert.False(t, started, "a retired target cannot start another poll")
 
 	// A new subscription with the same tags has a distinct identity; the old role is gone.
@@ -2432,7 +2432,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	poolHealth := &PoolHealth{sqlHealthState: state}
 	target := &sqlHealthTarget{}
 	oldRound := time.Now()
-	plan, started, _ := poolHealth.reserveSQLComparisonPoll(target, oldRound, true, poolHealth.beginSQLChecksEvaluation(target))
+	plan, started, _ := poolHealth.reserveSQLComparisonPoll(target, oldRound, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
 	require.True(t, started)
 	poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound, []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
@@ -2445,7 +2445,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	assert.Empty(t, current.health, "disabling removes this credential's contribution to the aggregate")
 
 	// Re-enabling while the old check is busy cannot start a competing check.
-	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, oldRound.Add(time.Second), true, poolHealth.beginSQLChecksEvaluation(target))
+	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, oldRound.Add(time.Second), validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
 	assert.False(t, started)
 	late := poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound.Add(time.Second), []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
@@ -2454,7 +2454,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 
 	// Even a regressed wall clock is valid in the new lifecycle: no timestamp cutoff applies.
 	newRound := oldRound.Add(-time.Second)
-	freshPlan, started, _ := poolHealth.reserveSQLComparisonPoll(target, newRound, true, poolHealth.beginSQLChecksEvaluation(target))
+	freshPlan, started, _ := poolHealth.reserveSQLComparisonPoll(target, newRound, validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
 	require.True(t, started)
 	require.NotEqual(t, plan.generation, freshPlan.generation)
 	fresh := poolHealth.recordSQLComparisonPoll(false, target, freshPlan.generation, newRound, newRound, []string{ip},
@@ -2465,7 +2465,7 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	target.finishSQLRound(newRound)
 
 	poolHealth.retireSQLComparisonTarget(target)
-	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, newRound.Add(time.Second), true, poolHealth.beginSQLChecksEvaluation(target))
+	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, newRound.Add(time.Second), validSQLHealthFeatureFlag(true), poolHealth.beginSQLChecksEvaluation(target))
 	assert.False(t, started, "a retired target cannot start another poll")
 }
 

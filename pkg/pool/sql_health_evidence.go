@@ -120,8 +120,8 @@ func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRout
 	return outcome
 }
 
-// recordSQLCompletePoll reports raw evidence only. Routing has already consumed the eligible
-// results and recovery transitions separately; replaying this whole poll could roll it back.
+// recordSQLCompletePoll reports raw evidence from diagnostic polls or combined split polls.
+// Each split half applies its routing evidence independently.
 func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation uint64, scheduledAt, observedAt time.Time, ips []string, outcome SQLHealthCheckOutcome) bool {
 	s := target.poolHealth
 	s.sqlComparisonMu.Lock()

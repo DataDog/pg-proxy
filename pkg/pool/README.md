@@ -254,7 +254,10 @@ Routing-flag evaluations are ordered by when they start. An older evaluation can
 overwrite a newer completed evaluation; an invalid evaluation keeps the last
 accepted routing mode. Each mode change also advances a routing generation.
 Per-credential checks evaluations use their own ordering boundary, so an older
-checks disable cannot invalidate a newer enable.
+checks disable cannot invalidate a newer enable. If a checks evaluation fails,
+its cached value controls whether to probe, while the last valid value controls
+routing. A probe started with checks disabled for routing can report availability
+and comparisons even if a valid enable arrives before it completes.
 Polls capture that generation before discovery/probing. Old completions remain
 available to raw SQL comparisons, but cannot select routes or mutate bans, even
 after an off/on cycle. Routing aggregates exclude other credentials' snapshots
