@@ -17,6 +17,7 @@ const (
 	sqlCompletePoll sqlPollMode = iota
 	sqlRoutingPoll
 	sqlRecoveryPoll
+	sqlDiagnosticPoll
 )
 
 // routingBanSnapshot is used only to partition work; completion revalidates eligibility.
@@ -120,7 +121,7 @@ func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRout
 	return outcome
 }
 
-// recordSQLCompletePoll reports raw evidence from diagnostic polls or combined split polls.
+// recordSQLCompletePoll reports raw evidence from combined split polls.
 // Each split half applies its routing evidence independently.
 func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation uint64, scheduledAt, observedAt time.Time, ips []string, outcome SQLHealthCheckOutcome) bool {
 	s := target.poolHealth

@@ -1247,7 +1247,7 @@ func (w *HealthWorker) runSQLHealthGroup(
 			}
 			outcome.routingGeneration = plan.routingGeneration
 			if !plan.routingAllowed {
-				w.recordSQLCompletePoll(plan.target, plan.generation, scheduledAt, time.Now(), toProbe, outcome)
+				w.completeSQLHealthCheckMode(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, outcome, sqlDiagnosticPoll, nil)
 				return
 			}
 			w.completeSQLHealthCheck(plan.target, plan.generation, scheduledAt, toProbe, resolvedSet, outcome)
@@ -1280,10 +1280,8 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 	// Preserve probe completion time even when routing-flag evaluation blocks.
 	observedAt := time.Now()
 	poolHealth := target.poolHealth
-	// Routing evaluates the flag; recovery uses the accepted mode so its evaluator
-	// cannot stall routing through a shared client. Mode/generation guards below
-	// still reject recovery from before an observed disable.
-	if mode != sqlRecoveryPoll {
+	// Recovery must stay independent of the routing flag evaluator.
+	if mode == sqlCompletePoll || mode == sqlRoutingPoll {
 		w.syncSQLRoutingMode(poolHealth)
 	}
 	var snapshot, rawSnapshot *sqlHealthComparisonSnapshot
@@ -1291,7 +1289,8 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 	applied := func() bool {
 		poolHealth.sqlComparisonMu.Lock()
 		defer poolHealth.sqlComparisonMu.Unlock()
-		if !target.acceptsSQLRoundLocked(generation) {
+		if !target.acceptsSQLRoundLocked(generation) ||
+			mode == sqlDiagnosticPoll && poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt) {
 			return false
 		}
 		evidenceOutcome := poolHealth.filterOldSQLResultsLocked(outcome)
@@ -1309,8 +1308,11 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		}
 		// A delayed success can restore an IP evicted by DNS while the probe was running.
 		// Capture membership and roles only after that retention update.
-		if mode == sqlCompletePoll {
+		if mode == sqlCompletePoll || mode == sqlDiagnosticPoll {
 			rawSnapshot = poolHealth.recordSQLComparisonPollLocked(w.hooks.SQLPotentialCompared != nil, target, generation, scheduledAt, observedAt, candidateIPs, outcome)
+		}
+		if mode == sqlDiagnosticPoll {
+			return false
 		}
 		poolHealth.routingMu.Lock()
 		defer poolHealth.routingMu.Unlock()

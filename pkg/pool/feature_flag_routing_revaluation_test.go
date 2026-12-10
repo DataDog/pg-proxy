@@ -239,6 +239,53 @@ func TestDynamicRoutingPreservesAcceptedChecksOnError(t *testing.T) {
 	assert.True(t, health.IsHealthy("B"), "a valid enable lets a fresh probe take over")
 }
 
+func TestDiagnosticSQLPollProtectsPrimaryAbsentFromDNS(t *testing.T) {
+	const host = "db.example.com"
+	patroni := newMockProber(map[string][]string{host: {"A", "B"}}, "B")
+	w := newTestWorker(patroni)
+	probe := &fakeSQLHealthProber{
+		responses: map[string][]fakeSQLHealthProbeResponse{
+			"A": {{inRecovery: true}, {}},
+			"B": {{}, {err: &pgconn.PgError{Code: "57P01"}}},
+		},
+		calls: make(map[string]int),
+	}
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	}
+	evaluation := validSQLHealthFeatureFlag(true)
+	sub := w.Subscribe(host, false, "db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		ChecksEnabled:   func(context.Context) SQLHealthFeatureFlagEvaluation { return evaluation },
+		RoutingEnabled:  func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(true) },
+	})
+	t.Cleanup(func() { w.Unsubscribe(sub) })
+	health := receivePoolHealth(t, sub)
+	w.RefreshSQL()
+	require.Contains(t, health.sqlHealthState.lastKnownHealthy, "B")
+	require.NotContains(t, health.sqlHealthState.lastKnownHealthy, "A")
+
+	evaluation = validSQLHealthFeatureFlag(false)
+	w.RefreshSQL()
+	patroni.mu.Lock()
+	patroni.ipsByHost[host] = []string{"B"}
+	patroni.mu.Unlock()
+
+	evaluation = SQLHealthFeatureFlagEvaluation{Enabled: true}
+	for range maxFailedHostLookups {
+		w.RefreshSQL()
+	}
+	assert.Equal(t, maxFailedHostLookups+1, probe.callCount("A"), "the diagnostic primary must survive the DNS absence threshold")
+	assert.Contains(t, health.sqlHealthState.Snapshot().Resolved, "A")
+	assert.True(t, health.IsHealthy("B"), "Patroni still owns the client route")
+	assert.False(t, health.IsHealthy("A"))
+	assert.False(t, health.hybridPolicy.routingBannedIPs.isBanned("B"), "diagnostic errors cannot create routing bans")
+
+	evaluation = validSQLHealthFeatureFlag(true)
+	w.RefreshSQL()
+	assert.True(t, health.IsHealthy("A"), "a fresh routing poll can still find A")
+}
+
 func TestDynamicRoutingKeepsDelayedFallbackProbeDiagnostic(t *testing.T) {
 	w := newTestWorker(newMockProber(map[string][]string{"db.example.com": {"A", "B"}}, "A"))
 	probe := &fakeSQLHealthProber{
