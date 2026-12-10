@@ -67,6 +67,11 @@ for recovery. Each credential waits for all eligible IPs before evaluating its
 routing result, but neither that decision nor the next routing tick waits for
 the banned IPs. At most one recovery poll runs per credential.
 
+Disabling a credential publishes its disabled observation immediately. Once its
+checker is idle, the worker detaches its old probe pools and closes them in the
+background, so cleanup cannot delay enabled credentials. Re-enabling creates new
+pools that are separate from any old pools still closing.
+
 For raw comparisons, a completed poll replaces the credential's previous complete
 snapshot, including old successes becoming errors. Each completed routing poll
 also replaces that credential's routing snapshot as a whole. Recovery results

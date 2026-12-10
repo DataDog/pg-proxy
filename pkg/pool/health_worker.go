@@ -1502,7 +1502,11 @@ func (s *sqlHealthTarget) releaseSQLPoolsIfIdle(generation uint64) {
 	valid := s.acceptsSQLRoundLocked(generation)
 	s.poolHealth.sqlComparisonMu.Unlock()
 	if valid && !s.sqlRoundRunning() && !s.sqlClosed && s.checker != nil {
-		s.checker.ReleasePools()
+		pools := s.checker.pools.detach()
+		if len(pools) != 0 {
+			// Connection cleanup must not delay scheduling or close pools created after re-enable.
+			go closeSQLHealthCheckPools(pools)
+		}
 	}
 }
 

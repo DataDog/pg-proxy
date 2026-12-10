@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -534,6 +536,79 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	enabled.Store(true)
 	w.runSQLHealthGroup(group, time.Now(), false)
 	require.Eventually(t, func() bool { return probe.callCount(replacement) > before }, time.Second, time.Millisecond)
+}
+
+func TestDisabledPoolCleanupDoesNotDelayEnabledProbes(t *testing.T) {
+	const ip = "192.0.2.1"
+	w, health, probe, _ := newSQLRecoveryWorker(t, ip)
+	enabled := health.sqlTargetValues()[0]
+	pools := newTestSQLHealthCheckPools(t)
+	connecting, release, scheduled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var connectOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	cfg, err := sqlHealthCheckPoolConfig(testSQLHealthCheckConnString, "test-probe")
+	require.NoError(t, err)
+	// Hold a warm-connection attempt so pgx Close must wait even with no active probe.
+	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
+		connectOnce.Do(func() { close(connecting) })
+		<-release
+		return context.Canceled
+	}
+	oldPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		unblock()
+		oldPool.Close()
+		select {
+		case <-scheduled:
+		case <-time.After(time.Second):
+			t.Error("scheduler did not finish after pool cleanup was released")
+		}
+	})
+	pools.pools[ip] = sqlHealthCheckPoolEntry{connString: testSQLHealthCheckConnString, pool: oldPool}
+	select {
+	case <-connecting:
+	case <-time.After(time.Second):
+		t.Fatal("warm connection did not start")
+	}
+	var checksEnabled atomic.Bool
+	disabled := &sqlHealthTarget{
+		poolHealth: health,
+		checker: NewSQLHealthChecker(context.Background(), SQLHealthCheckPoolsConfig{}, SQLHealthCheckerConfig{
+			Pools: pools, Prober: &poolCreatingSQLHealthProber{pools: pools},
+		}),
+		connStringForIP: func(string) string { return testSQLHealthCheckConnString },
+		checksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			return validSQLHealthFeatureFlag(checksEnabled.Load())
+		},
+	}
+	before := probe.callCount(ip)
+	group := sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{enabled, disabled}}
+	go func() {
+		defer close(scheduled)
+		w.runSQLHealthGroup(group, time.Now(), true)
+	}()
+	select {
+	case <-scheduled:
+	case <-time.After(time.Second):
+		t.Fatal("disabled pool cleanup delayed the enabled credential's probes")
+	}
+	require.Greater(t, probe.callCount(ip), before)
+	require.False(t, enabled.sqlRoundRunning())
+	require.Zero(t, pools.Len())
+	require.True(t, disabled.sqlCheckMu.TryLock(), "cleanup must not hold the checker lock")
+	disabled.sqlCheckMu.Unlock()
+
+	checksEnabled.Store(true)
+	w.runSQLHealthGroup(sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{disabled}}, time.Now(), true)
+	replacement, err := pools.GetOrAdd(ip, testSQLHealthCheckConnString)
+	require.NoError(t, err)
+	require.NotSame(t, oldPool, replacement)
+	unblock()
+	oldPool.Close()
+	current, err := pools.GetOrAdd(ip, testSQLHealthCheckConnString)
+	require.NoError(t, err)
+	require.Same(t, replacement, current, "old cleanup must not remove re-enabled pools")
 }
 
 func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
