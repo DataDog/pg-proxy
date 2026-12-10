@@ -1551,8 +1551,15 @@ func TestRefreshSQLFeatureFlagReleasesAndRecreatesPools(t *testing.T) {
 	w.RefreshSQL()
 	assert.Zero(t, pools.Len(), "disabling SQL checks must release existing probe pools")
 	assert.Equal(t, 1, sqlProber.callCount(), "disabled SQL checks must not reach GetOrAdd")
-	_, err := firstPool.Acquire(context.Background())
-	require.ErrorIs(t, err, puddle.ErrClosedPool)
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		conn, err := firstPool.Acquire(ctx)
+		if conn != nil {
+			conn.Release()
+		}
+		return errors.Is(err, puddle.ErrClosedPool)
+	}, time.Second, time.Millisecond, "detached pools must finish closing in the background")
 
 	enabled = true
 	w.RefreshSQL()
