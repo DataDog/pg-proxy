@@ -666,6 +666,59 @@ func TestDynamicRoutingKeepsPatroniThroughPartialPollsAfterEnable(t *testing.T) 
 	assert.False(t, health.IsHealthy("C"), "shutdown bans take effect after the handoff")
 }
 
+func TestDynamicRoutingKeepsPatroniThroughEmptyRoutingPollAfterEnable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const a, b = "192.0.2.1", "192.0.2.2"
+		w, health, probe, _ := newSQLRecoveryWorker(t, a)
+		var enabled atomic.Bool
+		health.routingFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
+			return validSQLHealthFeatureFlag(enabled.Load())
+		})
+		w.refreshRoutingFlag(health, false)
+		enabled.Store(true)
+		w.refreshRoutingFlag(health, false)
+
+		target := health.sqlTargetValues()[0]
+		startedAt := time.Now()
+		// DNS adds B while the first SQL round only covers A.
+		health.refreshSQLResolved(false, []string{a, b}, w.absenceThreshold)
+		w.completeSQLHealthCheck(target, health.currentSQLComparisonGeneration(target), startedAt, []string{a}, nil, SQLHealthCheckOutcome{
+			StartedAt: startedAt,
+			Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+		})
+		require.True(t, health.awaitingSQLDecision)
+		require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
+
+		for range w.absenceThreshold - 1 {
+			health.refreshSQLResolved(false, []string{a}, w.absenceThreshold)
+		}
+		probeRelease := make(chan struct{})
+		releaseProbe := sync.OnceFunc(func() { close(probeRelease) })
+		defer releaseProbe()
+		probe.mu.Lock()
+		probe.release = map[string]chan struct{}{a: probeRelease}
+		probe.mu.Unlock()
+
+		time.Sleep(time.Nanosecond)
+		w.runSQLHealthGroup(w.sqlHealthGroups()[0], time.Now(), false)
+		synctest.Wait()
+		require.Equal(t, []string{a}, health.sqlHealthState.Snapshot().Resolved)
+		require.True(t, health.awaitingSQLDecision, "the empty routing half cannot complete the handoff")
+		require.True(t, health.IsHealthy(a), "Patroni still supplies the route")
+
+		releaseProbe()
+		synctest.Wait()
+		require.Empty(t, health.hybridPolicy.routingBanSnapshot())
+		require.True(t, health.awaitingSQLDecision, "recovery only updates the ban list")
+
+		time.Sleep(time.Nanosecond)
+		w.RefreshSQL()
+		require.False(t, health.awaitingSQLDecision)
+		require.True(t, health.sqlRoutingActive, "a fresh routing probe can take over")
+		require.True(t, health.IsHealthy(a))
+	})
+}
+
 func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	const a, b, c = "10.0.0.1", "10.0.0.2", "10.0.0.3"
 	w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)
