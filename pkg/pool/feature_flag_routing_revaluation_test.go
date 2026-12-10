@@ -286,6 +286,34 @@ func TestDiagnosticSQLPollProtectsPrimaryAbsentFromDNS(t *testing.T) {
 	assert.True(t, health.IsHealthy("A"), "a fresh routing poll can still find A")
 }
 
+func TestDelayedDiagnosticSQLPollProtectsPrimaryWithoutReplacingComparison(t *testing.T) {
+	w, health, flag := newDynamicRoutingHealth(t)
+	flag.Store(false)
+	w.syncSQLRoutingMode(health)
+	target := &sqlHealthTarget{poolHealth: health}
+	candidates := []string{"A", "B"}
+	retained := map[string]struct{}{"A": {}, "B": {}}
+	earlierTick := time.Now()
+	laterTick := earlierTick.Add(time.Second)
+	w.completeSQLHealthCheckMode(target, 0, laterTick, candidates, retained, SQLHealthCheckOutcome{
+		StartedAt: laterTick,
+		Results:   []SQLHealthCheckResult{{IP: "A", InRecovery: true}, {IP: "B", InRecovery: true}},
+	}, sqlDiagnosticPoll, nil)
+	require.Empty(t, health.sqlHealthState.lastKnownHealthy)
+
+	// The earlier tick starts probing after the later tick has finished.
+	w.completeSQLHealthCheckMode(target, 0, earlierTick, candidates, retained, SQLHealthCheckOutcome{
+		StartedAt: laterTick.Add(time.Second),
+		Results:   []SQLHealthCheckResult{{IP: "A"}, {IP: "B", InRecovery: true}},
+	}, sqlDiagnosticPoll, nil)
+	assert.Equal(t, laterTick, health.sqlComparisonLatest[target].ScheduledAt)
+	assert.Contains(t, health.sqlHealthState.lastKnownHealthy, "A")
+	for range maxFailedHostLookups {
+		health.refreshSQLResolved(false, []string{"B"}, maxFailedHostLookups)
+	}
+	assert.Contains(t, health.sqlHealthState.Snapshot().Resolved, "A")
+}
+
 func TestDynamicRoutingKeepsDelayedFallbackProbeDiagnostic(t *testing.T) {
 	w := newTestWorker(newMockProber(map[string][]string{"db.example.com": {"A", "B"}}, "A"))
 	probe := &fakeSQLHealthProber{

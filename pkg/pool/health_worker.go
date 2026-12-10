@@ -1289,8 +1289,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 	applied := func() bool {
 		poolHealth.sqlComparisonMu.Lock()
 		defer poolHealth.sqlComparisonMu.Unlock()
-		if !target.acceptsSQLRoundLocked(generation) ||
-			mode == sqlDiagnosticPoll && poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt) {
+		if !target.acceptsSQLRoundLocked(generation) {
 			return false
 		}
 		evidenceOutcome := poolHealth.filterOldSQLResultsLocked(outcome)
@@ -1305,6 +1304,9 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 				}
 			}
 			poolHealth.sqlHealthState.RecordHealthAt(scheduledAt, retainedHealth)
+		}
+		if mode == sqlDiagnosticPoll && poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt) {
+			return false
 		}
 		// A delayed success can restore an IP evicted by DNS while the probe was running.
 		// Capture membership and roles only after that retention update.
