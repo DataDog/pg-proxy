@@ -21,7 +21,7 @@ cd pg-proxy
 go build -o bin/pg-proxy ./cmd/pg-proxy
 ```
 
-Record the commit you built (`git rev-parse HEAD`) so you can report it with any issue.
+`./bin/pg-proxy -version` prints the version and commit you built. Include its output with any issue.
 
 ## 2. Get a TLS certificate
 

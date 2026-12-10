@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"syscall"
@@ -44,6 +45,7 @@ const (
 
 // config holds validated startup settings for the OSS binary.
 type config struct {
+	showVersion         bool // -version: print versionString and exit; no other field is set
 	validateOnly        bool
 	telemetry           telemetryConfig
 	telemetryWarnings   []string
@@ -71,6 +73,11 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid configuration:\n%s\n", err)
 		os.Exit(1)
+	}
+	if cfg.showVersion {
+		info, _ := debug.ReadBuildInfo()
+		fmt.Fprintln(os.Stdout, versionString(info))
+		return
 	}
 	if cfg.validateOnly {
 		for _, warning := range append(cfg.telemetryWarnings, routingWarningsFor(cfg)...) {

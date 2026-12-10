@@ -110,7 +110,7 @@ func (c telemetryConfig) validate() error {
 func parseConfig(args []string) (config, error) {
 	var path string
 	var tracing, telemetry, childSpanMode string
-	var traceParameters, validateOnly bool
+	var traceParameters, validateOnly, showVersion bool
 	var logLevel slog.Level
 	flags := flag.NewFlagSet("pg-proxy", flag.ContinueOnError)
 	flags.StringVar(&telemetry, "telemetry", "", "all-signal preset: datadog, otel, or none (default: OTEL_*_EXPORTER selection)")
@@ -120,11 +120,15 @@ func parseConfig(args []string) (config, error) {
 	flags.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum proxy log level for stderr and OTLP: DEBUG, INFO, WARN, or ERROR")
 	flags.StringVar(&path, "config", "", "JSON or YAML configuration file")
 	flags.BoolVar(&validateOnly, "validate-config", false, "validate configuration and local TLS files, then exit without starting the proxy")
+	flags.BoolVar(&showVersion, "version", false, "print the version, commit, and Go version, then exit")
 	if err := flags.Parse(args); err != nil {
 		return config{}, err
 	}
 	if flags.NArg() != 0 {
 		return config{}, errors.New("unexpected positional arguments")
+	}
+	if showVersion {
+		return config{showVersion: true}, nil
 	}
 	if path == "" {
 		return config{}, errors.New("-config is required")
