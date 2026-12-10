@@ -2432,9 +2432,9 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	poolHealth := &PoolHealth{sqlHealthState: state}
 	target := &sqlHealthTarget{}
 	oldRound := time.Now()
-	generation, started, _ := poolHealth.reserveSQLComparisonPoll(target, oldRound, true, poolHealth.beginSQLChecksEvaluation(target))
+	plan, started, _ := poolHealth.reserveSQLComparisonPoll(target, oldRound, true, poolHealth.beginSQLChecksEvaluation(target))
 	require.True(t, started)
-	poolHealth.recordSQLComparisonPoll(false, target, generation, oldRound, oldRound, []string{ip},
+	poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound, []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
 	poolHealth.disableSQLComparisonTarget(target)
 	poolHealth.disableSQLComparisonTarget(target)
@@ -2447,17 +2447,17 @@ func TestSQLComparisonRejectsPreDisableGenerationAfterReenable(t *testing.T) {
 	// Re-enabling while the old check is busy cannot start a competing check.
 	_, started, _ = poolHealth.reserveSQLComparisonPoll(target, oldRound.Add(time.Second), true, poolHealth.beginSQLChecksEvaluation(target))
 	assert.False(t, started)
-	late := poolHealth.recordSQLComparisonPoll(false, target, generation, oldRound, oldRound.Add(time.Second), []string{ip},
+	late := poolHealth.recordSQLComparisonPoll(false, target, plan.generation, oldRound, oldRound.Add(time.Second), []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}})
 	assert.Nil(t, late, "a pre-disable completion must not restore comparison state after re-enable")
 	target.finishSQLRound(oldRound)
 
 	// Even a regressed wall clock is valid in the new lifecycle: no timestamp cutoff applies.
 	newRound := oldRound.Add(-time.Second)
-	freshGeneration, started, _ := poolHealth.reserveSQLComparisonPoll(target, newRound, true, poolHealth.beginSQLChecksEvaluation(target))
+	freshPlan, started, _ := poolHealth.reserveSQLComparisonPoll(target, newRound, true, poolHealth.beginSQLChecksEvaluation(target))
 	require.True(t, started)
-	require.NotEqual(t, generation, freshGeneration)
-	fresh := poolHealth.recordSQLComparisonPoll(false, target, freshGeneration, newRound, newRound, []string{ip},
+	require.NotEqual(t, plan.generation, freshPlan.generation)
+	fresh := poolHealth.recordSQLComparisonPoll(false, target, freshPlan.generation, newRound, newRound, []string{ip},
 		SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip, InRecovery: true}}})
 	require.NotNil(t, fresh)
 	assert.Equal(t, map[string]bool{ip: false}, fresh.health)

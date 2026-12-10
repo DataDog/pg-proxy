@@ -85,16 +85,15 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 }
 
 func TestDynamicRoutingIgnoresOlderChecksDisable(t *testing.T) {
-	w, s, _ := newDynamicRoutingHealth(t)
+	_, s, _ := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: s}
+	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
 	older := s.beginSQLChecksEvaluation(target)
 	newer := s.beginSQLChecksEvaluation(target)
-	_, _, current := s.reserveSQLComparisonPoll(target, time.Now(), true, newer)
-	require.True(t, current)
-	_, _, current = s.reserveSQLComparisonPoll(target, time.Now(), false, older)
-	assert.False(t, current, "an older checks disable cannot invalidate a newer enable")
-	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
-	w.syncSQLChecksRoutingMode(s)
+	plan, _, _ := s.reserveSQLComparisonPoll(target, time.Now(), true, newer)
+	require.Same(t, target, plan.target)
+	plan, _, _ = s.reserveSQLComparisonPoll(target, time.Now(), false, older)
+	assert.Nil(t, plan.target, "an older checks disable cannot invalidate a newer enable")
 	assert.True(t, s.hybridPolicy.isRoutingEnabled())
 	assert.Zero(t, s.routingGeneration, "the stale evaluation must not reset routing or timing")
 }
@@ -104,21 +103,49 @@ func TestDynamicRoutingAcceptsNewerChecksEnableAfterDisable(t *testing.T) {
 	target := &sqlHealthTarget{poolHealth: s}
 	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
 	at := time.Now()
-	oldGeneration, started, _ := s.reserveSQLComparisonPoll(target, at, true, s.beginSQLChecksEvaluation(target))
+	ips := []string{"A", "B"}
+	w.completeSQLHealthCheck(target, 0, at, ips, nil, SQLHealthCheckOutcome{
+		StartedAt: at,
+		Results:   []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P01"}}, {IP: "B"}},
+	})
+	require.True(t, s.IsHealthy("B"))
+	require.Contains(t, s.hybridPolicy.routingBanSnapshot(), "A")
+
+	oldPlan, started, _ := s.reserveSQLComparisonPoll(target, at, true, s.beginSQLChecksEvaluation(target))
 	require.True(t, started)
 	older := s.beginSQLChecksEvaluation(target)
 	newer := s.beginSQLChecksEvaluation(target)
-	_, _, current := s.reserveSQLComparisonPoll(target, at, false, older)
-	require.True(t, current)
-	w.syncSQLChecksRoutingMode(s)
+	disablePlan, started, _ := s.reserveSQLComparisonPoll(target, at, false, older)
+	require.Same(t, target, disablePlan.target)
+	require.False(t, started)
+	require.True(t, s.IsHealthy("A"), "accepting the disable must immediately restore Patroni")
+	require.False(t, s.IsHealthy("B"))
 	require.False(t, s.hybridPolicy.isRoutingEnabled())
-	newGeneration, started, current := s.reserveSQLComparisonPoll(target, at, true, newer)
-	require.True(t, current)
+	require.Empty(t, s.hybridPolicy.routingBanSnapshot())
+	require.Equal(t, oldPlan.routingGeneration+1, disablePlan.routingGeneration)
+
+	enablePlan, started, _ := s.reserveSQLComparisonPoll(target, at, true, newer)
+	require.Same(t, target, enablePlan.target)
 	assert.False(t, started, "the old probe is still running")
-	assert.NotEqual(t, oldGeneration, newGeneration)
-	w.syncSQLChecksRoutingMode(s)
-	assert.True(t, s.hybridPolicy.isRoutingEnabled())
-	assert.Nil(t, s.recordSQLComparisonPoll(false, target, oldGeneration, at, at, nil, SQLHealthCheckOutcome{}))
+	assert.NotEqual(t, oldPlan.generation, enablePlan.generation)
+	require.True(t, s.hybridPolicy.isRoutingEnabled())
+	require.Equal(t, disablePlan.routingGeneration+1, enablePlan.routingGeneration)
+	require.True(t, s.IsHealthy("A"), "re-enabling must wait for a fresh SQL decision")
+	assert.Nil(t, s.recordSQLComparisonPoll(false, target, oldPlan.generation, at, at, nil, SQLHealthCheckOutcome{}))
+	target.finishSQLRound(at)
+
+	freshAt := at.Add(time.Second)
+	freshPlan, started, _ := s.reserveSQLComparisonPoll(target, freshAt, true, s.beginSQLChecksEvaluation(target))
+	require.True(t, started)
+	require.Equal(t, enablePlan.routingGeneration, freshPlan.routingGeneration)
+	w.completeSQLHealthCheck(target, freshPlan.generation, freshAt, ips, nil, SQLHealthCheckOutcome{
+		routingGeneration: freshPlan.routingGeneration,
+		StartedAt:         freshAt,
+		Results:           []SQLHealthCheckResult{{IP: "A", InRecovery: true}, {IP: "B"}},
+	})
+	target.finishSQLRound(freshAt)
+	assert.True(t, s.IsHealthy("B"), "a fresh SQL decision can take over")
+	assert.False(t, s.IsHealthy("A"))
 }
 
 func TestSQLTargetRegisteredBeforeSubscriberNotification(t *testing.T) {
