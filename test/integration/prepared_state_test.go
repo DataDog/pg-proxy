@@ -23,8 +23,6 @@ const (
 		"and for a new client on the same backend"
 	statementsDiscarded = "TODO: proxy does not notice that %s dropped the backend's statements, " +
 		"so it answers a later client's Parse of the same SQL locally and Bind gets 26000"
-	sameSQLInPipeline = "TODO: when two statement names in one pipeline have the same SQL, " +
-		"proxy does not record the second name, so Bind of it gets 26000"
 	localErrorInTransaction = "TODO: proxy answers a duplicate Parse inside BEGIN with a local 42P05 " +
 		"that PostgreSQL never sees, so ReadyForQuery stays T and a later COMMIT commits"
 	sqlDeallocate = "TODO: proxy passes SQL DEALLOCATE of a client statement name to PostgreSQL, " +
@@ -107,8 +105,7 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 		discarded("a later client after DISCARD ALL", "DISCARD ALL"),
 		discarded("a later client after DEALLOCATE ALL", "DEALLOCATE ALL"),
 		{
-			name:      "two names for the same SQL in one pipeline",
-			proxySkip: sameSQLInPipeline,
+			name: "two names for the same SQL in one pipeline",
 			steps: []step{ready(append([]pgproto3.FrontendMessage{
 				&pgproto3.Parse{Name: "first", Query: "SELECT 'one pipeline' AS label"},
 				&pgproto3.Parse{Name: "second", Query: "SELECT 'one pipeline' AS label"},
