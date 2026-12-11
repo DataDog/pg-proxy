@@ -741,9 +741,6 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 	if len(decision.routingBanChanges) > 0 {
 		w.reportHybridDecision(poolHealth, decision, false)
 	}
-	if refreshRouting && !w.running.Load() {
-		w.refreshRoutingFlag(poolHealth, false)
-	}
 
 	if w.hooks.Subscriptions != nil {
 		w.hooks.Subscriptions(subscriptionCount, tags)
@@ -752,16 +749,19 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 	if !existed {
 		w.checkPoolHealth(poolHealth)
 		close(poolHealth.ready)
-		return subscription
+	} else {
+		<-poolHealth.ready
+		poolHealth.mu.Lock()
+		select {
+		case updates <- poolHealth:
+		default:
+		}
+		poolHealth.mu.Unlock()
 	}
-
-	<-poolHealth.ready
-	poolHealth.mu.Lock()
-	select {
-	case updates <- poolHealth:
-	default:
+	// Other subscribers need the initial Patroni snapshot even when the flag read stalls.
+	if refreshRouting && !w.running.Load() {
+		w.refreshRoutingFlag(poolHealth, false)
 	}
-	poolHealth.mu.Unlock()
 	return subscription
 }
 

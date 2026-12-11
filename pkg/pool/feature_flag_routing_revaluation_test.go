@@ -113,6 +113,55 @@ func TestBackgroundFlagReadsDoNotBlockHealthChecks(t *testing.T) {
 	}
 }
 
+func TestStartupRoutingFlagReadLeavesPatroniReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host, ip = "db.example.com", "192.0.2.1"
+		w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+		w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+			return newTestSQLHealthChecker(t, &credentialSQLHealthProber{}, 1, SQLHealthCheckHooks{})
+		}
+
+		started, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var reads atomic.Int32
+		sql := &SQLHealthConfig{
+			ConnStringForIP: func(ip string) string { return ip },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				if reads.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return validSQLHealthFeatureFlag(true)
+			},
+		}
+		firstSQL := make(chan HealthUpdates, 1)
+		go func() { firstSQL <- w.Subscribe(host, false, "app_db", nil, sql) }()
+		<-started
+
+		patroni := make(chan HealthUpdates, 1)
+		go func() { patroni <- w.Subscribe(host, false, "app_db", nil, nil) }()
+		synctest.Wait()
+		require.Len(t, patroni, 1, "the startup routing read must not hold up the Patroni subscription")
+		patroniUpdates := <-patroni
+		defer w.Unsubscribe(patroniUpdates)
+		health := receivePoolHealth(t, patroniUpdates)
+		require.True(t, health.IsHealthy(ip))
+		require.Empty(t, firstSQL)
+
+		unblock()
+		firstUpdates := <-firstSQL
+		defer w.Unsubscribe(firstUpdates)
+		require.Same(t, health, receivePoolHealth(t, firstUpdates))
+		require.True(t, health.routingRequested)
+
+		added := w.Subscribe(host, false, "app_db", nil, sql)
+		defer w.Unsubscribe(added)
+		require.Same(t, health, receivePoolHealth(t, added))
+		require.EqualValues(t, 1, reads.Load())
+	})
+}
+
 func TestRoutingFlagReadWaitsForReplacedReader(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const host, ip = "db.example.com", "192.0.2.1"
