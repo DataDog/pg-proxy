@@ -1335,6 +1335,51 @@ func TestSQLAvailabilityWaitsForFirstChecksFlagRead(t *testing.T) {
 	}
 }
 
+func TestSubscribeSQLHealthReplaysAcceptedDisableDuringDiagnosticProbing(t *testing.T) {
+	const host, ip = "db.example.com", "192.0.2.1"
+	w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+	probe := &credentialSQLHealthProber{}
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	}
+
+	evaluation := validSQLHealthFeatureFlag(true)
+	updates := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			return evaluation
+		},
+	})
+	defer w.Unsubscribe(updates)
+	health := receivePoolHealth(t, updates)
+	existing, err := health.SubscribeSQLHealth(updates)
+	require.NoError(t, err)
+	defer existing.Close()
+
+	group := w.sqlHealthGroups()[0]
+	w.refreshSQLFlags(group, false)
+	evaluation = validSQLHealthFeatureFlag(false)
+	w.refreshSQLFlags(group, false)
+	disabled := receiveSQLHealthObservation(t, existing)
+	require.True(t, disabled.Disabled)
+
+	evaluation = SQLHealthFeatureFlagEvaluation{Enabled: true}
+	w.refreshSQLFlags(group, false)
+	added, err := health.SubscribeSQLHealth(updates)
+	require.NoError(t, err)
+	defer added.Close()
+	require.Len(t, added.Updates(), 1, "the accepted disable must be queued on subscribe")
+	require.Equal(t, disabled, receiveSQLHealthObservation(t, added))
+
+	w.runSQLHealthGroup(group, time.Now(), true)
+	require.Equal(t, 1, probe.callCount(ip), "the cached enable still permits diagnostic probes")
+	require.Empty(t, added.Updates())
+
+	evaluation = validSQLHealthFeatureFlag(true)
+	w.RefreshSQL()
+	require.True(t, receiveSQLHealthObservation(t, added).Writable)
+}
+
 func TestSQLChecksFlagPublishesDisabledAndDropsOldAvailability(t *testing.T) {
 	const ip = "10.0.0.1"
 	patroniProber := newMockProber(map[string][]string{"primary.local": {ip}}, ip)

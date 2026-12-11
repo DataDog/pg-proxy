@@ -1576,7 +1576,10 @@ func (s *PoolHealth) SubscribeSQLHealth(healthUpdates ...HealthUpdates) (SQLHeal
 	// An exclusive lock here would queue new routing probes behind slow recovery.
 	target.sqlCheckMu.RLock()
 	defer target.sqlCheckMu.RUnlock()
-	if target.sqlClosed || target.checker == nil {
+	// Register and replay the accepted state atomically with checks flag transitions.
+	s.sqlComparisonMu.Lock()
+	defer s.sqlComparisonMu.Unlock()
+	if target.sqlClosed || target.checker == nil || target.sqlComparisonRetired {
 		return nil, ErrSQLHealthUpdatesUnsupported
 	}
 	subscription := &sqlHealthUpdates{
@@ -1587,6 +1590,13 @@ func (s *PoolHealth) SubscribeSQLHealth(healthUpdates ...HealthUpdates) (SQLHeal
 	target.subscriberMu.Lock()
 	target.sqlSubscribers[subscription] = struct{}{}
 	target.subscriberMu.Unlock()
+	if disabledAt := target.sqlChecksChangedAt; !target.sqlChecksEnabled && !disabledAt.IsZero() {
+		subscription.publish(SQLHealthObservation{
+			ScheduledAt: disabledAt,
+			ObservedAt:  disabledAt,
+			Disabled:    true,
+		})
+	}
 	return subscription, nil
 }
 
