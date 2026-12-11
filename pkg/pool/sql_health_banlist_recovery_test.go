@@ -663,7 +663,7 @@ func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
 			require.True(t, target.tryStartSQLRound(now))
 			go func() {
 				defer close(done)
-				w.checkSQLHealthWithRecovery(target, 0, now, []string{formerLeader, standby}, map[string]struct{}{formerLeader: {}, standby: {}}, false)
+				w.checkSQLHealthWithRecovery(target, 0, 0, now, []string{formerLeader, standby}, map[string]struct{}{formerLeader: {}, standby: {}}, false)
 			}()
 			select {
 			case <-entered:

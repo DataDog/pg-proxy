@@ -17,6 +17,7 @@ const (
 	sqlCompletePoll sqlPollMode = iota
 	sqlRoutingPoll
 	sqlRecoveryPoll
+	sqlDiagnosticPoll
 )
 
 // routingBanSnapshot is used only to partition work; completion revalidates eligibility.
@@ -87,9 +88,10 @@ func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, schedu
 			s.sqlRoutingLatest = make(map[*sqlHealthTarget]SQLHealthResultsSnapshot)
 		}
 		// Flag evaluation can let a tick probe after a later-scheduled tick.
-		if previous := s.sqlRoutingLatest[target]; !outcome.StartedAt.Before(previous.StartedAt) {
+		if previous := s.sqlRoutingLatest[target]; previous.routingGeneration != outcome.routingGeneration || !outcome.StartedAt.Before(previous.StartedAt) {
 			s.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{
-				StartedAt: outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
+				routingGeneration: outcome.routingGeneration,
+				StartedAt:         outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
 				CandidateIPs: retainedCandidates,
 				BannedIPs:    slices.Clone(bannedIPs), Tags: slices.Clone(target.tags),
 				Results: results,
@@ -119,8 +121,8 @@ func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRout
 	return outcome
 }
 
-// recordSQLCompletePoll reports raw evidence only. Routing has already consumed the eligible
-// results and recovery transitions separately; replaying this whole poll could roll it back.
+// recordSQLCompletePoll reports raw evidence from combined split polls.
+// Each split half applies its routing evidence independently.
 func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation uint64, scheduledAt, observedAt time.Time, ips []string, outcome SQLHealthCheckOutcome) bool {
 	s := target.poolHealth
 	s.sqlComparisonMu.Lock()
