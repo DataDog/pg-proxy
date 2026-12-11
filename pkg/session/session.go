@@ -1146,6 +1146,11 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 			s.hooks.ClientFlushSucceeded()
 		}
 		s.notifyClientFlushSucceeded()
+		// A reply the proxy completes itself ends the request's trace, as
+		// flushPostgres does for a reply from Postgres.
+		if _, ready := action.ReplyMsgsToClient[len(action.ReplyMsgsToClient)-1].(*pgproto3.ReadyForQuery); ready && !action.FlushPostgres {
+			s.obsVals.traceState.FinishRootTrace()
+		}
 	}
 
 	if err := s.handleProxyMsgToPg(action); err != nil {
@@ -1609,6 +1614,12 @@ func (s *Session) flushPostgres() (bool, error) {
 			if err != nil {
 				return discardedUntilSync, fmt.Errorf("error recording new prepared statement: %w", err)
 			}
+		}
+
+		if action.NamedStmtsDropped {
+			// The client's statements went with the connection's, as in PostgreSQL.
+			s.link.ForgetNamedPreparedStmts()
+			s.pStmtState.DeallocateClientNamedStmts()
 		}
 
 		if action.ProxyMsgToClient != nil {

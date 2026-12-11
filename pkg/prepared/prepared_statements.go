@@ -289,6 +289,11 @@ type PreparedStatementState interface {
 	// from the PreparedStatementState confirmed named statements. It is a no-op if it does not exist.
 	DeallocateNamedStmtFromClientName(clientName string)
 
+	// DeallocateClientNamedStmts deletes every confirmed statement the client named, as
+	// SQL DEALLOCATE ALL and DISCARD ALL do in PostgreSQL. It keeps auto-cached unnamed
+	// statements, which the client does not see as named.
+	DeallocateClientNamedStmts()
+
 	// ListConfirmedNamedStmts returns every confirmed named prepared statement, in no particular order.
 	ListConfirmedNamedStmts() []PreparedStatement
 }
@@ -419,6 +424,14 @@ func (p *proxyPreparedStmtsState) DeallocateNamedStmtFromClientName(clientName s
 	}
 	_ = pgproxy.Metrics().Incr("pg_proxy.session.prepared_stmt.deallocated", tags, 1)
 	_ = pgproxy.Metrics().Gauge(confirmedCountMetric, float64(len(p.confirmedNamedPreparedStmtsMap)), p.metricTags, 1)
+}
+
+func (p *proxyPreparedStmtsState) DeallocateClientNamedStmts() {
+	for clientName, preparedStmt := range p.confirmedNamedPreparedStmtsMap {
+		if preparedStmt.IsClientNamedPreparedStmt() {
+			p.DeallocateNamedStmtFromClientName(clientName)
+		}
+	}
 }
 
 func (p *proxyPreparedStmtsState) ListConfirmedNamedStmts() []PreparedStatement {

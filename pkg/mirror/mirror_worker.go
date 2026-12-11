@@ -324,6 +324,9 @@ func (w *mirrorWorker) flushAndDrain(link link.Link) (sawError bool, err error) 
 		if action.DiscardUntilSync {
 			link.DiscardUntilSync()
 		}
+		if action.NamedStmtsDropped {
+			link.ForgetNamedPreparedStmts()
+		}
 		if action.SetTxStatus != query.NoTxStatus {
 			link.HandleReadyForQuery(action.SetTxStatus) // keep Idle() accurate so Release picks the right path
 		}

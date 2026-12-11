@@ -178,6 +178,7 @@ func (l *testLink) RecordExistingNamedPreparedStmtUsed(statement prepared.Prepar
 	}
 	return nil
 }
+func (l *testLink) ForgetNamedPreparedStmts() {}
 func (l *testLink) HasExistingNamedPreparedStmt(statement prepared.PreparedStatement) bool {
 	l.calls.hasExisting++
 	return l.hasExisting != nil && l.hasExisting(statement)
