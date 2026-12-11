@@ -60,6 +60,11 @@ jobs:
             echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           fi
       - name: Build with GoReleaser
+        env:
+          # Name the archives after the pushed tag. Otherwise GoReleaser takes
+          # the first tag on the commit in git's version sort, which lists
+          # v1.2.0-rc.1 before v1.2.0. Empty for snapshots.
+          GORELEASER_CURRENT_TAG: ${{ steps.source.outputs.version }}
         run: |
           args=(release --clean)
           if [[ "$GITHUB_REF_TYPE" != tag ]]; then
@@ -67,7 +72,7 @@ jobs:
           fi
           # The checkout belongs to the runner user, not the container's root.
           docker run --rm -v "$PWD:/src" -w /src \
-            -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local \
+            -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e GORELEASER_CURRENT_TAG \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
             "$GORELEASER_CROSS_IMAGE" "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -107,6 +112,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       PSQL_IMAGE: postgres:18-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1
+      VERSION: ${{ needs.build.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -114,13 +120,17 @@ jobs:
       - name: Verify and unpack
         run: |
           sha256sum -c SHA256SUMS
-          tar xzf pg-proxy_*_linux_"$ARCH".tar.gz pg-proxy
+          if [[ -n "$VERSION" ]]; then
+            # The documented download URLs expect this name.
+            tar xzf "pg-proxy_${VERSION#v}_linux_$ARCH.tar.gz" pg-proxy
+          else
+            tar xzf pg-proxy_*_linux_"$ARCH".tar.gz pg-proxy
+          fi
           file pg-proxy
           file pg-proxy | grep -q 'statically linked'
       - name: Check -version
         env:
           COMMIT: ${{ needs.build.outputs.commit }}
-          VERSION: ${{ needs.build.outputs.version }}
         run: |
           out=$(./pg-proxy -version)
           echo "$out"
@@ -198,8 +208,13 @@ jobs:
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
           case "$draft" in
             "")
-              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-                --draft --verify-tag --title "$TAG" --generate-notes
+              flags=(--draft --verify-tag --title "$TAG" --generate-notes)
+              # A hyphen before any +build metadata marks a SemVer prerelease,
+              # which must not become the repository's latest release.
+              if [[ "${TAG%%+*}" == *-* ]]; then
+                flags+=(--prerelease)
+              fi
+              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"
               ;;
             true)
               # A re-run replaces the assets of the draft it created.

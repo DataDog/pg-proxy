@@ -21,13 +21,15 @@ On Linux, download a release binary. On other systems, or to run an unreleased c
 VERSION=X.Y.Z ARCH=amd64
 archive="pg-proxy_${VERSION}_linux_${ARCH}.tar.gz"
 base="https://github.com/DataDog/pg-proxy/releases/download/v${VERSION}"
-curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS"
-sha256sum --ignore-missing -c SHA256SUMS
-gh attestation verify "$archive" --repo DataDog/pg-proxy
-mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
+curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS" &&
+  sha256sum --ignore-missing -c SHA256SUMS &&
+  gh attestation verify "$archive" --repo DataDog/pg-proxy \
+    --signer-workflow DataDog/pg-proxy/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}" &&
+  mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
 ```
 
-`gh attestation verify` uses the [GitHub CLI](https://cli.github.com/) to check that the archive came from this repository's release workflow. The checksum alone only shows that the download is complete.
+The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `gh attestation verify` uses the [GitHub CLI](https://cli.github.com/) to check that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
 
 **Build from source.** Use Go 1.26 or newer with CGO enabled, at a release tag or a known `main` commit:
 

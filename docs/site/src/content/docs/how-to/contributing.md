@@ -183,7 +183,7 @@ Maintainers release from `main`:
 
 1. Confirm that the CI gate passed on the `main` commit to release.
 2. Tag the commit and push the tag: `git tag -a vX.Y.Z -m vX.Y.Z <commit>`, then `git push origin vX.Y.Z`.
-3. The [Release workflow](https://github.com/DataDog/pg-proxy/blob/main/.github/workflows/release.yml) builds the Linux archives with GoReleaser and smoke-tests them on amd64 and arm64. It then attests them and attaches them to a draft release with generated notes. It fails if the tag is not on `main`.
+3. The [Release workflow](https://github.com/DataDog/pg-proxy/blob/main/.github/workflows/release.yml) builds the Linux archives with GoReleaser and smoke-tests them on amd64 and arm64. It then attests them and attaches them to a draft release with generated notes. A tag with a prerelease suffix, such as `vX.Y.Z-rc.1`, gets a draft prerelease. The workflow fails if the tag is not on `main`.
 4. Edit the draft's notes, then publish it.
 
 A pull request that changes [.goreleaser.yaml](https://github.com/DataDog/pg-proxy/blob/main/.goreleaser.yaml) or the workflow runs the same build and smoke tests on snapshot archives, without releasing. The workflow pins the `goreleaser-cross` image, which provides the Go toolchain for release builds, by digest. Update the image's tag and digest for each Go security release.
