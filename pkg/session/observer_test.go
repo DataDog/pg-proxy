@@ -94,11 +94,12 @@ type checkoutTestBackend struct {
 }
 
 func (b *checkoutTestBackend) Checkout(ctx context.Context, req LinkRequest) (AcquiredLink, error) {
-	l, err := b.Acquire(ctx, req)
+	acquired, err := b.namedBackend.Checkout(ctx, req)
 	if err != nil {
 		return AcquiredLink{}, err
 	}
-	return AcquiredLink{Link: l, Meta: b.meta}, nil
+	acquired.Meta = b.meta
+	return acquired, nil
 }
 
 func hasObserverPanicMetric(m *recordingMetrics, hook string) bool {
