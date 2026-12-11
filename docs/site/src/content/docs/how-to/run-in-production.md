@@ -11,9 +11,27 @@ This guide takes the `pg-proxy` binary from the [local development](local-develo
 
 If you need features the binary does not configure, such as discovered replicas with health checks, traffic mirroring, or your own authentication, embed the library instead. See [Go library configuration](../reference/configuration/library.md).
 
-## 1. Build the binary
+## 1. Get the binary
 
-There are no releases yet. Build from a known `main` commit, and record it, with Go 1.26 or newer and CGO enabled:
+On Linux, download a release binary. On other systems, or to run an unreleased commit, build from source.
+
+**Download a release.** Releases after v0.1.0 attach a statically linked binary for Linux on x86-64 (`amd64`) and arm64, so it needs no particular glibc version. Each release has a `SHA256SUMS` file and a build provenance attestation. Set `VERSION` to the release without its leading `v`, and `ARCH` to your architecture:
+
+```sh
+VERSION=X.Y.Z ARCH=amd64
+archive="pg-proxy_${VERSION}_linux_${ARCH}.tar.gz"
+base="https://github.com/DataDog/pg-proxy/releases/download/v${VERSION}"
+curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS" &&
+  sha256sum --ignore-missing -c SHA256SUMS &&
+  gh attestation verify "$archive" --repo DataDog/pg-proxy \
+    --signer-workflow DataDog/pg-proxy/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}" &&
+  mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
+```
+
+The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `gh attestation verify` uses the [GitHub CLI](https://cli.github.com/) to check that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
+
+**Build from source.** Use Go 1.26 or newer with CGO enabled, at a release tag or a known `main` commit:
 
 ```sh
 git clone https://github.com/DataDog/pg-proxy.git
@@ -21,7 +39,7 @@ cd pg-proxy
 go build -o bin/pg-proxy ./cmd/pg-proxy
 ```
 
-`./bin/pg-proxy -version` prints the version and commit you built. Include its output with any issue.
+`./bin/pg-proxy -version` prints the version and commit of the binary. Include its output with any issue.
 
 ## 2. Get a TLS certificate
 

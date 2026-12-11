@@ -1,0 +1,227 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache-2.0 License.
+# This product includes software developed at Datadog (https://www.datadoghq.com/)
+# Copyright 2026-Present Datadog, Inc.
+
+# Builds statically linked Linux archives with GoReleaser (see .goreleaser.yaml)
+# and smoke-tests them on amd64 and arm64. For a version tag, it then attests
+# the archives and attaches them to a draft release; a maintainer writes the
+# notes and publishes it. Pull requests that change the release setup, and
+# manual runs on a branch, build and test snapshot archives without releasing.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    paths:
+      - .goreleaser.yaml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Provides Go, GoReleaser, and the C cross-compilers. Dependabot does not
+  # update images used in run steps: bump the tag and digest together, at least
+  # for each Go security release.
+  GORELEASER_CROSS_IMAGE: ghcr.io/goreleaser/goreleaser-cross:v1.27.3-v2.18.3@sha256:1820cee53c4c06cfb43c2203caca73f9497042f5b6061c8916a251228a321975
+
+jobs:
+  build:
+    name: Build archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The go command and GoReleaser read the version from tags.
+          persist-credentials: false
+      - name: Describe the source
+        id: source
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            # Release only commits that passed main's CI gate.
+            if ! git merge-base --is-ancestor "$commit" origin/main; then
+              echo "::error::$GITHUB_REF_NAME is not on main"
+              exit 1
+            fi
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build with GoReleaser
+        env:
+          # Name the archives after the pushed tag. Otherwise GoReleaser takes
+          # the first tag on the commit in git's version sort, which lists
+          # v1.2.0-rc.1 before v1.2.0. Empty for snapshots.
+          GORELEASER_CURRENT_TAG: ${{ steps.source.outputs.version }}
+        run: |
+          args=(release --clean)
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            args+=(--snapshot)
+          fi
+          # The checkout belongs to the runner user, not the container's root.
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e GOFLAGS=-mod=readonly -e GOTOOLCHAIN=local -e GORELEASER_CURRENT_TAG \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$GORELEASER_CROSS_IMAGE" "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke test (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    services:
+      postgres:
+        # The PostgreSQL 18 image from internal/itest/images.go.
+        image: postgres:18-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      PSQL_IMAGE: postgres:18-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+      - name: Verify and unpack
+        run: |
+          sha256sum -c SHA256SUMS
+          if [[ -n "$VERSION" ]]; then
+            # The documented download URLs expect this name.
+            tar xzf "pg-proxy_${VERSION#v}_linux_$ARCH.tar.gz" pg-proxy
+          else
+            tar xzf pg-proxy_*_linux_"$ARCH".tar.gz pg-proxy
+          fi
+          file pg-proxy
+          file pg-proxy | grep -q 'statically linked'
+      - name: Check -version
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          out=$(./pg-proxy -version)
+          echo "$out"
+          grep -qF "(commit $COMMIT," <<<"$out"
+          if [[ -n "$VERSION" ]]; then
+            grep -qF "pg-proxy $VERSION (" <<<"$out"
+          fi
+      - name: Serve queries
+        run: |
+          cat > proxy.yaml <<'EOF'
+          databases:
+            - name: primary
+              host: 127.0.0.1
+              port: 5432
+              dbname: postgres
+              username: postgres
+              password: postgres
+              sslmode: disable
+              max_conns: 10
+          clusters:
+            local:
+              primary: primary
+          logical_databases:
+            local_db:
+              cluster: local
+          proxy:
+            listener_address: 127.0.0.1:15432
+          EOF
+          psql() {
+            docker run --rm --network host "$PSQL_IMAGE" psql -v ON_ERROR_STOP=1 -qtA \
+              'postgres://postgres@127.0.0.1:15432/local_db?sslmode=disable' "$@"
+          }
+          # -telemetry datadog starts the Datadog tracer, which the static build
+          # must not break even with no agent listening.
+          for telemetry in none datadog; do
+            echo "::group::-telemetry $telemetry"
+            ./pg-proxy -config proxy.yaml -telemetry "$telemetry" &
+            pid=$!
+            for _ in $(seq 30); do
+              if psql -c 'select 1' >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            [[ "$(psql -c 'select 41 + 1')" == 42 ]]
+            psql -c 'begin read only' -c 'select count(*) from pg_class' -c 'commit' >/dev/null
+            kill -TERM "$pid"
+            wait "$pid"
+            echo "::endgroup::"
+          done
+
+  publish:
+    name: Draft release
+    needs: smoke
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Create the draft release and upload its assets.
+      id-token: write # Sign the provenance attestation.
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archives
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Attach the archives to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          case "$draft" in
+            "")
+              flags=(--draft --verify-tag --title "$TAG" --generate-notes)
+              # A hyphen before any +build metadata marks a SemVer prerelease,
+              # which must not become the repository's latest release.
+              if [[ "${TAG%%+*}" == *-* ]]; then
+                flags+=(--prerelease)
+              fi
+              gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+              ;;
+            true)
+              # A re-run replaces the assets of the draft it created.
+              gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+              ;;
+            *)
+              echo "::error::$TAG already has a published release"
+              exit 1
+              ;;
+          esac
