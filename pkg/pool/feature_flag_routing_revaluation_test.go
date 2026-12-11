@@ -719,6 +719,72 @@ func TestDynamicRoutingKeepsPatroniThroughEmptyRoutingPollAfterEnable(t *testing
 	})
 }
 
+func TestDynamicRoutingKeepsPatroniWhenDNSDiscardsOnlyRoutingResult(t *testing.T) {
+	const a, b = "A", "B"
+	w, health, flag := newDynamicRoutingHealth(t)
+	target := &sqlHealthTarget{poolHealth: health}
+	flag.Store(false)
+	w.refreshRoutingFlag(health, false)
+	flag.Store(true)
+	w.refreshRoutingFlag(health, false)
+
+	startedAt := time.Now()
+	w.completeSQLHealthCheck(target, 0, startedAt, []string{a}, nil, SQLHealthCheckOutcome{
+		StartedAt: startedAt,
+		Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+	})
+	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
+	require.True(t, health.awaitingSQLDecision)
+
+	// DNS evicts B while the routing half is checking it.
+	splitStartedAt := startedAt.Add(time.Second)
+	for range w.absenceThreshold {
+		health.refreshSQLResolved(false, []string{a}, w.absenceThreshold)
+	}
+	require.Equal(t, []string{a}, health.sqlHealthState.Snapshot().Resolved)
+
+	w.completeSQLHealthCheckMode(target, 0, splitStartedAt, []string{a, b}, nil, SQLHealthCheckOutcome{
+		StartedAt: splitStartedAt,
+		Results:   []SQLHealthCheckResult{{IP: b, InRecovery: true}},
+	}, sqlRoutingPoll, []string{a})
+	require.True(t, health.awaitingSQLDecision)
+	require.True(t, health.IsHealthy(a), "Patroni keeps its route while A is still banned")
+}
+
+func TestDynamicRoutingKeepsPatroniThroughEmptyCompletePollAfterEnable(t *testing.T) {
+	const a, b = "A", "B"
+	w, health, flag := newDynamicRoutingHealth(t)
+	health.sqlHealthState = NewHealthState()
+	flag.Store(false)
+	w.refreshRoutingFlag(health, false)
+	flag.Store(true)
+	w.refreshRoutingFlag(health, false)
+
+	emptyTarget := &sqlHealthTarget{poolHealth: health}
+	emptyStartedAt := time.Now()
+	// A second credential discovers A and B while the empty poll is in flight.
+	health.refreshSQLResolved(false, []string{a, b}, w.absenceThreshold)
+	partialTarget := &sqlHealthTarget{poolHealth: health}
+	partialStartedAt := emptyStartedAt.Add(time.Nanosecond)
+	w.completeSQLHealthCheck(partialTarget, 0, partialStartedAt, []string{a}, nil, SQLHealthCheckOutcome{
+		StartedAt: partialStartedAt,
+		Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+	})
+	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
+	require.True(t, health.awaitingSQLDecision)
+
+	for range w.absenceThreshold {
+		health.refreshSQLResolved(false, []string{a}, w.absenceThreshold)
+	}
+	require.Equal(t, []string{a}, health.sqlHealthState.Snapshot().Resolved)
+
+	w.completeSQLHealthCheck(emptyTarget, 0, emptyStartedAt, nil, nil, SQLHealthCheckOutcome{
+		StartedAt: emptyStartedAt,
+	})
+	require.True(t, health.awaitingSQLDecision, "the empty normal poll cannot complete the handoff")
+	require.True(t, health.IsHealthy(a), "Patroni keeps its route while A is still banned")
+}
+
 func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	const a, b, c = "10.0.0.1", "10.0.0.2", "10.0.0.3"
 	w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)

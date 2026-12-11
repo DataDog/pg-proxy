@@ -1274,9 +1274,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 				return false
 			}
 		}
-		// A split poll with only recovery work cannot complete the routing handoff.
-		if mode == sqlRecoveryPoll ||
-			(poolHealth.awaitingSQLDecision && mode == sqlRoutingPoll && len(outcome.Results) == 0) {
+		if mode == sqlRecoveryPoll {
 			decision = policy.observeSQLBanEvidence(snapshot.retainedIPs, fresh)
 			poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
@@ -1296,6 +1294,12 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			}
 		}
 		routingAggregate := aggregateSQLHealthCheckOutcomes(routingOutcomes).Outcome
+		// Keep Patroni in control until SQL has evidence for an eligible IP.
+		if poolHealth.awaitingSQLDecision && len(routingAggregate.Results) == 0 {
+			decision = policy.observeSQLBanEvidence(snapshot.retainedIPs, fresh)
+			poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
+			return false
+		}
 		decision = policy.observeSQLRound(snapshot.retainedIPs, routingAggregate, fresh, time.Now())
 		poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 		if !decision.publish && decision.routingResult == SQLRoutingResultPatroniRecovery {
