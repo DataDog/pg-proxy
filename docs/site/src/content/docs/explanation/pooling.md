@@ -33,7 +33,7 @@ An unfinished transaction also matters during shutdown because it can prevent a 
 
 ## Session state belongs to the backend
 
-When a backend connection goes back to the pool, the proxy can reset it with `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL`, so settings from one client do not leak to the next. By default it does so on every release; [session reset modes](#session-reset-modes) can skip it. If the reset fails or takes longer than 5 seconds, the proxy closes that connection instead of reusing it. A connection released in the middle of a protocol exchange, such as an unfinished `COPY`, is also closed.
+When a backend connection goes back to the pool, the proxy can reset it with `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL`, then clear session objects with `CLOSE ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP`, all in one query, so settings, cursors, `LISTEN` registrations, session advisory locks, and temporary tables from one client do not leak to the next. By default it does so on every release; [session reset modes](#session-reset-modes) can skip it. If the reset fails or takes longer than 5 seconds, the proxy closes that connection instead of reusing it. A connection released in the middle of a protocol exchange, such as an unfinished `COPY`, is also closed.
 
 A later transaction may acquire another connection. Use transaction-scoped settings such as `SET LOCAL`, and avoid relying on temporary tables or session-level locks across transactions. [Transaction-pooling compatibility](../reference/compatibility.md) describes these boundaries.
 
@@ -56,7 +56,7 @@ A connection returns to the pool after every transaction and every autocommit st
 - A `Bind` runs a statement that the proxy cannot match to its `Parse`.
 - PostgreSQL sends a `ParameterStatus` message, which reports a change to a setting such as `TimeZone`, even one made inside a function.
 
-The scan errs toward resetting: a false alarm costs one reset, while a missed change leaks a setting to the next client. It cannot see changes that functions or triggers make without the client's SQL naming them, so `dynamic` suits databases where clients change session state only in their own SQL. [Transaction-pooling compatibility](../reference/compatibility.md#reset-modes) lists what `dynamic` can miss. To measure it on your own traffic first, run `audit` and watch the [reset metrics](../reference/observability/metrics.md#pool-waits-and-connection-reuse).
+The scan errs toward resetting: a false alarm costs one reset, while a missed change leaks a setting to the next client. It cannot see changes that functions or triggers make without the client's SQL naming them, so `dynamic` suits databases where clients change session state only in their own SQL. The scan does not look for `LISTEN`, advisory lock functions, or temporary tables, so on a release that `dynamic` skips, they reach the next client. [Transaction-pooling compatibility](../reference/compatibility.md#reset-modes) lists what `dynamic` can miss. To measure it on your own traffic first, run `audit` and watch the [reset metrics](../reference/observability/metrics.md#pool-waits-and-connection-reuse).
 
 ## Related documentation
 

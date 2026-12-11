@@ -187,8 +187,17 @@ func newCycleHarness(tb testing.TB, withRole bool) *cycleHarness {
 		cycleReadyForQuery(),
 	)}}
 	reset := &pgproto3.CommandComplete{CommandTag: []byte("RESET")}
-	// RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL
-	resetReplies := []pgproto3.BackendMessage{reset, reset, reset, cycleReadyForQuery()}
+	// RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; CLOSE ALL; UNLISTEN *;
+	// SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP
+	resetReplies := []pgproto3.BackendMessage{reset, reset, reset,
+		&pgproto3.CommandComplete{CommandTag: []byte("CLOSE CURSOR ALL")},
+		&pgproto3.CommandComplete{CommandTag: []byte("UNLISTEN")},
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("pg_advisory_unlock_all"), DataTypeOID: 2278}}},
+		&pgproto3.DataRow{Values: [][]byte{{}}},
+		&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")},
+		&pgproto3.CommandComplete{CommandTag: []byte("DISCARD TEMP")},
+		cycleReadyForQuery(),
+	}
 	var role link.RoleSession
 	if withRole {
 		role, resetReplies = &h.role, resetReplies[2:] // RESET ALL
