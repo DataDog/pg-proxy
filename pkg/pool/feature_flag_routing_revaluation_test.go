@@ -27,10 +27,192 @@ func newDynamicRoutingHealth(t *testing.T) (*HealthWorker, *PoolHealth, *atomic.
 	s.routingRequested = true
 	flag := &atomic.Bool{}
 	flag.Store(true)
-	s.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(flag.Load()) }
+	s.routingFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(flag.Load()) })
 	w := newTestWorker(nil)
 	w.applyPatroniHealth(s, map[string]bool{"A": true, "B": false}, nil, []string{"A", "B"}, time.Now())
 	return w, s, flag
+}
+
+func TestBackgroundFlagReadsDoNotBlockHealthChecks(t *testing.T) {
+	const host, a, b = "db.example.com", "192.0.2.1", "192.0.2.2"
+	patroni := newMockProber(map[string][]string{host: {a, b}}, a)
+	w := newTestWorker(patroni)
+	probe := &credentialSQLHealthProber{responses: map[string]fakeSQLHealthProbeResponse{
+		a: {inRecovery: true},
+		b: {},
+	}}
+	w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+		return newTestSQLHealthChecker(t, probe, 1, SQLHealthCheckHooks{})
+	}
+
+	var routingReads atomic.Int32
+	var checksEnabled atomic.Bool
+	checksEnabled.Store(true)
+	started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(release) }) }
+	defer unblock()
+	updates := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+		ConnStringForIP: func(ip string) string { return ip },
+		RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			if routingReads.Add(1) == 2 {
+				close(started)
+				<-release
+				close(returned)
+			}
+			return validSQLHealthFeatureFlag(false)
+		},
+		ChecksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+			return validSQLHealthFeatureFlag(checksEnabled.Load())
+		},
+	})
+	defer w.Unsubscribe(updates)
+	health := receivePoolHealth(t, updates)
+	sqlUpdates, err := health.SubscribeSQLHealth(updates)
+	require.NoError(t, err)
+	defer sqlUpdates.Close()
+
+	group := w.sqlHealthGroups()[0]
+	w.running.Store(true)
+	w.refreshSQLFlags(group, true)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background routing flag read did not start")
+	}
+	target := group.targets[0]
+	require.Eventually(t, func() bool {
+		health.sqlComparisonMu.Lock()
+		defer health.sqlComparisonMu.Unlock()
+		return target.sqlProbeEnabled
+	}, time.Second, time.Millisecond, "checks flag must apply independently")
+
+	w.scheduleSQLRefresh(time.Now())
+	require.True(t, receiveSQLHealthObservation(t, sqlUpdates).Writable)
+	patroni.mu.Lock()
+	patroni.healthyIPs[a], patroni.healthyIPs[b] = false, true
+	patroni.mu.Unlock()
+	w.Refresh()
+	require.True(t, health.IsHealthy(b))
+
+	checksEnabled.Store(false)
+	require.Eventually(t, func() bool {
+		w.refreshSQLFlags(group, true)
+		health.sqlComparisonMu.Lock()
+		defer health.sqlComparisonMu.Unlock()
+		return !target.sqlProbeEnabled
+	}, time.Second, time.Millisecond)
+	w.scheduleSQLRefresh(time.Now())
+	require.True(t, receiveSQLHealthObservation(t, sqlUpdates).Disabled)
+	require.EqualValues(t, 2, routingReads.Load(), "later ticks must not start a second in-flight read")
+	unblock()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("background routing flag read did not return")
+	}
+}
+
+func TestStartupRoutingFlagReadLeavesPatroniReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host, ip = "db.example.com", "192.0.2.1"
+		w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+		w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+			return newTestSQLHealthChecker(t, &credentialSQLHealthProber{}, 1, SQLHealthCheckHooks{})
+		}
+
+		started, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var reads atomic.Int32
+		sql := &SQLHealthConfig{
+			ConnStringForIP: func(ip string) string { return ip },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				if reads.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return validSQLHealthFeatureFlag(true)
+			},
+		}
+		firstSQL := make(chan HealthUpdates, 1)
+		go func() { firstSQL <- w.Subscribe(host, false, "app_db", nil, sql) }()
+		<-started
+
+		patroni := make(chan HealthUpdates, 1)
+		go func() { patroni <- w.Subscribe(host, false, "app_db", nil, nil) }()
+		synctest.Wait()
+		require.Len(t, patroni, 1, "the startup routing read must not hold up the Patroni subscription")
+		patroniUpdates := <-patroni
+		defer w.Unsubscribe(patroniUpdates)
+		health := receivePoolHealth(t, patroniUpdates)
+		require.True(t, health.IsHealthy(ip))
+		require.Empty(t, firstSQL)
+
+		unblock()
+		firstUpdates := <-firstSQL
+		defer w.Unsubscribe(firstUpdates)
+		require.Same(t, health, receivePoolHealth(t, firstUpdates))
+		require.True(t, health.routingRequested)
+
+		added := w.Subscribe(host, false, "app_db", nil, sql)
+		defer w.Unsubscribe(added)
+		require.Same(t, health, receivePoolHealth(t, added))
+		require.EqualValues(t, 1, reads.Load())
+	})
+}
+
+func TestRoutingFlagReadWaitsForReplacedReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host, ip = "db.example.com", "192.0.2.1"
+		w := newTestWorker(newMockProber(map[string][]string{host: {ip}}, ip))
+		w.newSQLChecker = func(context.Context) *SQLHealthChecker {
+			return newTestSQLHealthChecker(t, &credentialSQLHealthProber{}, 1, SQLHealthCheckHooks{})
+		}
+		w.running.Store(true)
+		patroni := w.Subscribe(host, false, "app_db", nil, nil)
+		defer w.Unsubscribe(patroni)
+		health := receivePoolHealth(t, patroni)
+
+		firstStarted, firstRelease := make(chan struct{}), make(chan struct{})
+		releaseFirst := sync.OnceFunc(func() { close(firstRelease) })
+		first := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(string) string { return "first" },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				close(firstStarted)
+				<-firstRelease
+				return validSQLHealthFeatureFlag(true)
+			},
+		})
+		defer w.Unsubscribe(first)
+		defer releaseFirst()
+		require.Same(t, health, receivePoolHealth(t, first))
+		w.refreshRoutingFlag(health, true)
+		<-firstStarted
+
+		w.Unsubscribe(first)
+		var replacementReads int
+		replacement := w.Subscribe(host, false, "app_db", nil, &SQLHealthConfig{
+			ConnStringForIP: func(string) string { return "replacement" },
+			RoutingEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+				replacementReads++
+				return validSQLHealthFeatureFlag(true)
+			},
+		})
+		defer w.Unsubscribe(replacement)
+		require.Same(t, health, receivePoolHealth(t, replacement))
+		w.refreshRoutingFlag(health, true)
+		synctest.Wait()
+		require.Zero(t, replacementReads, "the replaced reader still owns the host's read slot")
+
+		releaseFirst()
+		synctest.Wait()
+		require.False(t, health.routingRequested, "a replaced reader must not apply its result")
+		w.refreshRoutingFlag(health, true)
+		synctest.Wait()
+		require.Equal(t, 1, replacementReads)
+		require.True(t, health.routingRequested)
+	})
 }
 
 func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
@@ -69,10 +251,10 @@ func TestDynamicRoutingRequiresEnabledChecks(t *testing.T) {
 	checks[0].Store(false)
 	w.RefreshSQL()
 	assert.True(t, health.sqlRoutingActive, "another enabled credential can continue routing")
-	generation := health.routingGeneration
+	modeChangedAt := health.routingModeChangedAt
 	w.checkSQLHealthGroup(earlyGroup, time.Now())
 	assert.True(t, health.IsHealthy("B"), "an older group cannot disable its enabled sibling")
-	assert.Equal(t, generation, health.routingGeneration)
+	assert.Equal(t, modeChangedAt, health.routingModeChangedAt)
 	checks[1].Store(false)
 	w.RefreshSQL()
 	assert.True(t, health.IsHealthy("A"), "no enabled checks restores Patroni")
@@ -106,7 +288,7 @@ func TestDynamicRoutingKeepsRouteAcrossAlwaysEnabledCredentialRotation(t *testin
 	health := receivePoolHealth(t, old)
 	w.RefreshSQL()
 	require.True(t, health.IsHealthy("B"))
-	generation := health.routingGeneration
+	modeChangedAt := health.routingModeChangedAt
 
 	replacement := w.Subscribe("db.example.com", false, "db", nil, &SQLHealthConfig{
 		ConnStringForIP: func(ip string) string { return "new" + ip },
@@ -119,7 +301,7 @@ func TestDynamicRoutingKeepsRouteAcrossAlwaysEnabledCredentialRotation(t *testin
 	require.Zero(t, probe.callCount("newB"), "the replacement has not had its first tick")
 	assert.True(t, health.IsHealthy("B"), "the replacement keeps the current SQL route")
 	assert.False(t, health.IsHealthy("A"), "credential rotation must not restore the old Patroni route")
-	assert.Equal(t, generation, health.routingGeneration)
+	assert.Equal(t, modeChangedAt, health.routingModeChangedAt)
 
 	w.RefreshSQL()
 	require.Equal(t, 1, probe.callCount("newB"))
@@ -163,20 +345,6 @@ func TestDynamicRoutingIgnoresCredentialWithoutChecker(t *testing.T) {
 	assert.False(t, health.IsHealthy("B"))
 }
 
-func TestDynamicRoutingIgnoresOlderChecksDisable(t *testing.T) {
-	_, s, _ := newDynamicRoutingHealth(t)
-	target := &sqlHealthTarget{poolHealth: s}
-	s.subscriptionTargets = map[HealthUpdates]*sqlHealthTarget{make(chan *PoolHealth): target}
-	older := s.beginSQLChecksEvaluation(target)
-	newer := s.beginSQLChecksEvaluation(target)
-	plan, _, _ := s.reserveSQLComparisonPoll(target, time.Now(), validSQLHealthFeatureFlag(true), newer)
-	require.Same(t, target, plan.target)
-	plan, _, _ = s.reserveSQLComparisonPoll(target, time.Now(), validSQLHealthFeatureFlag(false), older)
-	assert.Nil(t, plan.target, "an older checks disable cannot invalidate a newer enable")
-	assert.True(t, s.hybridPolicy.isRoutingEnabled())
-	assert.Zero(t, s.routingGeneration, "the stale evaluation must not reset routing or timing")
-}
-
 func TestDynamicRoutingAcceptsNewerChecksEnableAfterDisable(t *testing.T) {
 	w, s, _ := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: s}
@@ -190,37 +358,37 @@ func TestDynamicRoutingAcceptsNewerChecksEnableAfterDisable(t *testing.T) {
 	require.True(t, s.IsHealthy("B"))
 	require.Contains(t, s.hybridPolicy.routingBanSnapshot(), "A")
 
-	oldPlan, started, _ := s.reserveSQLComparisonPoll(target, at, validSQLHealthFeatureFlag(true), s.beginSQLChecksEvaluation(target))
+	s.applySQLChecksFlag(target, validSQLHealthFeatureFlag(true))
+	oldPlan, started := s.reserveSQLComparisonPoll(target, at)
 	require.True(t, started)
-	older := s.beginSQLChecksEvaluation(target)
-	newer := s.beginSQLChecksEvaluation(target)
-	disablePlan, started, _ := s.reserveSQLComparisonPoll(target, at, validSQLHealthFeatureFlag(false), older)
+	s.applySQLChecksFlag(target, validSQLHealthFeatureFlag(false))
+	disablePlan, started := s.reserveSQLComparisonPoll(target, at)
 	require.Same(t, target, disablePlan.target)
 	require.False(t, started)
 	require.True(t, s.IsHealthy("A"), "accepting the disable must immediately restore Patroni")
 	require.False(t, s.IsHealthy("B"))
 	require.False(t, s.hybridPolicy.isRoutingEnabled())
 	require.Empty(t, s.hybridPolicy.routingBanSnapshot())
-	require.Equal(t, oldPlan.routingGeneration+1, disablePlan.routingGeneration)
+	disabledAt := s.routingModeChangedAt
+	require.False(t, disabledAt.Before(at))
 
-	enablePlan, started, _ := s.reserveSQLComparisonPoll(target, at, validSQLHealthFeatureFlag(true), newer)
+	s.applySQLChecksFlag(target, validSQLHealthFeatureFlag(true))
+	enablePlan, started := s.reserveSQLComparisonPoll(target, at)
 	require.Same(t, target, enablePlan.target)
 	assert.False(t, started, "the old probe is still running")
 	assert.NotEqual(t, oldPlan.generation, enablePlan.generation)
 	require.True(t, s.hybridPolicy.isRoutingEnabled())
-	require.Equal(t, disablePlan.routingGeneration+1, enablePlan.routingGeneration)
+	require.False(t, s.routingModeChangedAt.Before(disabledAt))
 	require.True(t, s.IsHealthy("A"), "re-enabling must wait for a fresh SQL decision")
 	assert.Nil(t, s.recordSQLComparisonPoll(false, target, oldPlan.generation, at, at, nil, SQLHealthCheckOutcome{}))
 	target.finishSQLRound(at)
 
 	freshAt := at.Add(time.Second)
-	freshPlan, started, _ := s.reserveSQLComparisonPoll(target, freshAt, validSQLHealthFeatureFlag(true), s.beginSQLChecksEvaluation(target))
+	freshPlan, started := s.reserveSQLComparisonPoll(target, freshAt)
 	require.True(t, started)
-	require.Equal(t, enablePlan.routingGeneration, freshPlan.routingGeneration)
 	w.completeSQLHealthCheck(target, freshPlan.generation, freshAt, ips, nil, SQLHealthCheckOutcome{
-		routingGeneration: freshPlan.routingGeneration,
-		StartedAt:         freshAt,
-		Results:           []SQLHealthCheckResult{{IP: "A", InRecovery: true}, {IP: "B"}},
+		StartedAt: freshAt,
+		Results:   []SQLHealthCheckResult{{IP: "A", InRecovery: true}, {IP: "B"}},
 	})
 	target.finishSQLRound(freshAt)
 	assert.True(t, s.IsHealthy("B"), "a fresh SQL decision can take over")
@@ -251,25 +419,25 @@ func TestDynamicRoutingPreservesAcceptedChecksOnError(t *testing.T) {
 
 	w.RefreshSQL()
 	require.True(t, health.IsHealthy("B"))
-	enabledGeneration := health.routingGeneration
+	enabledAt := health.routingModeChangedAt
 	enabledComparisonGeneration := health.currentSQLComparisonGeneration(target)
 	evaluation = SQLHealthFeatureFlagEvaluation{Enabled: false}
 	w.RefreshSQL()
 	assert.Equal(t, 1, probe.callCount("B"), "a cached disable skips the probe")
 	assert.True(t, health.IsHealthy("B"), "a cached disable leaves the accepted SQL route in place")
-	assert.Equal(t, enabledGeneration, health.routingGeneration)
+	assert.Equal(t, enabledAt, health.routingModeChangedAt)
 	assert.Equal(t, enabledComparisonGeneration, health.currentSQLComparisonGeneration(target))
 
 	evaluation = validSQLHealthFeatureFlag(false)
 	w.RefreshSQL()
 	require.True(t, health.IsHealthy("A"))
-	disabledGeneration := health.routingGeneration
+	disabledAt := health.routingModeChangedAt
 	evaluation = SQLHealthFeatureFlagEvaluation{Enabled: true}
 	w.RefreshSQL()
 	assert.Equal(t, 2, probe.callCount("B"), "a cached enable still runs the probe")
 	assert.Contains(t, health.sqlComparisonLatest, target)
 	assert.True(t, health.IsHealthy("A"), "a cached enable leaves Patroni in charge")
-	assert.Equal(t, disabledGeneration, health.routingGeneration)
+	assert.Equal(t, disabledAt, health.routingModeChangedAt)
 	assert.Empty(t, health.hybridPolicy.routingBanSnapshot())
 
 	evaluation = validSQLHealthFeatureFlag(true)
@@ -327,7 +495,7 @@ func TestDiagnosticSQLPollProtectsPrimaryAbsentFromDNS(t *testing.T) {
 func TestDelayedDiagnosticSQLPollProtectsPrimaryWithoutReplacingComparison(t *testing.T) {
 	w, health, flag := newDynamicRoutingHealth(t)
 	flag.Store(false)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 	target := &sqlHealthTarget{poolHealth: health}
 	candidates := []string{"A", "B"}
 	retained := map[string]struct{}{"A": {}, "B": {}}
@@ -394,7 +562,7 @@ func TestDynamicRoutingKeepsDelayedFallbackProbeDiagnostic(t *testing.T) {
 	target := health.subscriptionTargets[fallback]
 	group := sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{target}}
 	w.checkSQLHealthGroup(group, time.Now())
-	generation := health.routingGeneration
+	modeChangedAt := health.routingModeChangedAt
 
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -419,7 +587,7 @@ func TestDynamicRoutingKeepsDelayedFallbackProbeDiagnostic(t *testing.T) {
 	}
 	evaluation = validSQLHealthFeatureFlag(true)
 	w.checkSQLHealthGroup(group, time.Now())
-	require.Equal(t, generation, health.routingGeneration, "the active sibling keeps the host in the same routing generation")
+	require.Equal(t, modeChangedAt, health.routingModeChangedAt, "the active sibling keeps routing enabled")
 	unblock()
 	select {
 	case <-done:
@@ -461,95 +629,46 @@ func TestSQLTargetRegisteredBeforeSubscriberNotification(t *testing.T) {
 	require.Len(t, targets, 1)
 }
 
-func TestDynamicRoutingOrdersConcurrentFlagEvaluations(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		initial, older bool
-		newer          SQLHealthFeatureFlagEvaluation
-		want           bool
-	}{
-		{"old enable after disable", false, true, validSQLHealthFeatureFlag(false), false},
-		{"old disable after enable", false, false, validSQLHealthFeatureFlag(true), true},
-		{"new error preserves enabled", true, false, SQLHealthFeatureFlagEvaluation{}, true},
-		{"new error preserves disabled", false, true, SQLHealthFeatureFlagEvaluation{}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w, s, _ := newDynamicRoutingHealth(t)
-			s.hybridPolicy = newHybridHealthPolicy(tc.initial)
-			s.routingRequested = tc.initial
-			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			t.Cleanup(func() { once.Do(func() { close(release) }) })
-			var calls atomic.Int32
-			s.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
-				if calls.Add(1) == 1 {
-					close(started)
-					<-release
-					return validSQLHealthFeatureFlag(tc.older)
-				}
-				return tc.newer
-			}
-			go func() { defer close(done); w.syncSQLRoutingMode(s) }()
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("flag evaluation did not start")
-			}
-			w.syncSQLRoutingMode(s)
-			once.Do(func() { close(release) })
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("flag evaluation did not finish")
-			}
-			assert.Equal(t, tc.want, s.hybridPolicy.isRoutingEnabled())
-		})
-	}
-}
-
 func TestDynamicRoutingFiltersCachedAndInFlightEvidence(t *testing.T) {
 	w, s, flag := newDynamicRoutingHealth(t)
 	old := &sqlHealthTarget{poolHealth: s}
 	late := &sqlHealthTarget{poolHealth: s}
 	fresh := &sqlHealthTarget{poolHealth: s}
 	oldRoles := []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P02"}}, {IP: "B"}}
-	at := time.Now().Add(time.Hour)
+	ips := []string{"A", "B"}
+	w.applyPatroniHealth(s, map[string]bool{"A": false, "B": true}, nil, ips, time.Now())
+	w.applyPatroniHealth(s, map[string]bool{"A": true, "B": false}, nil, ips, time.Now())
+	patroniLeaderChangedAt := s.hybridPolicy.patroniLeaderChangedAt
+	require.False(t, patroniLeaderChangedAt.IsZero())
+	at := time.Now()
 	w.completeSQLHealthCheck(old, 0, at, []string{"A", "B"}, map[string]struct{}{"A": {}, "B": {}}, SQLHealthCheckOutcome{StartedAt: at, Results: oldRoles})
 	require.Contains(t, s.hybridPolicy.routingBannedIPs, "A")
 	for range 2 { // Include rapid on/off/on, not only one transition.
 		flag.Store(false)
-		w.syncSQLRoutingMode(s)
+		w.refreshRoutingFlag(s, false)
 		flag.Store(true)
-		w.syncSQLRoutingMode(s)
+		w.refreshRoutingFlag(s, false)
 	}
-	require.Equal(t, uint64(4), s.routingGeneration)
-	// An old poll can have a later timestamp after a clock regression. Its generation
-	// must still be rejected, while genuinely fresh polls can resume immediately.
-	w.completeSQLHealthCheck(late, 0, time.Now().Add(time.Hour), []string{"A", "B"}, map[string]struct{}{"A": {}, "B": {}}, SQLHealthCheckOutcome{
-		Results: []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P02"}}, {IP: "B"}},
+	require.True(t, s.routingModeChangedAt.After(at))
+	require.Equal(t, patroniLeaderChangedAt, s.hybridPolicy.patroniLeaderChangedAt)
+	w.completeSQLHealthCheck(late, 0, at, []string{"A", "B"}, map[string]struct{}{"A": {}, "B": {}}, SQLHealthCheckOutcome{
+		StartedAt: at, Results: []SQLHealthCheckResult{{IP: "A", InRecovery: true}, {IP: "B"}},
 	})
-	require.True(t, s.IsHealthy("A"))
-	require.Empty(t, s.hybridPolicy.routingBannedIPs, "a previous period cannot create a ban")
+	require.True(t, s.IsHealthy("A"), "an old B result must not take over while Patroni still reports A")
+	require.True(t, s.awaitingSQLDecision, "the handoff still needs a current SQL decision")
+	_, recorded := s.sqlRoutingLatest[late]
+	require.False(t, recorded, "old results must stay out of the routing cache")
 	w.completeSQLHealthCheck(fresh, 0, time.Now(), []string{"A", "B"}, map[string]struct{}{"A": {}, "B": {}}, SQLHealthCheckOutcome{
-		routingGeneration: s.routingGeneration,
-		StartedAt:         time.Now(), Results: []SQLHealthCheckResult{{IP: "A"}, {IP: "B", InRecovery: true}},
+		StartedAt: time.Now(), Results: []SQLHealthCheckResult{{IP: "A"}, {IP: "B", InRecovery: true}},
 	})
 	assert.True(t, s.sqlRoutingActive, "old cached B must not conflict with fresh A")
 	assert.True(t, s.IsHealthy("A"))
 	assert.Empty(t, s.hybridPolicy.routingBannedIPs, "cached shutdowns from a previous period cannot re-ban A")
 	assert.Len(t, s.sqlComparisonLatest, 3, "raw shadow evidence remains available")
-	// A clock regression must not let this credential's old-period timestamps
-	// prevent its first current-period poll from replacing routing evidence.
-	w.completeSQLHealthCheck(old, 0, time.Now(), []string{"A", "B"}, map[string]struct{}{"A": {}, "B": {}}, SQLHealthCheckOutcome{
-		routingGeneration: s.routingGeneration,
-		StartedAt:         time.Now(), Results: []SQLHealthCheckResult{{IP: "A"}, {IP: "B", InRecovery: true}},
-	})
-	assert.Equal(t, s.routingGeneration, s.sqlRoutingLatest[old].routingGeneration)
-
 	// An obsolete empty completion cannot restore Patroni over a newer SQL route.
 	s.publishRoutingSnapshot(map[string]bool{"B": true}, []string{"B"})
 	s.sqlHealthState = NewHealthState()
-	w.completeSQLHealthCheck(late, 0, time.Now(), nil, nil, SQLHealthCheckOutcome{})
+	w.completeSQLHealthCheck(late, 0, at, nil, nil, SQLHealthCheckOutcome{})
 	assert.True(t, s.IsHealthy("B"))
 	assert.True(t, s.sqlRoutingActive)
 }
@@ -558,17 +677,16 @@ func TestDynamicRoutingKeepsPatroniThroughPartialPollsAfterEnable(t *testing.T) 
 	w, health, flag := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: health}
 	flag.Store(false)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 	flag.Store(true)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 
 	pollStartedAt := time.Now()
 	health.sqlHealthState.Track([]string{"C"})
 	shutdown := &pgconn.PgError{Code: "57P01"}
 	w.completeSQLHealthCheck(target, 0, pollStartedAt, []string{"A", "B"}, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         pollStartedAt,
-		Results:           []SQLHealthCheckResult{{IP: "A", Err: shutdown}, {IP: "B"}},
+		StartedAt: pollStartedAt,
+		Results:   []SQLHealthCheckResult{{IP: "A", Err: shutdown}, {IP: "B"}},
 	})
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), "A")
 	assert.True(t, health.IsHealthy("A"), "a partial poll cannot remove the Patroni route during handoff")
@@ -582,9 +700,8 @@ func TestDynamicRoutingKeepsPatroniThroughPartialPollsAfterEnable(t *testing.T) 
 
 	freshAt := pollStartedAt.Add(2 * time.Second)
 	w.completeSQLHealthCheckMode(target, 0, freshAt, ips, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         freshAt,
-		Results:           []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C"}},
+		StartedAt: freshAt,
+		Results:   []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C"}},
 	}, sqlRoutingPoll, []string{"A"})
 	require.True(t, health.IsHealthy("C"), "a complete poll of the eligible IPs can take over")
 	assert.False(t, health.IsHealthy("A"))
@@ -592,9 +709,8 @@ func TestDynamicRoutingKeepsPatroniThroughPartialPollsAfterEnable(t *testing.T) 
 	laterAt := freshAt.Add(time.Second)
 	health.sqlHealthState.Track([]string{"D"})
 	w.completeSQLHealthCheckMode(target, 0, laterAt, ips, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         laterAt,
-		Results:           []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C", Err: shutdown}},
+		StartedAt: laterAt,
+		Results:   []SQLHealthCheckResult{{IP: "B", InRecovery: true}, {IP: "C", Err: shutdown}},
 	}, sqlRoutingPoll, []string{"A"})
 	assert.False(t, health.IsHealthy("C"), "shutdown bans take effect after the handoff")
 }
@@ -604,21 +720,20 @@ func TestDynamicRoutingKeepsPatroniThroughEmptyRoutingPollAfterEnable(t *testing
 		const a, b = "192.0.2.1", "192.0.2.2"
 		w, health, probe, _ := newSQLRecoveryWorker(t, a)
 		var enabled atomic.Bool
-		health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
+		health.routingFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
 			return validSQLHealthFeatureFlag(enabled.Load())
-		}
-		w.syncSQLRoutingMode(health)
+		})
+		w.refreshRoutingFlag(health, false)
 		enabled.Store(true)
-		w.syncSQLRoutingMode(health)
+		w.refreshRoutingFlag(health, false)
 
 		target := health.sqlTargetValues()[0]
 		startedAt := time.Now()
 		// DNS adds B while the first SQL round only covers A.
 		health.refreshSQLResolved(false, []string{a, b}, w.absenceThreshold)
 		w.completeSQLHealthCheck(target, health.currentSQLComparisonGeneration(target), startedAt, []string{a}, nil, SQLHealthCheckOutcome{
-			routingGeneration: health.routingGeneration,
-			StartedAt:         startedAt,
-			Results:           []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+			StartedAt: startedAt,
+			Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
 		})
 		require.True(t, health.awaitingSQLDecision)
 		require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
@@ -658,15 +773,14 @@ func TestDynamicRoutingKeepsPatroniWhenDNSDiscardsOnlyRoutingResult(t *testing.T
 	w, health, flag := newDynamicRoutingHealth(t)
 	target := &sqlHealthTarget{poolHealth: health}
 	flag.Store(false)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 	flag.Store(true)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 
 	startedAt := time.Now()
 	w.completeSQLHealthCheck(target, 0, startedAt, []string{a}, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         startedAt,
-		Results:           []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+		StartedAt: startedAt,
+		Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
 	})
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
 	require.True(t, health.awaitingSQLDecision)
@@ -679,9 +793,8 @@ func TestDynamicRoutingKeepsPatroniWhenDNSDiscardsOnlyRoutingResult(t *testing.T
 	require.Equal(t, []string{a}, health.sqlHealthState.Snapshot().Resolved)
 
 	w.completeSQLHealthCheckMode(target, 0, splitStartedAt, []string{a, b}, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         splitStartedAt,
-		Results:           []SQLHealthCheckResult{{IP: b, InRecovery: true}},
+		StartedAt: splitStartedAt,
+		Results:   []SQLHealthCheckResult{{IP: b, InRecovery: true}},
 	}, sqlRoutingPoll, []string{a})
 	require.True(t, health.awaitingSQLDecision)
 	require.True(t, health.IsHealthy(a), "Patroni keeps its route while A is still banned")
@@ -692,9 +805,9 @@ func TestDynamicRoutingKeepsPatroniThroughEmptyCompletePollAfterEnable(t *testin
 	w, health, flag := newDynamicRoutingHealth(t)
 	health.sqlHealthState = NewHealthState()
 	flag.Store(false)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 	flag.Store(true)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 
 	emptyTarget := &sqlHealthTarget{poolHealth: health}
 	emptyStartedAt := time.Now()
@@ -703,9 +816,8 @@ func TestDynamicRoutingKeepsPatroniThroughEmptyCompletePollAfterEnable(t *testin
 	partialTarget := &sqlHealthTarget{poolHealth: health}
 	partialStartedAt := emptyStartedAt.Add(time.Nanosecond)
 	w.completeSQLHealthCheck(partialTarget, 0, partialStartedAt, []string{a}, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         partialStartedAt,
-		Results:           []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
+		StartedAt: partialStartedAt,
+		Results:   []SQLHealthCheckResult{{IP: a, Err: &pgconn.PgError{Code: "57P01"}}},
 	})
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), a)
 	require.True(t, health.awaitingSQLDecision)
@@ -716,8 +828,7 @@ func TestDynamicRoutingKeepsPatroniThroughEmptyCompletePollAfterEnable(t *testin
 	require.Equal(t, []string{a}, health.sqlHealthState.Snapshot().Resolved)
 
 	w.completeSQLHealthCheck(emptyTarget, 0, emptyStartedAt, nil, nil, SQLHealthCheckOutcome{
-		routingGeneration: health.routingGeneration,
-		StartedAt:         emptyStartedAt,
+		StartedAt: emptyStartedAt,
 	})
 	require.True(t, health.awaitingSQLDecision, "the empty normal poll cannot complete the handoff")
 	require.True(t, health.IsHealthy(a), "Patroni keeps its route while A is still banned")
@@ -728,9 +839,9 @@ func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	w, health, probe, _ := newSQLRecoveryWorker(t, a, b, c)
 	var enabled atomic.Bool
 	enabled.Store(true)
-	health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
+	health.routingFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
 		return validSQLHealthFeatureFlag(enabled.Load())
-	}
+	})
 	shutdown := &pgconn.PgError{Code: "57P01"}
 	probe.mu.Lock()
 	probe.responses[a] = fakeSQLHealthProbeResponse{err: shutdown}
@@ -763,10 +874,9 @@ func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	target := health.sqlTargetValues()[0]
 	require.Eventually(t, func() bool { return !target.sqlRoundRunning() && health.IsHealthy(b) }, time.Second, time.Millisecond)
 	enabled.Store(false)
-	w.syncSQLRoutingMode(health)
+	w.refreshRoutingFlag(health, false)
 	enabled.Store(true)
-	w.syncSQLRoutingMode(health)
-	require.Equal(t, uint64(2), health.routingGeneration)
+	w.refreshRoutingFlag(health, false)
 	require.True(t, health.IsHealthy(a), "Patroni remains authoritative after re-enable")
 	unblock()
 	select {
@@ -775,16 +885,16 @@ func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 		t.Fatal("old recovery did not finish")
 	}
 	require.Empty(t, health.hybridPolicy.routingBanSnapshot(), "old recovery cannot recreate a cleared ban")
-	require.Equal(t, uint64(0), health.sqlComparisonLatest[target].routingGeneration, "raw comparisons retain the original period")
+	require.True(t, health.sqlComparisonLatest[target].ScheduledAt.Before(health.routingModeChangedAt), "raw comparisons retain the old poll")
 	probe.mu.Lock()
 	probe.responses[a] = fakeSQLHealthProbeResponse{inRecovery: true}
 	probe.mu.Unlock()
 	w.RefreshSQL()
 	require.True(t, health.IsHealthy(b), "fresh split-era checks can take ownership after re-enable")
-	require.Equal(t, uint64(2), health.sqlRoutingLatest[target].routingGeneration)
+	require.False(t, health.sqlRoutingLatest[target].ScheduledAt.Before(health.routingModeChangedAt))
 
 	// Start a genuinely split poll in the new period. Both halves, including
-	// their eventual raw comparison, must keep the newly captured generation.
+	// their eventual raw comparison, must keep the same scheduled time.
 	probe.mu.Lock()
 	probe.responses[a] = fakeSQLHealthProbeResponse{err: shutdown}
 	probe.mu.Unlock()
@@ -797,8 +907,8 @@ func TestDynamicRoutingRejectsRecoveryFromPreviousMode(t *testing.T) {
 	w.RefreshSQL()
 	require.True(t, health.IsHealthy(c))
 	require.False(t, health.IsHealthy(b))
-	require.Equal(t, uint64(2), health.sqlRoutingLatest[target].routingGeneration)
-	require.Equal(t, uint64(2), health.sqlComparisonLatest[target].routingGeneration)
+	require.False(t, health.sqlRoutingLatest[target].ScheduledAt.Before(health.routingModeChangedAt))
+	require.Equal(t, health.sqlRoutingLatest[target].ScheduledAt, health.sqlComparisonLatest[target].ScheduledAt)
 }
 
 func TestDynamicRoutingClearsHistoryBansAndQueuedTiming(t *testing.T) {
@@ -824,7 +934,7 @@ func TestDynamicRoutingClearsHistoryBansAndQueuedTiming(t *testing.T) {
 	}
 	w.sqlHooks.LeaderRoutingCompared = func(LeaderRoutingComparison, []string) { comparisons++ }
 	flag.Store(false)
-	w.syncSQLRoutingMode(s)
+	w.refreshRoutingFlag(s, false)
 	assert.True(t, s.IsHealthy("A"), "disable restores raw Patroni even when A was banned")
 	assert.Empty(t, p.awaitingPatroniLeader)
 	assert.Empty(t, p.supersededPatroniLeader)
@@ -840,13 +950,13 @@ func TestDynamicRoutingClearsHistoryBansAndQueuedTiming(t *testing.T) {
 		ObservedAt: time.Now(), Results: []SQLHealthCheckResult{{IP: "A", Err: &pgconn.PgError{Code: "57P02"}}},
 	})
 	flag.Store(true)
-	w.syncSQLRoutingMode(s)
+	w.refreshRoutingFlag(s, false)
 	assert.Empty(t, p.routingBannedIPs)
 	assert.True(t, s.IsHealthy("A"))
 	require.Len(t, changes, 2)
 	w.reportHybridDecision(s, hybridRoutingDecision{routingComparison: &LeaderRoutingComparison{HasDowntimeComparison: true}}, false)
 	assert.Zero(t, comparisons, "a queued comparison from an old period cannot emit after re-enable")
-	w.reportHybridDecision(s, hybridRoutingDecision{routingGeneration: s.routingGeneration, routingComparison: &LeaderRoutingComparison{}}, false)
+	w.reportHybridDecision(s, hybridRoutingDecision{timingModeChangedAt: s.routingModeChangedAt, routingComparison: &LeaderRoutingComparison{}}, false)
 	assert.Equal(t, 1, comparisons)
 }
 

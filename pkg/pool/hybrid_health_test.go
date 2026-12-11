@@ -790,7 +790,7 @@ func TestHybridHealthRoutingFlagToggleDropsLeadershipState(t *testing.T) {
 				require.Equal(t, current, decision.health)
 			}
 			policy.setRoutingEnabled(true)
-			assert.True(t, policy.patroniLeaderChangedAt.IsZero())
+			assert.Equal(t, started.Add(5*time.Second), policy.patroniLeaderChangedAt)
 			// No previous-mode recovery barrier may reject the first new-mode SQL result.
 			initial := policy.observeSQL(candidates, SQLHealthCheckOutcome{PrimaryIPs: []string{"A"}}, started.Add(5500*time.Millisecond))
 			require.True(t, initial.publish)
