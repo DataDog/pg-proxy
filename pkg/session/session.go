@@ -162,6 +162,7 @@ type Session struct {
 	passthroughUser              bool
 	priority                     Priority
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
+	extendedCopyIn               bool // whether an Execute on the current link started COPY FROM STDIN that the client has not ended
 	pStmtState                   prepared.PreparedStatementState
 	AutoPreparedStmtsEnabled     bool
 	autoPreparedStmtsEnabledFunc func() bool
@@ -649,6 +650,7 @@ func (s *Session) setLink(backendLink link.Link, tap *mirror.Tap) {
 	s.abortHandle.Store(link.AbortHandleFor(backendLink))
 	s.link = newCheckout(backendLink, tap)
 	s.unnamedStmtOnLink = false
+	s.extendedCopyIn = false
 	if backendLink == nil && s.hooks.RoutedLinkChanged != nil {
 		s.hooks.RoutedLinkChanged(nil)
 	}
@@ -1101,6 +1103,15 @@ func (s *Session) handleClientMessage(msg pgproto3.FrontendMessage) error {
 	action, err := s.DecideClientMessageAction(msg)
 	if err != nil {
 		return fmt.Errorf("error processing client message: %w", err)
+	}
+	if s.extendedCopyIn {
+		switch msg.(type) {
+		case *pgproto3.CopyData, *pgproto3.Sync, *pgproto3.Flush:
+		default:
+			// CopyDone or CopyFail ends the copy. Postgres also ends it with an
+			// error on any other message.
+			s.extendedCopyIn = false
+		}
 	}
 	// The no-link recovery Sync is handled before the decision engine's normal
 	// observation callback. Expose that accepted boundary while continuing to
@@ -1648,6 +1659,16 @@ func (s *Session) flushPostgres() (bool, error) {
 		}
 		if action.ResolveReplyExpectation {
 			s.link.ResolveNextExpectation()
+		}
+		if action.StartExtendedCopyIn {
+			// Postgres ignores the Syncs pipelined after the Execute, so they get no
+			// ReadyForQuery. Any other pipelined message ends the copy with an error,
+			// which its expectation receives; otherwise the client's CopyDone or
+			// CopyFail ends it.
+			for s.link.NextExpectation() == query.SyncReply {
+				s.link.ResolveNextExpectation()
+			}
+			s.extendedCopyIn = s.link.NextExpectation() == query.NoReply
 		}
 		if action.DiscardUntilSync {
 			s.link.DiscardUntilSync()

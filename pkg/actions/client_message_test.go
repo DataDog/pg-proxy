@@ -123,6 +123,7 @@ type ClientMessageActionTest struct {
 	deallocatePreparedStmt        prepared.PreparedStatement
 	dynamicRoutingEnabled         bool
 	autoCachedEnabled             bool
+	extendedCopyIn                bool
 }
 
 func TestClientMessageActions(t *testing.T) {
@@ -272,6 +273,38 @@ func TestClientMessageActions(t *testing.T) {
 			wantExp:      query.NoReply,
 		},
 		{
+			name:           "extended copy sync",
+			msg:            &pgproto3.Sync{},
+			proxyMsgToPg:   &pgproto3.Sync{},
+			extendedCopyIn: true,
+		},
+		{
+			name:           "extended copy data",
+			msg:            &pgproto3.CopyData{},
+			proxyMsgToPg:   &pgproto3.CopyData{},
+			extendedCopyIn: true,
+		},
+		{
+			name:           "extended copy done",
+			msg:            &pgproto3.CopyDone{},
+			proxyMsgToPg:   &pgproto3.CopyDone{},
+			extendedCopyIn: true,
+			wantFlush:      true,
+			afterFlushAction: &ClientMessageAction{
+				ProxyMsgToPg:        &pgproto3.Flush{},
+				AddReplyExpectation: query.ExecuteReply,
+				FlushPostgres:       true,
+			},
+		},
+		{
+			name:           "extended copy fail",
+			msg:            &pgproto3.CopyFail{},
+			proxyMsgToPg:   &pgproto3.CopyFail{},
+			extendedCopyIn: true,
+			wantExp:        query.ExecuteReply,
+			wantFlush:      true,
+		},
+		{
 			name:            "unexpected FunctionCall",
 			msg:             &pgproto3.FunctionCall{},
 			wantErrContains: "received unsupported message from client",
@@ -309,6 +342,7 @@ func TestClientMessageActions(t *testing.T) {
 			DynamicRoutingEnabled:    test.dynamicRoutingEnabled,
 			AutoPreparedStmtsEnabled: test.autoCachedEnabled,
 			PreparedStatements:       pStmtState,
+			ExtendedCopyIn:           test.extendedCopyIn,
 		}
 
 		action, err := DecideClientMessageAction(test.msg, state, Hooks{})

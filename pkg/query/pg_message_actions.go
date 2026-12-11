@@ -65,6 +65,10 @@ type PgMessageAction struct {
 	ReleaseLinkIfIdle bool
 	// Add a new prepared statement to the list of successfully parsed named prepared statements.
 	AddNewPreparedStatement bool
+	// If StartExtendedCopyIn is true, an Execute started COPY FROM STDIN. Postgres
+	// ignores Sync and Flush until the client ends the copy with CopyDone or
+	// CopyFail, so the expectations queued behind the Execute get no reply.
+	StartExtendedCopyIn bool
 }
 
 // DecidePgMessageAction returns the set of actions to take to handle a message received
@@ -204,15 +208,15 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 		}
 
 	case *pgproto3.CopyData:
-		if expectation == QueryReply {
-			// don't clear expectation, this CopyData is part of a larger QueryReply
+		if expectation == QueryReply || expectation == ExecuteReply {
+			// don't clear expectation, this CopyData is part of a larger QueryReply or ExecuteReply
 		} else {
 			return PgMessageAction{}, fmt.Errorf("expected a %s, but received %#v", expectation, m)
 		}
 
 	case *pgproto3.CopyDone:
-		if expectation == QueryReply {
-			// don't clear expectation, this CopyDone is part of a larger QueryReply
+		if expectation == QueryReply || expectation == ExecuteReply {
+			// don't clear expectation, this CopyDone is part of a larger QueryReply or ExecuteReply
 		} else {
 			return PgMessageAction{}, fmt.Errorf("expected a %s, but received %#v", expectation, m)
 		}
@@ -220,13 +224,17 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 	case *pgproto3.CopyInResponse:
 		if expectation == QueryReply {
 			action.ResolveReplyExpectation = true // must flush Query, so need to resolve expectation
+		} else if expectation == ExecuteReply {
+			// The client must send the copy data before Postgres replies again.
+			action.ResolveReplyExpectation = true
+			action.StartExtendedCopyIn = true
 		} else {
 			return PgMessageAction{}, fmt.Errorf("expected a %s, but received %#v", expectation, m)
 		}
 
 	case *pgproto3.CopyOutResponse:
-		if expectation == QueryReply {
-			// don't clear expectation, this CopyOutResponse is part of a larger QueryReply
+		if expectation == QueryReply || expectation == ExecuteReply {
+			// don't clear expectation, this CopyOutResponse is part of a larger QueryReply or ExecuteReply
 		} else {
 			return PgMessageAction{}, fmt.Errorf("expected a %s, but received %#v", expectation, m)
 		}
