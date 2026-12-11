@@ -18,8 +18,6 @@ import (
 const (
 	copyInUnderExecute = "TODO: proxy rejects CopyInResponse while it expects ExecuteReply " +
 		"and closes the client connection without an ErrorResponse (#12 reported 08006)"
-	copyFailNotFlushed = "TODO: proxy does not flush CopyFail to PostgreSQL, " +
-		"so the client waits for the ErrorResponse until its read deadline"
 )
 
 // TestCopy verifies COPY FROM STDIN and COPY TO STDOUT in the simple and
@@ -107,7 +105,6 @@ func TestCopy(t *testing.T) {
 		// turns a missing reply into a failure rather than a long wait.
 		name:        "simple CopyFail",
 		setup:       setup,
-		proxySkip:   copyFailNotFlushed,
 		stepTimeout: 2 * time.Second,
 		steps: []step{
 			copyIn(&pgproto3.Query{String: copyFrom}),

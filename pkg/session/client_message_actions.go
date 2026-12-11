@@ -71,6 +71,7 @@ func (s *Session) actionState() actions.State {
 		DynamicRoutingEnabled:    s.dynamicRoutingEnabled,
 		AutoPreparedStmtsEnabled: s.autoPreparedStatementsEnabled(),
 		PreparedStatements:       s.pStmtState,
+		CopyIn:                   s.copyIn,
 	}
 }
 
