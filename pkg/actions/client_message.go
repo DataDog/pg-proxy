@@ -67,6 +67,34 @@ type ClientMessageAction struct {
 	// This is only valid for replacing auto-cached unnamed prepared statements, as named prepared statements must be deallocated
 	// before the name can be reused.
 	UpdateAutoCachedUnnamedPreparedStmt prepared.PreparedStatement
+	// If ReplacePostgresError is not nil, ProxyMsgToPg is a message that makes Postgres fail with a
+	// syntax error (see NewPostgresErrorAction), and the Session forwards ReplacePostgresError to the
+	// client in place of that error. Any other error Postgres returns for it is forwarded unchanged.
+	ReplacePostgresError *pgproto3.ErrorResponse
+}
+
+// Postgres fails a Parse of failingQuery with a syntax error, so a Parse of it
+// never creates a statement, whatever its name. The name is not empty, so the
+// Parse does not drop the client's unnamed statement either.
+const (
+	failingStmtName = "pg_proxy_local_error"
+	failingQuery    = "pg_proxy_local_error"
+)
+
+// NewPostgresErrorAction returns a ClientMessageAction that reports a client error the proxy
+// detected through Postgres instead of answering it locally. A link is held, so a transaction
+// or a pipeline may be in progress: Postgres must see an error too, so that it skips the rest
+// of the pipeline and aborts the transaction, as it would for the client's message. The action
+// sends Postgres a Parse that fails, and the Session forwards response in place of its error.
+// If an earlier message in the pipeline already failed, Postgres skips the Parse, and the client
+// gets no error for its message, as from Postgres.
+func NewPostgresErrorAction(response *pgproto3.ErrorResponse) ClientMessageAction {
+	return ClientMessageAction{
+		ProxyMsgToPg:         &pgproto3.Parse{Name: failingStmtName, Query: failingQuery},
+		AddReplyExpectation:  query.ProxyErrorReply,
+		FlushPostgres:        true,
+		ReplacePostgresError: response,
+	}
 }
 
 // SessionMarks returns what proxying the action's message may do to session state:
@@ -191,7 +219,11 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		// It is valid to reuse unnamed prepared statements, so we don't have to check if it's auto-cached.
 		if proxyPreparedStmt.IsClientNamedPreparedStmt() && state.PreparedStatements.FindKnownNamedStmtFromClientName(clientName) != nil {
 			response := BuildPreparedStatementAlreadyExistsErrorResponse(clientName)
-			return newObservedFlushErrorAction(response, nil, hooks), nil
+			action := newObservedFlushErrorAction(response, nil, hooks)
+			if state.HasLink {
+				action = NewPostgresErrorAction(response)
+			}
+			return action, nil
 		}
 		// Check if the session already has the named prepared statement queued to be prepared based on the proxy name.
 		// From the client perspective, it is valid to prepared two prepared statements with different names but the same query/param oids.

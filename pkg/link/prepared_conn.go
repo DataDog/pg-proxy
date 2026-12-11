@@ -22,6 +22,7 @@ const (
 	// the reset, so it may hold another checkout's unnamed statement, until the
 	// next link takes it over.
 	customDataResetSkippedKey = "resetSkipped"
+	customDataStmtRefsKey     = "stmtRefs" // a *stmtRefs
 
 	connPreparedStmtDeallocatedCount = "pg_proxy.sessions.connections.prepared_stmt.deallocated.count"
 	connPreparedStmtCreatedCount     = "pg_proxy.sessions.connections.prepared_stmt.created.count"
@@ -44,6 +45,57 @@ type ConnPreparedStmt struct {
 	Name         string
 	UsageCount   int
 	TimeLastUsed time.Time
+	// stale is set when Postgres refused to plan the statement because its result
+	// type changed (SQLSTATE 0A000, "cached plan must not change result type").
+	// Postgres keeps such a statement and fails every later Bind of it, so the
+	// proxy must not reuse it: the next Parse of the same SQL on this connection
+	// closes it and creates it again.
+	stale bool
+}
+
+// stmtRefs lists, oldest first, the statement each Bind and Describe awaiting
+// its reply on a connection uses: its proxy name, or "" for the unnamed
+// statement or a portal. An ErrorResponse answers the oldest, so the link can
+// tell which statement Postgres refused. It lives in the connection's data, not
+// in the short-lived SessionLink, so checkouts reuse its slice. A nil *stmtRefs,
+// as in a SessionLink built without New, tracks nothing.
+type stmtRefs struct {
+	names []string
+	head  int // names[:head] have had their reply
+}
+
+func (r *stmtRefs) reset() {
+	if r == nil {
+		return
+	}
+	r.names = r.names[:0]
+	r.head = 0
+}
+
+func (r *stmtRefs) push(name string) {
+	if r != nil {
+		r.names = append(r.names, name)
+	}
+}
+
+// oldest returns the statement of the oldest Bind or Describe still awaiting
+// its reply, or "" when there is none.
+func (r *stmtRefs) oldest() string {
+	if r == nil || r.head == len(r.names) {
+		return ""
+	}
+	return r.names[r.head]
+}
+
+// drop forgets the n oldest entries.
+func (r *stmtRefs) drop(n int) {
+	if r == nil {
+		return
+	}
+	r.head = min(r.head+n, len(r.names))
+	if r.head == len(r.names) {
+		r.reset()
+	}
 }
 
 // Adds metadata to a connection, if it does not already exist.
@@ -55,6 +107,9 @@ func setUpConnMetaData(conn *pgxpool.Conn) {
 	}
 	if _, ok := customData[customDataStatsKey]; !ok {
 		customData[customDataStatsKey] = &connStats{}
+	}
+	if _, ok := customData[customDataStmtRefsKey]; !ok {
+		customData[customDataStmtRefsKey] = &stmtRefs{}
 	}
 }
 

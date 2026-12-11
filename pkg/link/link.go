@@ -98,8 +98,12 @@ func New(conn *pgxpool.Conn, opts Options) (Link, error) {
 	if foreignUnnamed {
 		delete(customData, customDataResetSkippedKey)
 	}
+	// A new checkout starts with no reply pending.
+	refs, _ := customData[customDataStmtRefsKey].(*stmtRefs)
+	refs.reset()
 
 	sl := &SessionLink{
+		refs:                       refs,
 		conn:                       conn,
 		pgConn:                     conn.Conn().PgConn().Frontend(),
 		txStatus:                   query.Idle,
@@ -132,6 +136,7 @@ func NewFrontendLink(fe *pgproto3.Frontend) *SessionLink {
 	sl := &SessionLink{
 		conn:                nil,
 		pgConn:              fe,
+		refs:                &stmtRefs{},
 		txStatus:            query.Idle,
 		replyExpectations:   []query.ReplyExpectation{},
 		discardingUntilSync: false,
