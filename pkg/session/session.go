@@ -1297,6 +1297,11 @@ func (s *Session) handleCheckExistingPreparedStmt(action ClientMessageAction) er
 		}
 		return nil
 	}
+	// A Bind or Describe of another client name may already have queued
+	// the same backend Parse on this link.
+	if s.pStmtState.FindPendingNamedStmtFromProxyName(preparedStatement.GetProxyName()) != nil {
+		return nil
+	}
 	s.link.Send(&pgproto3.Parse{Name: preparedStatement.GetProxyName(), Query: preparedStatement.GetSQLQuery(), ParameterOIDs: preparedStatement.GetParamOIDs()}, query.ParseReply)
 	s.pStmtState.EnqueuePendingStmt(preparedStatement, true)
 	return nil

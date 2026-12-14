@@ -64,6 +64,19 @@ func TestPipelinedParseAliases(t *testing.T) {
 					&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}, cycleReadyForQuery(),
 				))))
 			}
+			// On a fresh connection, both aliases must share one pending Parse.
+			h = newCycleHarness(t, false)
+			c.h = h
+			c.session.RemapBackend(h.backend)
+			require.NoError(t, c.run(h.script(t, []pgproto3.FrontendMessage{
+				&pgproto3.Describe{ObjectType: 'S', Name: "first"},
+				&pgproto3.Bind{PreparedStatement: "second", Parameters: [][]byte{[]byte("7")}},
+				&pgproto3.Sync{},
+			}, []pgproto3.BackendMessage{
+				&pgproto3.ParseComplete{}, &pgproto3.ParameterDescription{ParameterOIDs: []uint32{23}},
+				&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("n"), DataTypeOID: 23}}},
+				&pgproto3.BindComplete{}, cycleReadyForQuery(),
+			})))
 			require.NoError(t, c.run(h.script(t, []pgproto3.FrontendMessage{
 				&pgproto3.Close{ObjectType: 'S', Name: "second"}, &pgproto3.Sync{},
 			}, []pgproto3.BackendMessage{cycleReadyForQuery()})))
