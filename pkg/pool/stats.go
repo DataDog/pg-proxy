@@ -36,7 +36,7 @@ func ExportPoolStatsWithPeak(stats *pgxpool.Stat, tags []string, isDirectPool bo
 }
 
 func exportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, maxConns int32, tracker *peak.Tracker) {
-	tags = append(tags, fmt.Sprintf("direct_pool:%t", isDirectPool))
+	tags = append(tags[:len(tags):len(tags)], fmt.Sprintf("direct_pool:%t", isDirectPool))
 	metrics := pgproxy.Metrics()
 
 	_ = metrics.Gauge("pg_proxy.connections.pool_total", float64(stats.TotalConns()), tags, 1)
