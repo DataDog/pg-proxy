@@ -33,8 +33,8 @@ type ReplicaPoolConfig struct {
 	ResizableVirtualLimit int32
 	PhysicalMaxConns      int32
 	// PeakTracker is an optional shared tracker spanning base-pool swaps.
-	// When nil, NewReplicaPool falls back to the tracker installed on the
-	// initial base pool, if any.
+	// When nil, ReplicaPool uses the tracker installed on each active base
+	// pool (refreshing across Swap), if any.
 	PeakTracker          *peak.Tracker
 	Context              context.Context
 	NewBasePool          func() (ConnectionPool, error)
