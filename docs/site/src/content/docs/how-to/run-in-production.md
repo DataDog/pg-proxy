@@ -15,7 +15,7 @@ If you need features the binary does not configure, such as discovered replicas 
 
 On Linux, download a release binary. On other systems, or to run an unreleased commit, build from source.
 
-**Download a release.** Releases after v0.1.0 attach a statically linked binary for Linux on x86-64 (`amd64`) and arm64, so it needs no particular glibc version. Each release has a `SHA256SUMS` file and a build provenance attestation. Set `VERSION` to the release without its leading `v`, and `ARCH` to your architecture:
+**Download a release.** Releases after v0.1.0 attach a statically linked binary for Linux on x86-64 (`amd64`) and arm64, so it needs no particular glibc version. Each release has a `SHA256SUMS` file and a build provenance attestation. Checking the attestation needs the [GitHub CLI](https://cli.github.com/) 2.102.0 or newer, because older versions do not require an exact match for the workflow and tag. Set `VERSION` to the release without its leading `v`, and `ARCH` to your architecture:
 
 ```sh
 VERSION=X.Y.Z ARCH=amd64
@@ -29,7 +29,7 @@ curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS" &&
   mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
 ```
 
-The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `gh attestation verify` uses the [GitHub CLI](https://cli.github.com/) to check that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
+The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `gh attestation verify` checks that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
 
 **Build from source.** Use Go 1.26 or newer with CGO enabled, at a release tag or a known `main` commit:
 
