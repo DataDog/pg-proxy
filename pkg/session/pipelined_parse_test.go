@@ -125,3 +125,46 @@ func TestPipelinedParseAliasAfterError(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelinedParseAliasAfterBusyRemap(t *testing.T) {
+	h := newCycleHarness(t, false)
+	replacement := newCycleHarness(t, false)
+	var c *cycleClient
+	c = h.newClient(func(cfg *Config) {
+		cfg.EnableTraceParameters = true
+		cfg.Hooks.FrontendMessage = func(msg pgproto3.FrontendMessage) {
+			if d, ok := msg.(*pgproto3.Describe); ok && d.Name == "second" {
+				// Abort at Sync, before the internal Parse and Describe get replies.
+				c.session.RemapBackend(replacement.backend)
+			}
+		}
+	})
+	defer c.session.Close(nil)
+	require.NoError(t, c.run(h.script(t, []pgproto3.FrontendMessage{
+		&pgproto3.Parse{Name: "first", Query: "SELECT 1"}, &pgproto3.Sync{},
+	}, []pgproto3.BackendMessage{&pgproto3.ParseComplete{}, cycleReadyForQuery()})))
+	require.NoError(t, c.run(h.script(t, []pgproto3.FrontendMessage{
+		&pgproto3.Parse{Name: "second", Query: "SELECT 1"}, &pgproto3.Sync{},
+	}, []pgproto3.BackendMessage{cycleReadyForQuery()})))
+
+	c.h = newCycleHarness(t, false)
+	c.session.RemapBackend(c.h.backend)
+	require.NoError(t, c.run(cycleScript{frontend: encodeMessages[pgproto3.FrontendMessage](t,
+		&pgproto3.Describe{ObjectType: 'S', Name: "second"}, &pgproto3.Sync{},
+	)}))
+
+	// The replacement needs a Parse for first. Its ParameterDescription
+	// for the next statement must not be attributed to second.
+	c.h = replacement
+	require.NoError(t, c.run(replacement.script(t, []pgproto3.FrontendMessage{
+		&pgproto3.Bind{PreparedStatement: "first"},
+		&pgproto3.Parse{Query: "SELECT $1::int"},
+		&pgproto3.Describe{ObjectType: 'S'}, &pgproto3.Sync{},
+	}, []pgproto3.BackendMessage{
+		&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, &pgproto3.ParseComplete{},
+		&pgproto3.ParameterDescription{ParameterOIDs: []uint32{23}},
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{{Name: []byte("int4"), DataTypeOID: 23}}},
+		cycleReadyForQuery(),
+	})))
+	require.Equal(t, []uint32{23}, c.session.paramTypes.unnamed)
+}
