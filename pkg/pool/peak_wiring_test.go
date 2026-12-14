@@ -70,7 +70,14 @@ func TestExportPoolStatsWithPeak(t *testing.T) {
 	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
 	p := newTestPGXPoolWithTracker(t, nil)
 
-	ExportPoolStatsWithPeak(p.Stat(), []string{"database:test", "ip:10.0.0.1"}, true, 12, peak.New())
+	baseTags := make([]string, 2, 4)
+	baseTags[0] = "database:test"
+	baseTags[1] = "ip:10.0.0.1"
+	backing := baseTags[:3]
+	backing[2] = "sentinel:keep"
+
+	ExportPoolStatsWithPeak(p.Stat(), baseTags, true, 12, peak.New())
+	assert.Equal(t, "sentinel:keep", backing[2], "ExportPoolStatsWithPeak must not overwrite caller slice spare capacity")
 	assert.Equal(t, []float64{12}, metrics.values("datadog.pg_proxy.connections.pool_max"))
 	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_peak"))
 	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
@@ -138,6 +145,21 @@ type directTestInstance struct{ *Instance }
 
 func (directTestInstance) HealthCheck() {}
 
+type fallbackTrackerInstance struct {
+	pool    *pgxpool.Pool
+	tracker *peak.Tracker
+}
+
+func (f *fallbackTrackerInstance) AcquireConnection(ctx context.Context) (*pgxpool.Conn, error) {
+	return f.pool.Acquire(ctx)
+}
+func (*fallbackTrackerInstance) HealthCheck()                 {}
+func (*fallbackTrackerInstance) IsHealthy() bool              { return true }
+func (*fallbackTrackerInstance) Close()                       {}
+func (f *fallbackTrackerInstance) Stat() *pgxpool.Stat        { return f.pool.Stat() }
+func (*fallbackTrackerInstance) Reset()                       {}
+func (f *fallbackTrackerInstance) PeakTracker() *peak.Tracker { return f.tracker }
+
 func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
 	state := NewDirectState()
 	expected := peak.New()
@@ -159,8 +181,11 @@ func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
 	require.True(t, untracked.EnsurePool(context.Background()))
 	t.Cleanup(untracked.Close)
 
+	fallbackTracker := peak.New()
+	fallbackPool := newTestPGXPoolWithTracker(t, fallbackTracker)
 	state.Store("10.0.0.1", directTestInstance{tracked})
 	state.Store("10.0.0.2", directTestInstance{untracked})
+	state.Store("10.0.0.3", &fallbackTrackerInstance{pool: fallbackPool, tracker: fallbackTracker})
 
 	got := make(map[string]*peak.Tracker)
 	rt := NewDirectRuntime(DirectRuntimeConfig{
@@ -174,9 +199,10 @@ func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
 		},
 	})
 	rt.ExportDirectPoolStats()
-	assert.Len(t, got, 2)
+	assert.Len(t, got, 3)
 	assert.Same(t, expected, got["10.0.0.1"])
 	assert.Nil(t, got["10.0.0.2"])
+	assert.Same(t, fallbackTracker, got["10.0.0.3"])
 }
 
 func TestPGXPoolCachesAndExportsPeakTracker(t *testing.T) {
@@ -223,4 +249,38 @@ func TestReplicaPoolExportsPeakTrackerAcrossSwap(t *testing.T) {
 	require.Len(t, exported, 2)
 	assert.Same(t, tracker, exported[0])
 	assert.Same(t, tracker, exported[1])
+}
+
+func TestReplicaPoolRefreshesPerPoolTrackerAcrossSwapWhenPeakTrackerNil(t *testing.T) {
+	first := peak.New()
+	second := peak.New()
+	trackers := []*peak.Tracker{first, second}
+	idx := 0
+	var exported []*peak.Tracker
+	rp, err := NewReplicaPool(ReplicaPoolConfig{
+		Context:          context.Background(),
+		PhysicalMaxConns: 20,
+		NewBasePool: func() (ConnectionPool, error) {
+			tr := trackers[idx]
+			idx++
+			return newTestPGXPoolWithTracker(t, tr), nil
+		},
+		Hooks: ReplicaPoolHooks{
+			ExportStats: func(stats *pgxpool.Stat, tr *peak.Tracker) {
+				require.NotNil(t, stats)
+				exported = append(exported, tr)
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(rp.ClosePools)
+
+	assert.Same(t, first, rp.PeakTracker())
+	rp.ExportDirectPoolStats()
+	rp.Swap("test")
+	assert.Same(t, second, rp.PeakTracker())
+	rp.ExportDirectPoolStats()
+	require.Len(t, exported, 2)
+	assert.Same(t, first, exported[0])
+	assert.Same(t, second, exported[1])
 }
