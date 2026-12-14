@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/DataDog/pg-proxy/pkg/pool/peak"
 )
 
 // DirectAcquireRunner applies host-specific retry policy around one direct
@@ -23,7 +25,7 @@ type DirectAcquireRunner func(
 type DirectRuntimeHooks struct {
 	AcquireFinished func(error, int)
 	HealthyUpdated  func([]string)
-	ExportStats     func(string, *pgxpool.Stat)
+	ExportStats     func(string, *pgxpool.Stat, *peak.Tracker)
 }
 
 // DirectRuntimeConfig configures a multi-instance direct pool.
@@ -118,8 +120,20 @@ func (r *DirectRuntime) ExportDirectPoolStats() {
 		return
 	}
 	r.state.Range(func(address string, instance PostgresInstance) bool {
+		if snap, ok := instance.(interface {
+			statWithPeak() (*pgxpool.Stat, *peak.Tracker)
+		}); ok {
+			if stats, tracker := snap.statWithPeak(); stats != nil {
+				r.hooks.ExportStats(address, stats, tracker)
+			}
+			return true
+		}
 		if stats := instance.Stat(); stats != nil {
-			r.hooks.ExportStats(address, stats)
+			var tracker *peak.Tracker
+			if tracked, ok := instance.(interface{ PeakTracker() *peak.Tracker }); ok {
+				tracker = tracked.PeakTracker()
+			}
+			r.hooks.ExportStats(address, stats, tracker)
 		}
 		return true
 	})
