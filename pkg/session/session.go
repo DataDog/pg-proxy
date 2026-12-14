@@ -1116,9 +1116,7 @@ func (s *Session) handleStateRemapping() bool {
 	}
 	// The link is currently busy, so we have to forcefully kill it.
 	// This will close the underlying connection to PG as well so no
-	// need to explicitly abort the ongoing transaction. Pending Parses
-	// belong to this link, not to the replacement.
-	s.invalidatePendingStmts(false)
+	// need to explicitly abort the ongoing transaction.
 	s.releaseCurrentLink(false)
 
 	// We need to handle in-flight transactions
@@ -1129,10 +1127,6 @@ func (s *Session) handleStateRemapping() bool {
 	rollbackError := buildTransactionRollbackErrorResponse()
 	readyForQuery := buildReadyForQueryIdleMessage()
 	s.notifyBackendMessage(rollbackError)
-	if s.paramTypes != nil {
-		// No more ParameterDescriptions can arrive for the aborted checkout.
-		s.observeBackendMessage(readyForQuery)
-	}
 	s.notifyBackendMessage(readyForQuery)
 	s.clientWriteMu.Lock()
 	s.clientConn.Send(rollbackError)
@@ -1149,7 +1143,7 @@ func (s *Session) handleStateRemapping() bool {
 	}
 
 	// TODO: this abort does not drain an in-flight extended-query pipeline
-	// nor reset the root trace. After this
+	// nor reset checkout-scoped state (pending prepared statements, root trace). After this
 	// ReadyForQuery, a pipeline tail (Bind/Execute/Sync) can be admitted as a new
 	// checkout out of protocol order, and can be independently load-shed. This is a
 	// pre-existing gap, not introduced by the connection-checkout RIF change.
@@ -1348,7 +1342,8 @@ func (s *Session) startMirrorWorker(tags []string) {
 	}
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
 	// Confirmed-only is enough: this runs only while no link is held, and the release path
-	// invalidates pending stmts just before clearing the link, including on a backend remap.
+	// invalidates pending stmts just before clearing the link. The backend-remap abort does
+	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())
 	go s.mirrorWorker.Run()
 }
@@ -1535,11 +1530,6 @@ func (s *Session) handleCheckExistingPreparedStmt(action ClientMessageAction) er
 		if err != nil {
 			return fmt.Errorf("error recording existing prepared statement usage: %w", err)
 		}
-		return nil
-	}
-	// A Bind or Describe of another client name may already have queued
-	// the same backend Parse on this link.
-	if s.pStmtState.FindPendingNamedStmtFromProxyName(preparedStatement.GetProxyName()) != nil {
 		return nil
 	}
 	s.link.Send(&pgproto3.Parse{Name: preparedStatement.GetProxyName(), Query: preparedStatement.GetSQLQuery(), ParameterOIDs: preparedStatement.GetParamOIDs()}, query.ParseReply)
