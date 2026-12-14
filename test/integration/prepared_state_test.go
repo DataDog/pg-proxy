@@ -114,6 +114,51 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 				requireReplies(t, replies, append([]string{"ParseComplete"}, parsedAndSelected("one pipeline")...))
 			},
 		}, {
+			name: "three names for the same SQL in one pipeline",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 31"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 31"},
+					&pgproto3.Parse{Name: "third", Query: "SELECT 31"}, &pgproto3.Sync{}),
+				ready(bindExecute("first")...),
+				ready(bindExecute("second")...),
+				ready(bindExecute("third")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ParseComplete", "ReadyForQuery I"},
+					selected("31"), selected("31"), selected("31"),
+				)
+			},
+		}, {
+			name: "reuse the second name in the same pipeline",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 32"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 32"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 33"}, &pgproto3.Sync{}),
+				ready(bindExecute("second")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ErrorResponse 42P05", "ReadyForQuery I"},
+					selected("32"),
+				)
+			},
+		}, {
+			name: "Parse error after two names for the same SQL",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 34"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 34"},
+					&pgproto3.Parse{Name: "bad", Query: "SELEC 1"}, &pgproto3.Sync{}),
+				ready(bindExecute("first")...),
+				ready(bindExecute("second")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ErrorResponse 42601", "ReadyForQuery I"},
+					selected("34"), selected("34"),
+				)
+			},
+		}, {
 			name: "two names for the same SQL across syncs",
 			steps: []step{
 				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 'two segments' AS label"}, &pgproto3.Sync{}),
