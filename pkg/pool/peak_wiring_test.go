@@ -1,0 +1,226 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
+package pool
+
+import (
+	"context"
+	"sync"
+	"testing"
+
+	"github.com/DataDog/datadog-go/v5/statsd"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	pgproxy "github.com/DataDog/pg-proxy"
+	"github.com/DataDog/pg-proxy/pkg/pool/peak"
+)
+
+type recordingPeakMetrics struct {
+	statsd.NoOpClient
+	mu     sync.Mutex
+	gauges map[string][]float64
+	tags   map[string][]string
+}
+
+func (m *recordingPeakMetrics) Gauge(name string, value float64, tags []string, _ float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gauges[name] = append(m.gauges[name], value)
+	m.tags[name] = append([]string(nil), tags...)
+	return nil
+}
+
+func (m *recordingPeakMetrics) values(name string) []float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]float64(nil), m.gauges[name]...)
+}
+
+func (m *recordingPeakMetrics) lastTags(name string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.tags[name]...)
+}
+
+func newTestPGXPoolWithTracker(t *testing.T, tracker *peak.Tracker) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig("postgres://localhost/test")
+	require.NoError(t, err)
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+	cfg.MaxConns = 20
+	if tracker != nil {
+		cfg.ConnConfig.Tracer = tracker.Tracer(cfg.ConnConfig.Tracer)
+	}
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(p.Close)
+	return p
+}
+
+func TestExportPoolStatsWithPeak(t *testing.T) {
+	metrics := &recordingPeakMetrics{
+		gauges: make(map[string][]float64),
+		tags:   make(map[string][]string),
+	}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
+	p := newTestPGXPoolWithTracker(t, nil)
+
+	ExportPoolStatsWithPeak(p.Stat(), []string{"database:test", "ip:10.0.0.1"}, true, 12, peak.New())
+	assert.Equal(t, []float64{12}, metrics.values("datadog.pg_proxy.connections.pool_max"))
+	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_peak"))
+	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
+	assert.Equal(t, metrics.lastTags("datadog.pg_proxy.connections.pool_acquired"), metrics.lastTags("datadog.pg_proxy.connections.pool_acquired_peak"))
+	assert.Equal(t, metrics.lastTags("datadog.pg_proxy.connections.pool_acquired"), metrics.lastTags("datadog.pg_proxy.connections.pool_acquired_tracked"))
+
+	metricsNoTracker := &recordingPeakMetrics{
+		gauges: make(map[string][]float64),
+		tags:   make(map[string][]string),
+	}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metricsNoTracker}))
+	ExportPoolStatsWithPeak(p.Stat(), []string{"database:test"}, false, 0, nil)
+	assert.Equal(t, []float64{20}, metricsNoTracker.values("datadog.pg_proxy.connections.pool_max"))
+	assert.Empty(t, metricsNoTracker.values("datadog.pg_proxy.connections.pool_acquired_peak"))
+	assert.Empty(t, metricsNoTracker.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
+}
+
+func TestInstancePeakTrackerLifecycle(t *testing.T) {
+	for name, tracked := range map[string]bool{"tracked": true, "untracked": false} {
+		t.Run(name, func(t *testing.T) {
+			var expected *peak.Tracker
+			if tracked {
+				expected = peak.New()
+			}
+			inst := NewInstance(InstanceConfig{
+				Address: "10.0.0.1",
+				PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+					return newTestPGXPoolWithTracker(t, expected), nil
+				},
+			})
+			assert.Nil(t, inst.PeakTracker(), "nil before EnsurePool")
+			require.True(t, inst.EnsurePool(context.Background()))
+			assert.Same(t, expected, inst.PeakTracker())
+			inst.Close()
+			assert.Nil(t, inst.PeakTracker(), "nil after Close")
+		})
+	}
+}
+
+func TestInstanceCloseDuringPoolFactoryClearsTracker(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	tracker := peak.New()
+	inst := NewInstance(InstanceConfig{
+		Address: "10.0.0.1",
+		PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+			close(entered)
+			<-release
+			return newTestPGXPoolWithTracker(t, tracker), nil
+		},
+	})
+	done := make(chan bool, 1)
+	go func() {
+		done <- inst.EnsurePool(context.Background())
+	}()
+	<-entered
+	inst.Close()
+	close(release)
+
+	assert.False(t, <-done)
+	assert.Nil(t, inst.PeakTracker())
+}
+
+type directTestInstance struct{ *Instance }
+
+func (directTestInstance) HealthCheck() {}
+
+func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
+	state := NewDirectState()
+	expected := peak.New()
+	tracked := NewInstance(InstanceConfig{
+		Address: "10.0.0.1",
+		PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+			return newTestPGXPoolWithTracker(t, expected), nil
+		},
+	})
+	require.True(t, tracked.EnsurePool(context.Background()))
+	t.Cleanup(tracked.Close)
+
+	untracked := NewInstance(InstanceConfig{
+		Address: "10.0.0.2",
+		PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+			return newTestPGXPoolWithTracker(t, nil), nil
+		},
+	})
+	require.True(t, untracked.EnsurePool(context.Background()))
+	t.Cleanup(untracked.Close)
+
+	state.Store("10.0.0.1", directTestInstance{tracked})
+	state.Store("10.0.0.2", directTestInstance{untracked})
+
+	got := make(map[string]*peak.Tracker)
+	rt := NewDirectRuntime(DirectRuntimeConfig{
+		DatabaseHost: "pg.example",
+		State:        state,
+		Hooks: DirectRuntimeHooks{
+			ExportStats: func(addr string, stats *pgxpool.Stat, tracker *peak.Tracker) {
+				require.NotNil(t, stats)
+				got[addr] = tracker
+			},
+		},
+	})
+	rt.ExportDirectPoolStats()
+	assert.Len(t, got, 2)
+	assert.Same(t, expected, got["10.0.0.1"])
+	assert.Nil(t, got["10.0.0.2"])
+}
+
+func TestPGXPoolCachesAndExportsPeakTracker(t *testing.T) {
+	assert.Nil(t, NewPGXPool(&pgxpool.Pool{}, PGXHooks{}).PeakTracker())
+
+	tracker := peak.New()
+	p := NewPGXPool(newTestPGXPoolWithTracker(t, tracker), PGXHooks{})
+	assert.Same(t, tracker, p.PeakTracker())
+
+	metrics := &recordingPeakMetrics{
+		gauges: make(map[string][]float64),
+		tags:   make(map[string][]string),
+	}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
+	p.ExportStats([]string{"database:test"})
+	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_peak"))
+	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
+}
+
+func TestReplicaPoolExportsPeakTrackerAcrossSwap(t *testing.T) {
+	tracker := peak.New()
+	var exported []*peak.Tracker
+	rp, err := NewReplicaPool(ReplicaPoolConfig{
+		Context:          context.Background(),
+		PhysicalMaxConns: 20,
+		PeakTracker:      tracker,
+		NewBasePool: func() (ConnectionPool, error) {
+			return newTestPGXPoolWithTracker(t, tracker), nil
+		},
+		Hooks: ReplicaPoolHooks{
+			ExportStats: func(stats *pgxpool.Stat, tr *peak.Tracker) {
+				require.NotNil(t, stats)
+				exported = append(exported, tr)
+			},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(rp.ClosePools)
+
+	assert.Same(t, tracker, rp.PeakTracker())
+	rp.ExportDirectPoolStats()
+	rp.Swap("test")
+	rp.ExportDirectPoolStats()
+	require.Len(t, exported, 2)
+	assert.Same(t, tracker, exported[0])
+	assert.Same(t, tracker, exported[1])
+}

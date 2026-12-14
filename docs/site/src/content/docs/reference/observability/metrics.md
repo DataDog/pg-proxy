@@ -65,6 +65,8 @@ The body-size metric can omit trailing padding accepted by the decoder and does 
 | `pool_idle` | Idle connections. |
 | `pool_constructing` | Connections being created. |
 | `pool_max` | Maximum connections. |
+| `pool_acquired_peak` | Highest caller-held connection count over the trailing `peak.Window` (emitted when a `peak.Tracker` is attached). |
+| `pool_acquired_tracked` | Current caller-held connection count tracked by `peak.Tracker` (emitted when a `peak.Tracker` is attached). |
 
 When a metrics backend is configured, the `pg-proxy` binary exports these gauges and `sessions.waiting` every 2 seconds for each cluster's primary pool, tagged `database:<dbname>` and `database_cluster:<cluster>`. It stops at shutdown. Library embedders start the same collection with `backend.Runtime.StartStats`, which `Runtime.Close` stops. Supplying a metric client does not start collection by itself.
 
