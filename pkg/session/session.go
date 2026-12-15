@@ -1252,8 +1252,9 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 				return false, fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
 			}
 			s.notifyClientFlushSucceeded()
-			return false, nil
 		}
+		// A Parse discarded after an earlier error must not enter the pending queue.
+		return false, nil
 	}
 	s.pStmtState.EnqueuePendingStmt(preparedStatement, false)
 	if !preparedStatement.IsProxyNamedPreparedStmt() {

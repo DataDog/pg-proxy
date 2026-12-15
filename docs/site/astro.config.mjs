@@ -5,8 +5,11 @@
 
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import { satteri } from '@astrojs/markdown-satteri';
+import { markdownLinks, markdownLinksCheck } from './src/plugins/markdown-links.mjs';
 
 export default defineConfig({
+  markdown: { processor: satteri({ mdastPlugins: [markdownLinks] }) },
   redirects: {
     '/reference/local-command': '/reference/configuration/configuration-file/',
     '/reference/configuration/local-development': '/reference/configuration/configuration-file/',
@@ -20,7 +23,7 @@ export default defineConfig({
     '/reference/configuration/yaml': '/reference/configuration/configuration-file/',
     '/explanation/introduction': '/',
   },
-  integrations: [starlight({
+  integrations: [markdownLinksCheck(), starlight({
     title: 'PG Proxy',
     description: 'A PostgreSQL wire-protocol proxy with transaction-level connection pooling.',
     favicon: '/pg-proxy-favicon.png',
@@ -34,6 +37,7 @@ export default defineConfig({
         { slug: 'features' },
         { slug: 'reference/limitations' },
         { slug: 'explanation/pooler-comparison' },
+        { slug: 'explanation/benchmarks' },
       ] },
       { label: 'How-to guides', items: [
         { slug: 'how-to/local-development' },

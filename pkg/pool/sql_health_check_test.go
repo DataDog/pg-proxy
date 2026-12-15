@@ -371,7 +371,7 @@ func TestAggregateSQLHealthRolesUsesProbeOrder(t *testing.T) {
 					outcomes = append(outcomes, SQLHealthCheckOutcome{StartedAt: result.StartedAt, Results: []SQLHealthCheckResult{result}})
 				}
 				aggregation := aggregateSQLHealthCheckOutcomes(outcomes)
-				reason, _ := sqlHealthFallback(aggregation.Outcome)
+				reason, _, _ := sqlHealthFallback(aggregation.Outcome)
 				assert.Equal(t, tc.reason, reason)
 				assert.Len(t, aggregation.Outcome.Results, tc.kept)
 				roles, conflicting := aggregateSQLComparisonRoles(results)
@@ -458,7 +458,7 @@ func TestSQLHealthCheckerDoesNotRetryAdministrativeTermination(t *testing.T) {
 			assert.ErrorIs(t, outcome.Results[0].Err, shutdown)
 			assert.False(t, outcome.Results[0].HealthyPrimary())
 			bans := make(sqlRoutingBanlist)
-			bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
+			bans.update([]string{ip}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 			assert.Contains(t, bans, ip)
 		})
 	}

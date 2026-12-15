@@ -1,5 +1,6 @@
 Component,Origin,License,Copyright
 cloudflare/lua-aho-corasick,https://github.com/cloudflare/lua-aho-corasick,"[""BSD-3-Clause""]","[""Copyright (c) 2014 CloudFlare, Inc""]"
+glibc,https://sourceware.org/glibc/,"[""LGPL-2.1-or-later""]","[""Copyright (C) 1991-2024 Free Software Foundation, Inc.""]"
 dario.cat/mergo,https://pkg.go.dev/dario.cat/mergo@v1.0.2,"[""BSD-3-Clause""]","[""Copyright (c) 2012 The Go Authors. All rights reserved."", ""Copyright (c) 2013 Dario Castañé. All rights reserved."", ""Copyright 2009 The Go Authors. All rights reserved."", ""Copyright 2013 Dario Castañé. All rights reserved."", ""Copyright 2014 Dario Castañé. All rights reserved.""]"
 fmtlib/fmt,https://github.com/fmtlib/fmt,"[""MIT""]","[""Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors""]"
 github.com/Azure/go-ansiterm,https://pkg.go.dev/github.com/Azure/go-ansiterm@v0.0.0-20261006220739-8c912ac31dd4,"[""MIT""]","[""Copyright (c) 2015 Microsoft Corporation""]"

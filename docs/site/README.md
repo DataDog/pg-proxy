@@ -83,8 +83,11 @@ published pages. Remove the flag and add navigation links when it is ready.
    link to `src/content/docs/index.md`. For example, `how-to/set-pool-limits.md`
    has slug `how-to/set-pool-limits` and URL `/how-to/set-pool-limits/`.
 3. Use ordinary Markdown. Keep appearance in `src/styles/custom.css`. Link to
-   other pages with relative URLs (for example `../pooling/`) so the site works
-   at any path prefix, and to repository files with full GitHub URLs.
+   other pages by their Markdown file with a relative path (for example
+   `../pooling.md#limits`), so the link works both on GitHub and on the site.
+   The build rewrites these to relative site URLs, which keeps the site working
+   at any path prefix, and fails on site-style links such as `../pooling/`.
+   Link to repository files outside the site with full GitHub URLs.
 4. Preview the page, run `npm run build`, and check its links and navigation.
    Search is indexed during the production build, so check it with the production
    preview. Stop the dev server before using the same port for preview:

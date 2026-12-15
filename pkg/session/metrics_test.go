@@ -6,7 +6,11 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -129,6 +133,47 @@ func TestSessionTelemetryUsesConfiguredMetrics(t *testing.T) {
 	require.Equal(t, []metricCall{
 		{name: MetricMessageLatency, value: 150, tags: []string{"user:foo", "message:query"}},
 	}, metrics.distributions)
+}
+
+func TestRecordCloseErrorLogsClientAttributes(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		wantLevel   string
+		wantMessage string
+	}{
+		{
+			name:        "non-fatal",
+			err:         errors.New("tls: bad record MAC"),
+			wantLevel:   "WARN",
+			wantMessage: "Closing session with err: tls: bad record MAC. user: user, database: database, service_account: service",
+		},
+		{
+			name:        "fatal",
+			err:         errors.New("FATAL: terminating connection"),
+			wantLevel:   "ERROR",
+			wantMessage: "Closing session with err: FATAL: terminating connection. user: user, database: database, service_account: service",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{LogHandler: slog.NewJSONHandler(&logs, nil)}))
+
+			newMetricTestSession(nil).recordCloseError(tc.err)
+
+			var record map[string]any
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
+			delete(record, slog.TimeKey)
+			require.Equal(t, map[string]any{
+				slog.LevelKey:            tc.wantLevel,
+				slog.MessageKey:          tc.wantMessage,
+				"user":                   "user",
+				"database":               "database",
+				"client_service_account": "service",
+			}, record)
+		})
+	}
 }
 
 func TestSessionMetricTagCaches(t *testing.T) {

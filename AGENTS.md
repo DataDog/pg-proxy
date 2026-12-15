@@ -10,6 +10,40 @@ Copyright 2026-Present Datadog, Inc.
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes. Directories may
 add their own `AGENTS.md`; follow it in addition to this file.
 
+## Keep the Datadog docs page in sync
+
+The public Datadog documentation has a guide to setting up and configuring the
+`pg-proxy` binary. It summarizes this repository, so it goes stale when this
+repository changes. Its source is
+`hugo/content/en/database_monitoring/guide/pg_proxy.md` in the public
+[DataDog/documentation](https://github.com/DataDog/documentation) repository.
+
+The guide copies or links to these sources:
+
+| Guide section | Source in this repository |
+| --- | --- |
+| Requirements, supported PostgreSQL versions and clients | `go.mod`, `.github/workflows/`, `docs/site/src/content/docs/reference/requirements.md` |
+| Local setup | `docs/site/src/content/docs/how-to/local-development.md` |
+| Configuration keys, defaults, and validation | `cmd/pg-proxy/`, `docs/site/src/content/docs/reference/configuration/configuration-file.md` |
+| Client TLS and authentication | `docs/site/src/content/docs/reference/configuration/client-tls.md`, `client-authentication.md`, `pkg/scram/` |
+| Command-line flags, environment variables, signals, exit status | `cmd/pg-proxy/`, `docs/site/src/content/docs/reference/configuration/command-line.md` |
+| Run in production, pool sizing, health checks, restarts | `docs/site/src/content/docs/how-to/run-in-production.md`, `how-to/set-pool-limits.md` |
+| Metric names | `docs/site/src/content/docs/reference/observability/metrics.md` |
+| Linked files | `examples/password-auth.yaml`, `examples/password-auth.json`, `docs/site/src/content/docs/index.md`, `reference/configuration/library.md`, `reference/compatibility.md`, `reference/limitations.md` |
+
+When a change alters what one of these sources tells a user, such as a
+configuration key, a default, a flag, an environment variable, a metric name, a
+supported version, or startup or shutdown behavior, or when it moves or renames
+a linked file:
+
+1. Update the docs in this repository first. They are the source of truth.
+2. Read the guide's current source and find the sections the change affects.
+3. Tell the user which sections need an update, and add a `Datadog docs`
+   note to the pull request description that names them. Do not open a pull
+   request in DataDog/documentation unless the user asks.
+
+Internal refactors, tests, and changes that do not reach users need no note.
+
 ## This repository is public
 
 Treat everything you write here as published. That includes code, comments,
@@ -43,7 +77,9 @@ Use neutral substitutes:
   `SELECT id, name FROM users WHERE id = $1`, with made-up parameter values.
 - Scale: "a deployment with thousands of client connections", not a cluster name
   or a production figure.
-- Performance claims: numbers from benchmarks or tests in this repository.
+- Performance claims: numbers from benchmarks or tests in this repository, or
+  from runs that follow the method on the Benchmarks page
+  (`docs/site/src/content/docs/explanation/benchmarks.md`).
 
 Internal context, such as an incident, a ticket, or a production trace, may
 inform a change. Describe the behavior it revealed in general terms. Do not copy

@@ -138,6 +138,14 @@ func (s *HealthState) RefreshResolved(
 	return slices.Collect(maps.Keys(s.resolved))
 }
 
+func (s *HealthState) resetLookupAbsences(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, retained := s.resolved[ip]; retained {
+		s.lookupAbsences[ip] = 0
+	}
+}
+
 // RecordHealthAt records the latest health snapshot and independently orders healthy retention
 // candidates. A newer failed credential check must not prevent an older successful check from
 // advancing lastKnownHealthy, while a newer successful check still supersedes an older success.

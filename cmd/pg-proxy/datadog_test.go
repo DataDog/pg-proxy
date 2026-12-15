@@ -67,6 +67,7 @@ func TestDatadogPresetExportAndShutdown(t *testing.T) {
 		"DD_TRACE_STARTUP_LOGS":              "false", "DD_TRACE_DEBUG": "false",
 		"DD_REMOTE_CONFIGURATION_ENABLED": "false", "DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false",
 		"DD_APPSEC_ENABLED": "false", "DD_RUNTIME_METRICS_ENABLED": "false",
+		"DD_SPAN_SAMPLING_RULES": "", "DD_SPAN_SAMPLING_RULES_FILE": "",
 		// DD_TRACE_ENABLED explicitly overrides the SDK's normalized OTel setting.
 		"OTEL_TRACES_EXPORTER": " NONE ", "DD_TAGS": "",
 	} {
@@ -89,6 +90,7 @@ func TestDatadogPresetExportAndShutdown(t *testing.T) {
 	sql := "SELECT $1 /*traceparent='00-0000000000000000000000000000002a-000000000000000b-01'*/"
 	root, propagated := pgproxy.Tracing().StartRoot("Proxy forwarding", sql)
 	require.True(t, propagated)
+	require.Implements(t, (*pgproxy.OperationMetricsReporter)(nil), root)
 	child := root.StartChild("Handling messages")
 	child.Finish(nil)
 	// Bind parameters go on the root span, one tag per position.

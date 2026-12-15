@@ -97,6 +97,11 @@ passwords through environment variables and converts them for the library.
 
 ## Reading and validating files
 
+Both JSON and YAML reject duplicate fields, including keys in nested objects
+and maps. JSON key names are compared after unescaping, so `"name"` and
+`"\u006eame"` are duplicates. Previously, JSON accepted repeated keys and used
+the later value or merged objects; such files must now remove the duplicates.
+
 Reader errors include field paths and source locations when available. Unknown
 fields list the allowed names for that section. Readers collect independent
 field errors in one result. Decoder values are not included

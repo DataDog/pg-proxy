@@ -1,0 +1,140 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
+package pool
+
+import (
+	"maps"
+	"slices"
+	"time"
+)
+
+type sqlPollMode uint8
+
+const (
+	sqlCompletePoll sqlPollMode = iota
+	sqlRoutingPoll
+	sqlRecoveryPoll
+	sqlDiagnosticPoll
+)
+
+// routingBanSnapshot is used only to partition work; completion revalidates eligibility.
+func (p *hybridHealthPolicy) routingBanSnapshot() map[string]time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.routingEnabled {
+		return nil
+	}
+	return p.routingBannedIPs.bannedSnapshot()
+}
+
+func (p *hybridHealthPolicy) routingBanStateSnapshot() sqlRoutingBanlist {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.routingEnabled {
+		return nil
+	}
+	return maps.Clone(p.routingBannedIPs)
+}
+
+// observeSQLBanEvidence changes per-IP eligibility without selecting a replacement route.
+// The next routing poll must cover every IP that has become eligible again.
+func (p *hybridHealthPolicy) observeSQLBanEvidence(ips []string, fresh SQLHealthResultsSnapshot) hybridRoutingDecision {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	decision := hybridRoutingDecision{routingEnabled: p.routingEnabled, routingResult: p.publishedRoutingResult}
+	if decision.routingResult == "" {
+		decision.routingResult = SQLRoutingResultCachedFallback
+	}
+	decision.routingBanChanges = p.routingBannedIPs.update(ips, fresh)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
+	return decision
+}
+
+// Apply the recovery boundary to all incoming evidence so delayed results cannot
+// restore pre-recovery roles or re-ban an IP after a later successful probe.
+func (s *PoolHealth) filterOldSQLResultsLocked(outcome SQLHealthCheckOutcome) SQLHealthCheckOutcome {
+	var bans sqlRoutingBanlist
+	if policy, _ := s.routingPolicy(); policy != nil {
+		bans = policy.routingBanStateSnapshot()
+	}
+	outcome.Results = slices.DeleteFunc(slices.Clone(outcome.Results), func(result SQLHealthCheckResult) bool {
+		return bans[result.IP].rejects(result, outcome.StartedAt)
+	})
+	return outcome
+}
+
+// recordSQLPollEvidenceLocked keeps normal routing snapshots separate from recovery.
+// Recovery supplies no routing roles or timestamps.
+// sqlComparisonMu is held by the caller.
+func (s *PoolHealth) recordSQLPollEvidenceLocked(target *sqlHealthTarget, scheduledAt, observedAt time.Time, candidateIPs []string, outcome SQLHealthCheckOutcome, mode sqlPollMode, bannedIPs []string) *sqlHealthComparisonSnapshot {
+	retained := make(map[string]struct{})
+	for _, ip := range s.sqlHealthState.Snapshot().Resolved {
+		retained[ip] = struct{}{}
+	}
+	results := slices.DeleteFunc(slices.Clone(outcome.Results), func(result SQLHealthCheckResult) bool {
+		_, ok := retained[result.IP]
+		return !ok
+	})
+
+	if mode != sqlRecoveryPoll {
+		retainedCandidates := slices.DeleteFunc(slices.Clone(candidateIPs), func(ip string) bool {
+			_, exists := retained[ip]
+			return !exists
+		})
+		if s.sqlRoutingLatest == nil {
+			s.sqlRoutingLatest = make(map[*sqlHealthTarget]SQLHealthResultsSnapshot)
+		}
+		// Flag evaluation can let a tick probe after a later-scheduled tick.
+		if previous := s.sqlRoutingLatest[target]; previous.routingGeneration != outcome.routingGeneration || !outcome.StartedAt.Before(previous.StartedAt) {
+			s.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{
+				routingGeneration: outcome.routingGeneration,
+				StartedAt:         outcome.StartedAt, ScheduledAt: scheduledAt, ObservedAt: observedAt,
+				CandidateIPs: retainedCandidates,
+				BannedIPs:    slices.Clone(bannedIPs), Tags: slices.Clone(target.tags),
+				Results: results,
+			}
+		}
+	}
+	snapshot := buildSQLHealthComparisonSnapshot(retained, s.sqlRoutingLatest)
+	return &snapshot
+}
+
+// Captured bans and recovery boundaries prevent an unban from reviving old roles.
+// Only normal probes can provide post-recovery routing coverage.
+func (s SQLHealthResultsSnapshot) routingOutcome(retained []string, bans sqlRoutingBanlist) SQLHealthCheckOutcome {
+	outcome := SQLHealthCheckOutcome{StartedAt: s.StartedAt}
+	for _, result := range s.Results {
+		if !slices.Contains(retained, result.IP) || slices.Contains(s.BannedIPs, result.IP) {
+			continue
+		}
+		if result.StartedAt.IsZero() {
+			result.StartedAt = s.StartedAt
+		}
+		if unbannedAt := bans[result.IP].unbannedAt; !unbannedAt.IsZero() && !result.StartedAt.After(unbannedAt) {
+			continue
+		}
+		outcome.Results = append(outcome.Results, result)
+	}
+	return outcome
+}
+
+// recordSQLCompletePoll reports raw evidence from combined split polls.
+// Each split half applies its routing evidence independently.
+func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation uint64, scheduledAt, observedAt time.Time, ips []string, outcome SQLHealthCheckOutcome) bool {
+	s := target.poolHealth
+	s.sqlComparisonMu.Lock()
+	if !target.acceptsSQLRoundLocked(generation) || s.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt) {
+		s.sqlComparisonMu.Unlock()
+		return false
+	}
+	snapshot := s.recordSQLComparisonPollLocked(w.hooks.SQLPotentialCompared != nil, target, generation, scheduledAt, observedAt, ips, outcome)
+	s.sqlComparisonMu.Unlock()
+	w.reportSQLPatroniComparison(s, snapshot)
+	if snapshot != nil {
+		w.reportSQLPotential(s, snapshot.potentialComparisons)
+	}
+	return snapshot != nil
+}

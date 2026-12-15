@@ -7,7 +7,7 @@ title: "Client TLS"
 description: "Configure TLS between clients and PG Proxy, in the pg-proxy binary and the Go library."
 ---
 
-Both the [`pg-proxy` binary](../../../how-to/local-development/) and Go library support
+Both the [`pg-proxy` binary](../../how-to/local-development.md) and Go library support
 client TLS using PostgreSQL's `SSLRequest` negotiation. Backend TLS is configured
 separately through each database's `sslmode` and connection settings.
 
@@ -62,7 +62,7 @@ Client `sslmode=require` requests encryption without guaranteeing hostname
 verification; prefer `verify-full` when verifying the proxy's identity.
 
 `pg-proxy` defaults to loopback trust using the configured backend username.
-Opt-in [password/SCRAM authentication](../client-authentication/) allows non-loopback
+Opt-in [password/SCRAM authentication](client-authentication.md) allows non-loopback
 listeners with required TLS and explicit database grants. TLS encrypts connections
 and lets clients verify the proxy's identity. Client certificate authentication
 (mTLS) and JWT authentication are not supported by `pg-proxy`.

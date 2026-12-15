@@ -19,7 +19,7 @@ Include as much information as possible.
 
 To help us pinpoint the issue, please include:
 
-- **PG Proxy version:** the commit SHA you built from (`git rev-parse HEAD` in your checkout).
+- **PG Proxy version:** the output of `pg-proxy -version`, or the commit SHA you built from (`git rev-parse HEAD` in your checkout).
 - **PostgreSQL version** of the backend (`SELECT version();`).
 - **Machine:** operating system, architecture, and Go version (`go version`).
 - **Client:** the driver or tool and its version (for example pgx, psql, JDBC).
@@ -43,7 +43,7 @@ You need:
 - A C toolchain: CI builds with `CGO_ENABLED=1`.
 - Docker, for the integration tests. They start PostgreSQL in a container.
 
-The standard Go tooling is all you need. To build and run the proxy against your own PostgreSQL, follow [Local development](../local-development/).
+The standard Go tooling is all you need. To build and run the proxy against your own PostgreSQL, follow [Local development](local-development.md).
 
 ## Before you open a pull request
 
@@ -53,16 +53,16 @@ Run the same checks CI runs, from the repository root:
 gofmt -l .                     # must print nothing; fix with gofmt -w
 go mod tidy -diff              # must print nothing
 go build ./...
-go vet -tags=integration ./...
+go vet -tags=integration,regress ./...
 go test -count=1 ./...         # runs the performance budgets, which -race skips
 go test -race -count=1 ./...
 go test -tags=integration -race -count=1 ./...   # requires Docker
 go run github.com/apache/skywalking-eyes/cmd/license-eye@v0.9.0 header check
 ```
 
-If you changed the documentation site, follow [Contribute to the documentation](../documentation-contributing/) and run its static build, which checks links.
+If you changed the documentation site, follow [Contribute to the documentation](documentation-contributing.md) and run its static build, which checks links.
 
-The `test/integration` suite runs the `pg-proxy` binary as a black box against PostgreSQL. It covers transaction pooling, backend reuse, session-state isolation, transaction status, client disconnects, and process startup/shutdown. Assertions use query results, wire responses, connection state, and process exit status. After each wire-protocol case, a new client on the same backend connection checks that the case left no session state behind. The suite runs against PostgreSQL 14 by default; to choose another version, see [Requirements](../../reference/requirements/#postgresql).
+The `test/integration` suite runs the `pg-proxy` binary as a black box against PostgreSQL. It covers transaction pooling, backend reuse, session-state isolation, transaction status, client disconnects, and process startup/shutdown. Assertions use query results, wire responses, connection state, and process exit status. After each wire-protocol case, a new client on the same backend connection checks that the case left no session state behind. The suite runs against PostgreSQL 14 by default; to choose another version, see [Requirements](../reference/requirements.md#postgresql).
 
 Some cases record known proxy bugs. Each passes against PostgreSQL directly. Its proxy run, or the hygiene check after it, must fail, and is then reported as skipped with a `TODO:` reason that states how the proxy fails. Once it passes, the case fails, so the change that fixes a bug must also remove the case's `proxySkip` or `hygieneSkip`. To run these parts as ordinary tests and see how they fail, set `PG_PROXY_ITEST_RUN_KNOWN_BUGS=1`:
 
@@ -132,8 +132,9 @@ These unit tests fail when a change makes the proxy do more work per query:
 
 - `TestProtocolCycleAllocationBudgets` in `pkg/session` counts heap allocations per query cycle.
 - `TestProtocolCycleRoundTripBudgets` in `pkg/session` and `TestReleaseResetSQL` in `pkg/link` count writes to PostgreSQL and to the client, and reset queries.
+- `TestBackendStatementsPerClientStatement` in `cmd/pg-proxy`, an integration test, uses `pg_stat_statements` to check, against a real PostgreSQL server, the statements PostgreSQL runs for each client statement, including the reset queries. Its container preloads that extension; with `PG_PROXY_TEST_DATABASE_URL`, it skips itself unless the server preloads it and tracks utility statements.
 - `TestLargeBindAmplification` in `pkg/session` bounds the memory used to forward a 64 MiB parameter.
-- The `goleak` check in each package's `main_test.go` fails a package whose tests leave a goroutine running.
+- The `goleak` check in the `main_test.go` of `pkg/backend`, `pkg/link`, `pkg/listener`, `pkg/mirror`, `pkg/pool`, `pkg/pool/peak`, and `pkg/session` fails the package when its tests leave a goroutine running.
 
 The race detector changes allocation counts, so the allocation and large-parameter tests skip themselves under `-race`. CI runs them in the Go (minimum) job, with the Go version in `go.mod`. Run them without `-race` to print the current counts:
 
@@ -162,7 +163,7 @@ Keep the budgets exact:
 - **Tests:** include tests with every change. Bug fixes should include a test that fails without the fix. Changes that reach PostgreSQL should be covered by an integration test.
 - **License headers:** every Go file, including tests, needs the header in [.licenserc.yaml](https://github.com/DataDog/pg-proxy/blob/main/.licenserc.yaml). Run the `license-eye` command above with `header fix` to add missing headers.
 - **Dependencies:** PG Proxy uses public dependencies only. Datadog imports are limited to publicly released modules. Optional public Datadog SDK integrations live in `pkg/datadog`; integrations with private services belong in the embedding application. If you add or update a dependency, update [LICENSE-3rdparty.csv](https://github.com/DataDog/pg-proxy/blob/main/LICENSE-3rdparty.csv) and make sure its license is compatible with Apache-2.0.
-- **Configuration:** for new settings, follow [Adapting configuration](../../reference/configuration/adapting-configuration/).
+- **Configuration:** for new settings, follow [Adapting configuration](../reference/configuration/adapting-configuration.md).
 - **Documentation:** update the README or the documentation site when you change behavior, configuration, or metric names.
 - **Scope:** keep pull requests focused. Several small pull requests are easier to review than one large one.
 
