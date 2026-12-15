@@ -27,6 +27,9 @@ type budgetConn struct {
 	backend          *pgconn.PgConn
 	closeMu          sync.Mutex
 	retiring, closed bool
+	// handoff is set while a user AfterNetConnect hook runs: Close then only
+	// closes the transport so a replacement can inherit the reservation.
+	handoff, handoffClosed bool
 }
 
 func (c *budgetConn) retire(force bool) bool {
@@ -64,6 +67,15 @@ func (c *budgetConn) refund() {
 func (c *budgetConn) Close() error {
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
+	if c.handoff {
+		// An AfterNetConnect hook may replace this transport; the reservation
+		// waits for the handoff so the successor inherits it without a gap.
+		if c.handoffClosed {
+			return net.ErrClosed
+		}
+		c.handoffClosed = true
+		return c.Conn.Close()
+	}
 	if c.closed {
 		return net.ErrClosed
 	}
@@ -104,6 +116,10 @@ func installHooks(config *pgxpool.Config, gate *resizableGate) {
 	}
 	beforeClose := config.BeforeClose
 	config.BeforeClose = func(c *pgx.Conn) {
+		// pgxpool destroys an expired idle connection before ShouldPing can
+		// settle its grant. Settling checkouts already inside pgx keeps that
+		// retry from hiding idle backends from parked waiters.
+		gate.settleInside()
 		gate.retireBackend(c, true)
 		if beforeClose != nil {
 			beforeClose(c)
@@ -137,6 +153,63 @@ func (gate *resizableGate) wrapDials(cfg *pgx.ConnConfig, attempt *connectAttemp
 	if validate := cfg.ValidateConnect; validate != nil {
 		cfg.ValidateConnect = func(ctx context.Context, c *pgconn.PgConn) error {
 			return validate(context.WithValue(ctx, connectKey{}, (*connectAttempt)(nil)), c)
+		}
+	}
+	// A hook may close the dialed transport and return another; the successor
+	// inherits the reservation so the socket stays counted until it closes.
+	if afterNet := cfg.Config.AfterNetConnect; afterNet != nil {
+		cfg.Config.AfterNetConnect = func(ctx context.Context, config *pgconn.Config, conn net.Conn) (net.Conn, error) {
+			if ctx.Value(connectKey{}) != attempt || attempt.established.Load() {
+				return afterNet(ctx, config, conn)
+			}
+			socket := attempt.socket
+			if socket == nil {
+				return afterNet(ctx, config, conn)
+			}
+			socket.closeMu.Lock()
+			socket.handoff = true
+			socket.closeMu.Unlock()
+			result, err := afterNet(ctx, config, conn)
+			socket.closeMu.Lock()
+			defer socket.closeMu.Unlock()
+			socket.handoff = false
+			if err != nil {
+				// pgconn closes the transport on this path; a hook that already
+				// closed it keeps the reservation until that close settles it.
+				return nil, err
+			}
+			switch {
+			case result == nil:
+				// pgconn would use a nil transport; fail the dial instead.
+				if socket.handoffClosed {
+					socket.refund()
+				}
+				return nil, errors.New("AfterNetConnect returned a nil connection")
+			case result == conn:
+				return conn, nil
+			}
+			if successor, ok := result.(*budgetConn); ok && successor.gate == socket.gate {
+				// The hook dialed through the wrapped dialer: that socket has its
+				// own reservation, and the dialer already made it this attempt's
+				// socket. pgconn abandons the original, so settle it here.
+				if !socket.handoffClosed {
+					_ = socket.Conn.Close()
+				}
+				socket.refund()
+				return successor, nil
+			}
+			if socket.handoffClosed {
+				// The hook closed the original: the replacement inherits the
+				// reservation, and the spent original can never refund twice.
+				socket.closed = true
+				successor := &budgetConn{gate: socket.gate, Conn: result}
+				attempt.socket = successor
+				return successor, nil
+			}
+			// The hook returned a wrapper or replacement while the original
+			// transport is still open: keep the reservation on this socket,
+			// whose close still releases it through the wrapper.
+			return result, nil
 		}
 	}
 	after := cfg.Config.AfterConnect

@@ -60,6 +60,17 @@ func TestNewValidatesLimits(t *testing.T) {
 	require.EqualError(t, err, "connection limit must be positive: 0")
 	_, err = New(context.Background(), config, 11)
 	require.EqualError(t, err, "connection limit 11 exceeds physical ceiling 10")
+
+	// Background minimum maintenance dials without a checkout grant, which
+	// would bypass the virtual limit.
+	minimums := testConfig(t, 10)
+	minimums.MinConns = 1
+	_, err = New(context.Background(), minimums, 2)
+	require.EqualError(t, err, "MinConns and MinIdleConns must remain zero, got MinConns=1 MinIdleConns=0")
+	minimums = testConfig(t, 10)
+	minimums.MinIdleConns = 2
+	_, err = New(context.Background(), minimums, 2)
+	require.EqualError(t, err, "MinConns and MinIdleConns must remain zero, got MinConns=0 MinIdleConns=2")
 }
 
 func TestNewPreservesConfiguration(t *testing.T) {
@@ -180,6 +191,34 @@ func TestAcquireWithGateDoesNotBlockIdleAcquireBehindConstruction(t *testing.T) 
 	require.NoError(t, <-firstResult)
 	assert.Equal(t, 2, firstAcquisitions)
 	assert.Equal(t, 2, secondAcquisitions)
+}
+
+func TestDeadlineExpiresDuringCapacityOnlyRetry(t *testing.T) {
+	g := testGate(t, 1, nil)
+	var attempts int
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancel()
+	_, err := g.acquire(ctx, func(context.Context) (*pgxpool.Conn, error) {
+		attempts++
+		if attempts == 1 {
+			// The only capacity disappears behind this caller's back and the
+			// acquire reports a capacity miss, parking its retry at the gate.
+			_ = g.reserve(nil)
+			return nil, errVirtualConnectionLimit
+		}
+		return nil, nil
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, attempts)
+	g.mu.Lock()
+	require.Zero(t, g.waiting.Len())
+	require.Zero(t, g.pending)
+	g.mu.Unlock()
+	// The expired caller reserved nothing for itself: freeing capacity lets
+	// the next caller through without a leaked grant.
+	(&budgetConn{gate: g}).refund()
+	_, err = g.acquire(t.Context(), func(context.Context) (*pgxpool.Conn, error) { return nil, nil })
+	require.NoError(t, err)
 }
 
 func TestAcquireWithGateHonorsCancellation(t *testing.T) {

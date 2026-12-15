@@ -41,7 +41,10 @@ func TestEffectiveDialerChargesBackendOnly(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, cfg.BeforeConnect(ctx, c))
 	require.Zero(t, g.getTotalOpenConns())
-	establish := c.Tracer.(pgx.ConnectTracer).TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: c})
+	// Pool dials carry an admission grant; standalone dials do not.
+	a := &admission{Context: ctx, gate: g}
+	g.grant(a)
+	establish := c.Tracer.(pgx.ConnectTracer).TraceConnectStart(a, pgx.TraceConnectStartData{ConnConfig: c})
 	_, err := c.DialFunc(establish, "tcp", "localhost")
 	require.ErrorIs(t, err, dialErr)
 	require.Zero(t, g.getTotalOpenConns())
@@ -143,4 +146,62 @@ func TestCloseErrorStillRefundsSocket(t *testing.T) {
 	require.ErrorIs(t, c.Close(), net.ErrClosed)
 	require.Zero(t, g.getTotalOpenConns())
 	require.NoError(t, g.reserve(nil))
+}
+
+func TestAfterNetConnectReplacementKeepsBudget(t *testing.T) {
+	for _, mode := range []string{"replacement", "wrapper"} {
+		t.Run(mode, func(t *testing.T) {
+			g := testGate(t, 1, nil)
+			cfg := testConfig(t, 2)
+			cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+				a, b := net.Pipe()
+				t.Cleanup(func() { _ = b.Close() })
+				return a, nil
+			}
+			cfg.ConnConfig.Config.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, conn net.Conn) (net.Conn, error) {
+				if mode == "wrapper" {
+					// The original transport stays open beneath a wrapper.
+					return struct{ net.Conn }{conn}, nil
+				}
+				_ = conn.Close()
+				a, b := net.Pipe()
+				t.Cleanup(func() { _ = b.Close() })
+				return a, nil
+			}
+			installHooks(cfg, g)
+			c := cfg.ConnConfig.Copy()
+			ctx := t.Context()
+			require.NoError(t, cfg.BeforeConnect(ctx, c))
+			a := &admission{Context: ctx, gate: g}
+			g.grant(a)
+			establish := c.Tracer.(pgx.ConnectTracer).TraceConnectStart(a, pgx.TraceConnectStartData{ConnConfig: c})
+			dialed, err := c.DialFunc(establish, "tcp", "localhost")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, g.getTotalOpenConns())
+			attempt := establish.Value(connectKey{}).(*connectAttempt)
+
+			transport, err := c.Config.AfterNetConnect(establish, &c.Config, dialed)
+			require.NoError(t, err)
+			// At a limit of one, the socket stays counted through the handoff.
+			require.ErrorIs(t, g.reserve(nil), errVirtualConnectionLimit)
+			require.EqualValues(t, 1, g.getTotalOpenConns())
+			if mode == "replacement" {
+				// The replacement inherits the reservation and this attempt's
+				// registration, so the pool neither dials past the limit nor
+				// discards the backend on release.
+				require.NotSame(t, dialed, transport)
+				require.Same(t, attempt.socket, transport)
+				require.NoError(t, transport.Close())
+				require.EqualValues(t, 0, g.getTotalOpenConns())
+				require.ErrorIs(t, dialed.Close(), net.ErrClosed)
+				require.EqualValues(t, 0, g.getTotalOpenConns())
+			} else {
+				// The reservation stays on the original under the wrapper.
+				require.Same(t, attempt.socket, dialed)
+				require.NoError(t, transport.Close())
+				require.EqualValues(t, 0, g.getTotalOpenConns())
+			}
+			require.NoError(t, g.reserve(nil))
+		})
+	}
 }

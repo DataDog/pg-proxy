@@ -51,6 +51,12 @@ func New(ctx context.Context, config *pgxpool.Config, limit int32) (*Resizable, 
 	if limit > config.MaxConns {
 		return nil, fmt.Errorf("connection limit %d exceeds physical ceiling %d", limit, config.MaxConns)
 	}
+	// Pool checkouts carry an admission grant on their dial contexts; every
+	// gated dial depends on it. Background minimum maintenance dials without
+	// one, which would bypass the virtual limit, so it stays unsupported.
+	if config.MinConns != 0 || config.MinIdleConns != 0 {
+		return nil, fmt.Errorf("MinConns and MinIdleConns must remain zero, got MinConns=%d MinIdleConns=%d", config.MinConns, config.MinIdleConns)
+	}
 	gate, err := newResizableGate(limit)
 	if err != nil {
 		return nil, err

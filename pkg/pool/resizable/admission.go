@@ -67,7 +67,9 @@ func (g *resizableGate) acquire(ctx context.Context, acquire func(context.Contex
 			return nil, err
 		}
 		g.mu.Unlock()
+		g.enterPgx(a)
 		conn, err := acquire(a)
+		g.exitPgx(a)
 		retry := onlyVirtualLimit(err)
 		g.mu.Lock()
 		g.consumeGrant(a)
@@ -83,6 +85,33 @@ func (g *resizableGate) acquire(ctx context.Context, acquire func(context.Contex
 		// Reinsert with the original ticket. A grant is permission to try, not a connection.
 		g.enqueue(a)
 	}
+}
+
+// enterPgx and exitPgx bracket the pgx acquire of a granted checkout. Only
+// checkouts inside pgx have their grants settled on a backend destroy.
+func (g *resizableGate) enterPgx(a *admission) {
+	g.mu.Lock()
+	g.inside[a] = struct{}{}
+	g.mu.Unlock()
+}
+
+func (g *resizableGate) exitPgx(a *admission) {
+	g.mu.Lock()
+	delete(g.inside, a)
+	g.mu.Unlock()
+}
+
+// settleInside stops counting the grants of checkouts already inside pgx.
+// pgxpool destroys an expired idle connection before ShouldPing can settle
+// its grant; without this, that retry's grant hides idle backends from
+// parked waiters until its dial completes.
+func (g *resizableGate) settleInside() {
+	g.mu.Lock()
+	for a := range g.inside {
+		g.consumeGrant(a)
+	}
+	g.hint()
+	g.mu.Unlock()
 }
 
 // awaitGrantLocked releases mu while parked and returns with it held.
@@ -214,6 +243,9 @@ func (g *resizableGate) hint() {
 func (g *resizableGate) close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closed {
+		return
+	}
 	g.closed = true
 	close(g.stop)
 	if g.timer != nil {

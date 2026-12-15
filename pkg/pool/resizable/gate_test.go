@@ -141,6 +141,71 @@ func TestRetryOnlyWhenEveryCauseIsCapacity(t *testing.T) {
 	require.False(t, onlyVirtualLimit(context.DeadlineExceeded))
 }
 
+func TestShrinkGrowShutdownWithQueuedCallers(t *testing.T) {
+	var idle atomic.Int32
+	g := testGate(t, 2, idle.Load)
+	testSocket(t, g)
+	stuckSocket := testSocket(t, g)
+	stuck := &blockedClose{stuckSocket.Conn, make(chan struct{}), make(chan struct{})}
+	stuckSocket.Conn = stuck
+	closing := make(chan error, 1)
+	go func() { closing <- stuckSocket.Close() }()
+	require.Eventually(t, func() bool { return g.getNumConnsRetiring() == 1 }, time.Second, time.Millisecond)
+
+	type outcome struct {
+		id  int
+		err error
+	}
+	results := make(chan outcome, 3)
+	for id := 1; id <= 3; id++ {
+		go func() {
+			_, err := g.acquire(t.Context(), func(ctx context.Context) (*pgxpool.Conn, error) {
+				// Consume the granted capacity like a real dial would.
+				if err := g.reserve(ctx.Value(admissionKey{}).(*admission)); err != nil {
+					return nil, err
+				}
+				return nil, nil
+			})
+			results <- outcome{id, err}
+		}()
+	}
+	waitQueue(t, g, 3)
+
+	// Shrink to one, then grow: the stuck close is the excess, and the grown
+	// capacity must reach the queued head waiter.
+	require.NoError(t, g.resize(1))
+	require.NoError(t, g.resize(3))
+	select {
+	case o := <-results:
+		require.NoError(t, o.err)
+	case <-time.After(time.Second):
+		t.Fatal("grew capacity never reached a queued caller")
+	}
+	waitQueue(t, g, 2)
+
+	// Shutdown must wake the remaining callers although a socket close is
+	// stuck mid-transport.
+	g.close()
+	for range 2 {
+		select {
+		case o := <-results:
+			require.ErrorIs(t, o.err, errPoolClosed)
+		case <-time.After(time.Second):
+			t.Fatal("queued callers blocked on shutdown behind a stuck close")
+		}
+	}
+
+	close(stuck.permit)
+	require.NoError(t, <-closing)
+	require.EqualValues(t, 2, g.getTotalOpenConns())
+	g.mu.Lock()
+	queued, pending, inside := g.waiting.Len(), g.pending, len(g.inside)
+	g.mu.Unlock()
+	require.Zero(t, queued)
+	require.Zero(t, pending)
+	require.Zero(t, inside)
+}
+
 func TestPoolWideBackoff(t *testing.T) {
 	for _, n := range []int{1, 200} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {

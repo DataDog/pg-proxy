@@ -108,6 +108,14 @@ func (t *connectionTracer) TraceConnectStart(ctx context.Context, data pgx.Trace
 	if grant != nil && ctx.Value(admissionKey{}) != grant {
 		ctx = context.WithValue(ctx, admissionKey{}, grant)
 	}
+	if grant == nil {
+		// A config copied from a checked-out connection (Conn.Config())
+		// carries this tracer. Standalone dials from such copies must not
+		// charge or gate on the source pool: skip wrapping entirely. The
+		// copy's stale dialer and hook wrappers pass through because this
+		// context carries no connect attempt.
+		return ctx
+	}
 	attempt := new(connectAttempt)
 	t.gate.wrapDials(data.ConnConfig, attempt)
 	return context.WithValue(ctx, connectKey{}, attempt)

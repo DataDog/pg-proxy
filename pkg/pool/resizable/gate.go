@@ -25,7 +25,8 @@ type resizableGate struct {
 	closed   bool
 	waiting  list.List // *admission, in arrival order
 	sequence uint64
-	pending  int32 // grants not yet consumed by a physical dial or completed checkout
+	pending  int32                   // grants not yet consumed by a physical dial or completed checkout
+	inside   map[*admission]struct{} // checkouts currently inside pgx
 	timer    *time.Timer
 	delay    time.Duration
 	stop     chan struct{}
@@ -38,7 +39,8 @@ func newResizableGate(limit int32) (*resizableGate, error) {
 	}
 	return &resizableGate{
 		limit: limit, sockets: make(map[*pgconn.PgConn]*budgetConn),
-		stop: make(chan struct{}),
+		inside: make(map[*admission]struct{}),
+		stop:   make(chan struct{}),
 	}, nil
 }
 
