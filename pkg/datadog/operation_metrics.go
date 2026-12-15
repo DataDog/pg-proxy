@@ -31,6 +31,24 @@ func (m ChildSpanMode) Validate() error {
 	}
 }
 
+// NewTracer adapts an application-owned Datadog tracer without managing its
+// lifecycle. An empty mode uses full child spans. For sampled mode, install a
+// metrics client alongside the returned tracer in pgproxy.Bootstrap.
+// Sampled mode rejects single-span rules configured through the environment.
+// Applications that configure single-span rules in code should use full mode.
+func NewTracer(mode ChildSpanMode) (pgproxy.Tracer, error) {
+	if err := mode.Validate(); err != nil {
+		return nil, err
+	}
+	if mode != ChildSpansSampled {
+		return Tracer{}, nil
+	}
+	if hasSpanSamplingRules(nil) {
+		return nil, errors.New("sampled child spans require DD_SPAN_SAMPLING_RULES and DD_SPAN_SAMPLING_RULES_FILE to be unset. Use full mode to apply single-span sampling rules")
+	}
+	return operationTracer{}, nil
+}
+
 type operationTracer struct{ Tracer }
 
 func (operationTracer) StartRoot(operation, sql string) (pgproxy.Span, bool) {

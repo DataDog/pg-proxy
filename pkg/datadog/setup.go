@@ -26,7 +26,7 @@ import (
 // Options accepts existing integrations and the public SDKs' own options.
 type Options struct {
 	// Supplied integrations are reused and never started or stopped here.
-	// Set Tracer to Tracer{} when the application already owns the global tracer.
+	// Supply Tracer{} or a tracer from NewTracer to use the application's global tracer.
 	Dependencies  pgproxy.Dependencies
 	TracerOptions []tracer.StartOption
 	// SamplingRules passes rules to the owned tracer after TracerOptions. Set
@@ -45,7 +45,7 @@ type Options struct {
 // Start creates missing integrations using DD_* environment settings. Call once
 // at process startup, then install the returned dependencies with pgproxy.Bootstrap.
 // With no supplied Tracer, this starts the process-global Datadog tracer, replacing
-// any running instance. Applications that already own it must supply Tracer{}.
+// any running instance. Applications that already own it must supply a Tracer.
 // After sessions stop, shutdown flushes only the clients created here. JSON logs
 // require Agent log collection; this helper does not send logs over the network.
 func Start(opts Options) (pgproxy.Dependencies, func() error, error) {
