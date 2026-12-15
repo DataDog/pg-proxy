@@ -22,7 +22,7 @@ import (
 type ReplicaPoolHooks struct {
 	SwapFailed   func(string, error)
 	SwapFinished func(string)
-	ExportStats  func(*pgxpool.Stat, *peak.Tracker)
+	ExportStats  func(PoolStats)
 	Close        func()
 }
 
@@ -213,7 +213,7 @@ func (p *ReplicaPool) PeakTracker() *peak.Tracker { return p.basePool.Load().tra
 func (p *ReplicaPool) ExportDirectPoolStats() {
 	if p.hooks.ExportStats != nil {
 		ref := p.basePool.Load()
-		p.hooks.ExportStats(ref.pool.Stat(), ref.tracker)
+		p.hooks.ExportStats(PoolStats{Stat: ref.pool.Stat(), Peak: ref.tracker})
 	}
 }
 

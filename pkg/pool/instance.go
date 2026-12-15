@@ -126,14 +126,16 @@ func (i *Instance) PeakTracker() *peak.Tracker {
 	return i.tracker
 }
 
-func (i *Instance) statWithPeak() (*pgxpool.Stat, *peak.Tracker) {
+// PoolStats returns an atomic snapshot of the underlying pool's stats and
+// cached peak tracker. Stat is nil until the pool is initialized.
+func (i *Instance) PoolStats() PoolStats {
 	i.mu.RLock()
 	pool, tracker := i.pool, i.tracker
 	i.mu.RUnlock()
 	if pool == nil {
-		return nil, nil
+		return PoolStats{}
 	}
-	return pool.Stat(), tracker
+	return PoolStats{Stat: pool.Stat(), Peak: tracker}
 }
 
 // SetHealthy updates the health snapshot.

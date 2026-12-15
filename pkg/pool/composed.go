@@ -70,7 +70,7 @@ func (p *PGXPool) Acquire(ctx context.Context) (conn *pgxpool.Conn, err error) {
 
 // ExportStats exports the current pgx statistics.
 func (p *PGXPool) ExportStats(tags []string) {
-	ExportPoolStatsWithPeak(p.pool.Stat(), tags, false, 0, p.tracker)
+	ExportStats(PoolStats{Stat: p.pool.Stat(), Peak: p.tracker}, tags, false)
 }
 
 // PeakTracker returns the cached peak tracker installed on the underlying pool,
