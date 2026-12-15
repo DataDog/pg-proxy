@@ -62,7 +62,7 @@ func newTestPGXPoolWithTracker(t *testing.T, tracker *peak.Tracker) *pgxpool.Poo
 	return p
 }
 
-func TestExportPoolStatsWithPeak(t *testing.T) {
+func TestExportStats(t *testing.T) {
 	metrics := &recordingPeakMetrics{
 		gauges: make(map[string][]float64),
 		tags:   make(map[string][]string),
@@ -70,14 +70,17 @@ func TestExportPoolStatsWithPeak(t *testing.T) {
 	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics}))
 	p := newTestPGXPoolWithTracker(t, nil)
 
+	ExportStats(PoolStats{}, []string{"database:test"}, false)
+	assert.Empty(t, metrics.values("datadog.pg_proxy.connections.pool_acquired"))
+
 	baseTags := make([]string, 2, 4)
 	baseTags[0] = "database:test"
 	baseTags[1] = "ip:10.0.0.1"
 	backing := baseTags[:3]
 	backing[2] = "sentinel:keep"
 
-	ExportPoolStatsWithPeak(p.Stat(), baseTags, true, 12, peak.New())
-	assert.Equal(t, "sentinel:keep", backing[2], "ExportPoolStatsWithPeak must not overwrite caller slice spare capacity")
+	ExportStats(PoolStats{Stat: p.Stat(), EnforcedLimit: 12, Peak: peak.New()}, baseTags, true)
+	assert.Equal(t, "sentinel:keep", backing[2], "ExportStats must not overwrite caller slice spare capacity")
 	assert.Equal(t, []float64{12}, metrics.values("datadog.pg_proxy.connections.pool_max"))
 	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_peak"))
 	assert.Equal(t, []float64{0}, metrics.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
@@ -89,7 +92,7 @@ func TestExportPoolStatsWithPeak(t *testing.T) {
 		tags:   make(map[string][]string),
 	}
 	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metricsNoTracker}))
-	ExportPoolStatsWithPeak(p.Stat(), []string{"database:test"}, false, 0, nil)
+	ExportStats(PoolStats{Stat: p.Stat()}, []string{"database:test"}, false)
 	assert.Equal(t, []float64{20}, metricsNoTracker.values("datadog.pg_proxy.connections.pool_max"))
 	assert.Empty(t, metricsNoTracker.values("datadog.pg_proxy.connections.pool_acquired_peak"))
 	assert.Empty(t, metricsNoTracker.values("datadog.pg_proxy.connections.pool_acquired_tracked"))
@@ -153,12 +156,14 @@ type fallbackTrackerInstance struct {
 func (f *fallbackTrackerInstance) AcquireConnection(ctx context.Context) (*pgxpool.Conn, error) {
 	return f.pool.Acquire(ctx)
 }
-func (*fallbackTrackerInstance) HealthCheck()                 {}
-func (*fallbackTrackerInstance) IsHealthy() bool              { return true }
-func (*fallbackTrackerInstance) Close()                       {}
-func (f *fallbackTrackerInstance) Stat() *pgxpool.Stat        { return f.pool.Stat() }
-func (*fallbackTrackerInstance) Reset()                       {}
-func (f *fallbackTrackerInstance) PeakTracker() *peak.Tracker { return f.tracker }
+func (*fallbackTrackerInstance) HealthCheck()          {}
+func (*fallbackTrackerInstance) IsHealthy() bool       { return true }
+func (*fallbackTrackerInstance) Close()                {}
+func (f *fallbackTrackerInstance) Stat() *pgxpool.Stat { return f.pool.Stat() }
+func (*fallbackTrackerInstance) Reset()                {}
+func (f *fallbackTrackerInstance) PoolStats() PoolStats {
+	return PoolStats{Stat: f.pool.Stat(), Peak: f.tracker}
+}
 
 func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
 	state := NewDirectState()
@@ -192,9 +197,9 @@ func TestDirectRuntimeExportsInstancePeakTracker(t *testing.T) {
 		DatabaseHost: "pg.example",
 		State:        state,
 		Hooks: DirectRuntimeHooks{
-			ExportStats: func(addr string, stats *pgxpool.Stat, tracker *peak.Tracker) {
-				require.NotNil(t, stats)
-				got[addr] = tracker
+			ExportStats: func(addr string, stats PoolStats) {
+				require.NotNil(t, stats.Stat)
+				got[addr] = stats.Peak
 			},
 		},
 	})
@@ -233,9 +238,9 @@ func TestReplicaPoolExportsPeakTrackerAcrossSwap(t *testing.T) {
 			return newTestPGXPoolWithTracker(t, tracker), nil
 		},
 		Hooks: ReplicaPoolHooks{
-			ExportStats: func(stats *pgxpool.Stat, tr *peak.Tracker) {
-				require.NotNil(t, stats)
-				exported = append(exported, tr)
+			ExportStats: func(stats PoolStats) {
+				require.NotNil(t, stats.Stat)
+				exported = append(exported, stats.Peak)
 			},
 		},
 	})
@@ -266,9 +271,9 @@ func TestReplicaPoolRefreshesPerPoolTrackerAcrossSwapWhenPeakTrackerNil(t *testi
 			return newTestPGXPoolWithTracker(t, tr), nil
 		},
 		Hooks: ReplicaPoolHooks{
-			ExportStats: func(stats *pgxpool.Stat, tr *peak.Tracker) {
-				require.NotNil(t, stats)
-				exported = append(exported, tr)
+			ExportStats: func(stats PoolStats) {
+				require.NotNil(t, stats.Stat)
+				exported = append(exported, stats.Peak)
 			},
 		},
 	})

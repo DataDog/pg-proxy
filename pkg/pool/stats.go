@@ -14,6 +14,18 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/pool/peak"
 )
 
+// PoolStats carries a connection pool's point-in-time pgx stats along with
+// optional enforced-limit and peak-tracker metadata for gauge export.
+type PoolStats struct {
+	Stat *pgxpool.Stat
+	// EnforcedLimit overrides pool_max when positive (e.g. a resizable pool's
+	// virtual limit). When <= 0, Stat.MaxConns() is reported.
+	EnforcedLimit int32
+	// Peak, when non-nil, causes ExportStats to also emit pool_acquired_peak
+	// and pool_acquired_tracked with the same tags as pool_acquired.
+	Peak *peak.Tracker
+}
+
 // ExportPoolStats emits the standard connection-pool gauges for a pgxpool.Stat.
 func ExportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool) {
 	exportPoolStats(stats, tags, isDirectPool, stats.MaxConns(), nil)
@@ -24,15 +36,17 @@ func ExportResizablePoolStats(stats *pgxpool.Stat, tags []string, isDirectPool b
 	exportPoolStats(stats, tags, isDirectPool, virtualLimit, nil)
 }
 
-// ExportPoolStatsWithPeak emits the standard connection-pool gauges, preserving
-// pool_max as enforcedLimit when positive, and when tracker is non-nil also
-// emits pool_acquired_peak and pool_acquired_tracked with the same tags.
-func ExportPoolStatsWithPeak(stats *pgxpool.Stat, tags []string, isDirectPool bool, enforcedLimit int32, tracker *peak.Tracker) {
-	poolMax := stats.MaxConns()
-	if enforcedLimit > 0 {
-		poolMax = enforcedLimit
+// ExportStats emits the connection-pool gauges described by stats.
+// When stats.Stat is nil, ExportStats is a no-op.
+func ExportStats(stats PoolStats, tags []string, isDirectPool bool) {
+	if stats.Stat == nil {
+		return
 	}
-	exportPoolStats(stats, tags, isDirectPool, poolMax, tracker)
+	poolMax := stats.Stat.MaxConns()
+	if stats.EnforcedLimit > 0 {
+		poolMax = stats.EnforcedLimit
+	}
+	exportPoolStats(stats.Stat, tags, isDirectPool, poolMax, stats.Peak)
 }
 
 func exportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, maxConns int32, tracker *peak.Tracker) {
