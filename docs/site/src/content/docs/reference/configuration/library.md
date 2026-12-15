@@ -100,7 +100,16 @@ Call `pkg/datadog.Start(Options{})` to create integrations from `DD_*` settings.
 | `LogWriter` | JSON log destination; defaults to stderr. Ignored when a log handler is supplied. |
 | `LogLevel` | Minimum JSON log severity as a `slog.Level`; defaults to INFO. Ignored when a log handler is supplied. |
 
-If your application already runs the global Datadog tracer, supply `Tracer: datadog.Tracer{}` in `Options.Dependencies` so the helper reuses it.
+If your application already runs the global Datadog tracer, use
+`datadog.NewTracer(datadog.ChildSpansSampled)` to select sampled child spans.
+After handling any error, pass the adapter as `pgproxy.Dependencies.Tracer` and
+your DogStatsD client as `pgproxy.Dependencies.Metrics` to `pgproxy.Bootstrap`.
+Your application manages both clients. Use `datadog.Tracer{}` or pass
+`datadog.ChildSpansFull` to `NewTracer` to retain every child span.
+
+`NewTracer` returns an error for sampled mode when `DD_SPAN_SAMPLING_RULES`
+or `DD_SPAN_SAMPLING_RULES_FILE` is set. Use `full` mode if your application
+configures single-span sampling rules in code.
 
 See [Telemetry configuration](../observability/index.md) for backend settings, [Metrics](../observability/metrics.md) for measurements, and [Tracing](../observability/tracing.md) for propagation and recorded data.
 
