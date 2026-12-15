@@ -374,7 +374,11 @@ func TestFlushPostgresRawRows(t *testing.T) {
 						return nil, io.ErrUnexpectedEOF
 					}
 					next++
-					return frontend.ReceiveRaw()
+					msg, err := frontend.ReceiveRaw()
+				if err != nil {
+					return nil, err
+				}
+				return msg, nil
 				},
 			}
 			cfg := Config{Client: &testClient{}, ClientConn: client, InitialLink: backend,

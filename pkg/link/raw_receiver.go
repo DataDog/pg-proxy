@@ -22,5 +22,9 @@ func (link *SessionLink) PeekMessageType() (byte, error) {
 // A returned message borrows storage until the next call that reads or peeks
 // at the backend. [pgproto3.ErrRawReceiveUnavailable] defers to Receive.
 func (link *SessionLink) ReceiveRaw() (pgproto3.BackendMessage, error) {
-	return link.pgConn.ReceiveRaw()
+	msg, err := link.pgConn.ReceiveRaw()
+	if err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
