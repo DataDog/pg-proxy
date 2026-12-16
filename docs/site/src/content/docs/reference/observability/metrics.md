@@ -48,6 +48,8 @@ All names below have the prefix `datadog.pg_proxy.`. This is a selected inventor
 | `client_messages.body_length_bytes` | Distribution | Client-message body size estimated from decoded fields, in bytes, excluding the protocol header. |
 | `flush_postgres.latency_us` | Distribution | Backend-buffer flush time in microseconds. |
 | `sessions.buffer_flush.count` | Distribution | Client-buffer flush count recorded when the reply loop performs its final flush. |
+| `session.observer_panic` | Count | Recovered panics in a `session.Observer` callback, tagged `hook` with the callback name, such as `checkout` or `frontend_message`. The session disables that observer. |
+| `backend.checkout_annotator_panic` | Count | Recovered panics in `backend.Config.CheckoutAnnotator`. The checkout continues without an annotation. |
 
 Message measurements add a `message` tag to the session's base tags.
 
