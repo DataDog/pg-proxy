@@ -40,8 +40,16 @@ func NewTap(source link.Link, q *Queue, tags []string) *Tap {
 
 // Send forwards msg to the source, then queues a clone for the shadow. The
 // clone never blocks.
+//
+// A message the session sent only to make the source fail in place of a client
+// message it rejected itself (query.ProxyErrorReply) is not queued: the shadow
+// would record it as a statement, and its error would drop the shadow link for
+// the rest of the batch.
 func (t *Tap) Send(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
 	t.source.Send(msg, expectation)
+	if expectation == query.ProxyErrorReply {
+		return
+	}
 	t.enqueue(msg, expectation)
 }
 
