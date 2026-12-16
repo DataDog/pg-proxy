@@ -22,14 +22,15 @@ VERSION=X.Y.Z ARCH=amd64
 archive="pg-proxy_${VERSION}_linux_${ARCH}.tar.gz"
 base="https://github.com/DataDog/pg-proxy/releases/download/v${VERSION}"
 curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS" &&
-  sha256sum --ignore-missing -c SHA256SUMS &&
+  sum=$(grep " $archive\$" SHA256SUMS) &&
+  echo "$sum" | sha256sum -c - &&
   gh attestation verify "$archive" --repo DataDog/pg-proxy \
     --signer-workflow DataDog/pg-proxy/.github/workflows/release.yml \
     --source-ref "refs/tags/v${VERSION}" &&
   mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
 ```
 
-The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `gh attestation verify` checks that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
+The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `grep` picks the archive's line from `SHA256SUMS`, so the check also works with BusyBox and older coreutils. `gh attestation verify` checks that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
 
 **Build from source.** Use Go 1.26 or newer with CGO enabled, at a release tag or a known `main` commit:
 
