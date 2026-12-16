@@ -45,6 +45,7 @@ type SessionLink struct {
 	abort    AbortHandle
 
 	replyExpectations   []query.ReplyExpectation // expected replies from the linked pg conn
+	refs                *stmtRefs                // statements of the BindReply and DescribeReply expectations, in order
 	discardingUntilSync bool                     // if true, in an extended query error state where all messages will be discarded until a Sync
 	readyForQuery       bool                     // true after Postgres has sent ReadyForQuery for the latest request
 	marks               SessionMarks             // what this checkout may have done to session state
@@ -91,11 +92,21 @@ func (link *SessionLink) SetRoleToken(token string) {
 // The Close rides the request's round trip, nothing before it can fail and make
 // Postgres skip it, and its CloseComplete is not forwarded. A simple Query drops
 // the statement itself.
+//
+// A Parse of a statement that Postgres has stopped planning (see
+// ConnPreparedStmt.stale) is preceded by a Close of it in the same way, so the
+// Parse replaces it instead of failing with 42P05.
 func (link *SessionLink) Send(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
 	if link.foreignUnnamed && expectation != query.NoReply {
 		link.foreignUnnamed = false
 		if _, ok := msg.(*pgproto3.Query); !ok {
 			link.pgConn.Send(&pgproto3.Close{ObjectType: 'S'})
+			link.replyExpectations = append(link.replyExpectations, query.ProxyCloseReply)
+		}
+	}
+	if parse, ok := msg.(*pgproto3.Parse); ok && expectation != query.NoReply && link.isStale(parse.Name) {
+		link.pgConn.Send(&pgproto3.Close{ObjectType: 'S', Name: parse.Name})
+		if !link.discardingUntilSync {
 			link.replyExpectations = append(link.replyExpectations, query.ProxyCloseReply)
 		}
 	}
@@ -107,8 +118,31 @@ func (link *SessionLink) Send(msg pgproto3.FrontendMessage, expectation query.Re
 		}
 		if !link.discardingUntilSync {
 			link.replyExpectations = append(link.replyExpectations, expectation)
+			link.trackStmtRef(msg, expectation)
 		}
 	}
+}
+
+// trackStmtRef records the statement a Bind or Describe uses, so that an error
+// in reply to it can be traced back to the statement.
+func (link *SessionLink) trackStmtRef(msg pgproto3.FrontendMessage, expectation query.ReplyExpectation) {
+	if !usesStmtRef(expectation) {
+		return
+	}
+	var name string
+	switch m := msg.(type) {
+	case *pgproto3.Bind:
+		name = m.PreparedStatement
+	case *pgproto3.Describe:
+		if m.ObjectType == 'S' {
+			name = m.Name
+		}
+	}
+	link.refs.push(name)
+}
+
+func usesStmtRef(expectation query.ReplyExpectation) bool {
+	return expectation == query.BindReply || expectation == query.DescribeReply
 }
 
 // Flush ensures any buffered messages are sent over the Postgres connection.
@@ -119,10 +153,20 @@ func (link *SessionLink) Flush() error {
 // Receive blocks until the Postgres connection sends a message. A ParameterStatus
 // marks the checkout: the backend reports a changed setting this way, including
 // one changed inside a function.
+//
+// An ErrorResponse with SQLSTATE 0A000 in reply to a Bind or a Describe of a
+// named statement marks that statement stale: Postgres reports "cached plan
+// must not change result type" this way after DDL changes a statement's result
+// columns, and fails every later Bind of it until it is closed and parsed again.
 func (link *SessionLink) Receive() (pgproto3.BackendMessage, error) {
 	msg, err := link.pgConn.Receive()
-	if _, ok := msg.(*pgproto3.ParameterStatus); ok {
+	switch m := msg.(type) {
+	case *pgproto3.ParameterStatus:
 		link.marks |= MarkParameterStatus
+	case *pgproto3.ErrorResponse:
+		if m.Code == pgErrFeatureNotSupported && usesStmtRef(link.NextExpectation()) {
+			link.markStale(link.refs.oldest())
+		}
 	}
 	return msg, err
 }
@@ -145,6 +189,9 @@ func (link *SessionLink) NextExpectation() query.ReplyExpectation {
 }
 
 func (link *SessionLink) ResolveNextExpectation() {
+	if usesStmtRef(link.replyExpectations[0]) {
+		link.refs.drop(1)
+	}
 	link.replyExpectations = link.replyExpectations[1:]
 }
 
@@ -164,12 +211,16 @@ func (link *SessionLink) ResolveNextExpectation() {
 func (link *SessionLink) DiscardingUntilSync() bool { return link.discardingUntilSync }
 
 func (link *SessionLink) DiscardUntilSync() {
-	nDrop := 0
+	nDrop, nRefs := 0, 0
 	for ; nDrop < len(link.replyExpectations); nDrop++ {
 		if link.replyExpectations[nDrop] == query.SyncReply {
 			break
 		}
+		if usesStmtRef(link.replyExpectations[nDrop]) {
+			nRefs++
+		}
 	}
+	link.refs.drop(nRefs)
 	link.replyExpectations = link.replyExpectations[nDrop:]
 	link.discardingUntilSync = len(link.replyExpectations) == 0 // we still have more in the future to discard
 }
@@ -547,13 +598,48 @@ func (link *SessionLink) RecordExistingNamedPreparedStmtUsed(preparedStatement p
 	return link.recordPreparedStatement(preparedStatement, true)
 }
 
-// HasExistingNamedPreparedStmt checks whether a session link has created a named prepared statement.
+// pgErrFeatureNotSupported is the SQLSTATE of "cached plan must not change
+// result type". Other errors with this code at Bind or Describe only cost the
+// statement one extra Close and Parse.
+const pgErrFeatureNotSupported = "0A000"
+
+// HasExistingNamedPreparedStmt checks whether a session link has created a named prepared statement
+// that it can reuse: a stale one must be created again.
 func (link *SessionLink) HasExistingNamedPreparedStmt(preparedStatement prepared.PreparedStatement) bool {
 	if preparedStatement == nil || !preparedStatement.IsProxyNamedPreparedStmt() {
 		return false
 	}
-	_, hasExistingNamedPreparedStmt, _ := link.checkForValidSessionLinkAndExistingNamedPreparedStmt(preparedStatement)
-	return hasExistingNamedPreparedStmt
+	connPreparedStmts, hasExistingNamedPreparedStmt, _ := link.checkForValidSessionLinkAndExistingNamedPreparedStmt(preparedStatement)
+	return hasExistingNamedPreparedStmt && !connPreparedStmts[preparedStatement.GetProxyName()].stale
+}
+
+// isStale reports whether the connection holds the statement with this proxy
+// name and Postgres has stopped planning it.
+func (link *SessionLink) isStale(proxyName string) bool {
+	if link.conn == nil || proxyName == "" {
+		return false
+	}
+	connPreparedStmts, err := getConnPreparedStmts(link.conn)
+	if err != nil {
+		return false
+	}
+	return connPreparedStmts[proxyName].stale
+}
+
+// markStale records that Postgres has stopped planning the statement with this
+// proxy name. A ParseComplete for it records it afresh, which clears the mark.
+func (link *SessionLink) markStale(proxyName string) {
+	if link.conn == nil || proxyName == "" {
+		return
+	}
+	connPreparedStmts, err := getConnPreparedStmts(link.conn)
+	if err != nil {
+		return
+	}
+	if stmt, ok := connPreparedStmts[proxyName]; ok {
+		stmt.stale = true
+		connPreparedStmts[proxyName] = stmt
+	}
 }
 
 func (link *SessionLink) checkForValidSessionLinkAndExistingNamedPreparedStmt(preparedStatement prepared.PreparedStatement) (map[string]ConnPreparedStmt, bool, error) {

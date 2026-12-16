@@ -192,7 +192,7 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 			return PgMessageAction{}, pgconn.ErrorResponseToPgError(m)
 		}
 		annotateIfSwitchoverError(m)
-		if expectation == ParseReply || expectation == BindReply || expectation == DescribeReply || expectation == ExecuteReply || expectation == CloseReply || expectation == ProxyCloseReply {
+		if expectation == ParseReply || expectation == BindReply || expectation == DescribeReply || expectation == ExecuteReply || expectation == CloseReply || expectation == ProxyCloseReply || expectation == ProxyErrorReply {
 			// This error was in response to an Extended Query Mode message. Postgres will discard all messages until a sync
 			action.DiscardUntilSync = true
 		} else if expectation == QueryReply || expectation == SyncReply {

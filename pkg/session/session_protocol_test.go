@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/pg-proxy/pkg/actions"
 	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
@@ -961,6 +962,59 @@ func TestErrorAfterCommandComplete(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want, got)
 			}
+		})
+	}
+}
+
+// TestDuplicateParseInTransactionFailsPostgres verifies that a duplicate Parse
+// while a link is held reaches Postgres as a Parse that fails, so Postgres
+// aborts the transaction, and that the client gets the duplicate-statement
+// error in place of the syntax error. Any other error, such as the one for a
+// Parse in a transaction that has already failed, is what Postgres would have
+// returned for the client's Parse, so it reaches the client unchanged.
+func TestDuplicateParseInTransactionFailsPostgres(t *testing.T) {
+	for _, test := range []struct{ postgresCode, clientCode string }{
+		{postgresCode: pgerrcode.SyntaxError, clientCode: pgerrcode.DuplicatePreparedStatement},
+		{postgresCode: pgerrcode.InFailedSQLTransaction, clientCode: pgerrcode.InFailedSQLTransaction},
+	} {
+		t.Run(test.postgresCode, func(t *testing.T) {
+			session, fakeClient, fakePg, closer := newRunningTestSession(t, func(cfg *Config) {
+				require.NoError(t, cfg.PreparedStatements.AddConfirmedNamedStmt(
+					actions.CreateProxyPreparedStmt("dup", "SELECT 1", nil, false)))
+			})
+			defer closer()
+			beginHeldTransaction(t, session, fakeClient, fakePg)
+
+			fakeClient.Send(&pgproto3.Parse{Name: "dup", Query: "SELECT 2"})
+			fakeClient.Send(&pgproto3.Sync{})
+			require.NoError(t, fakeClient.Flush())
+
+			msg, err := fakePg.Receive()
+			require.NoError(t, err)
+			parse, ok := msg.(*pgproto3.Parse)
+			require.True(t, ok, "got %T", msg)
+			require.NotEmpty(t, parse.Name, "a failing unnamed Parse would drop the client's unnamed statement")
+			require.NotEqual(t, "SELECT 2", parse.Query)
+			msg, err = fakePg.Receive()
+			require.NoError(t, err)
+			require.IsType(t, &pgproto3.Flush{}, msg)
+			fakePg.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: test.postgresCode})
+			require.NoError(t, fakePg.Flush())
+
+			msg, err = fakePg.Receive()
+			require.NoError(t, err)
+			require.IsType(t, &pgproto3.Sync{}, msg)
+			fakePg.Send(&pgproto3.ReadyForQuery{TxStatus: 'E'})
+			require.NoError(t, fakePg.Flush())
+
+			reply, err := fakeClient.Receive()
+			require.NoError(t, err)
+			errResp, ok := reply.(*pgproto3.ErrorResponse)
+			require.True(t, ok, "got %T", reply)
+			require.Equal(t, test.clientCode, errResp.Code)
+			reply, err = fakeClient.Receive()
+			require.NoError(t, err)
+			require.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'E'}, reply)
 		})
 	}
 }
