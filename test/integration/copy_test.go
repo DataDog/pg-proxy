@@ -16,8 +16,6 @@ import (
 
 // Known COPY bugs, for protocolCase.proxySkip.
 const (
-	copyInUnderExecute = "TODO: proxy rejects CopyInResponse while it expects ExecuteReply " +
-		"and closes the client connection without an ErrorResponse (#12 reported 08006)"
 	copyFailNotFlushed = "TODO: proxy does not flush CopyFail to PostgreSQL, " +
 		"so the client waits for the ErrorResponse until its read deadline"
 )
@@ -140,9 +138,8 @@ func TestCopy(t *testing.T) {
 		},
 	}, {
 		// A Sync during copy-in is ignored; the one after CopyDone ends the batch.
-		name:      "extended success",
-		setup:     setup,
-		proxySkip: copyInUnderExecute,
+		name:  "extended success",
+		setup: setup,
 		steps: []step{
 			copyIn(&pgproto3.Parse{Query: copyFrom}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{}),
 			ready(append(append([]pgproto3.FrontendMessage{&pgproto3.Sync{}}, rows...),
@@ -162,9 +159,8 @@ func TestCopy(t *testing.T) {
 			)
 		},
 	}, {
-		name:      "extended errors",
-		setup:     setup,
-		proxySkip: copyInUnderExecute,
+		name:  "extended errors",
+		setup: setup,
 		steps: []step{
 			copyIn(extendedCopyFrom...),
 			failing(clientFail...),
@@ -182,9 +178,8 @@ func TestCopy(t *testing.T) {
 			)
 		},
 	}, {
-		name:      "error in an explicit transaction",
-		setup:     setup,
-		proxySkip: copyInUnderExecute,
+		name:  "error in an explicit transaction",
+		setup: setup,
 		steps: []step{
 			ready(&pgproto3.Query{String: "BEGIN"}),
 			copyIn(extendedCopyFrom...),

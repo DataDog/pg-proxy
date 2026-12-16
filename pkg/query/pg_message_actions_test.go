@@ -359,6 +359,16 @@ func TestPgMessageActions(t *testing.T) {
 			wantProxyAndResolve: true,
 		},
 		{
+			name:        "extended copy in response",
+			msg:         &pgproto3.CopyInResponse{},
+			expectation: ExecuteReply,
+			wantAction: PgMessageAction{
+				ProxyMsgToClient:        &pgproto3.CopyInResponse{},
+				ResolveReplyExpectation: true,
+				StartExtendedCopyIn:     true,
+			},
+		},
+		{
 			name:            "unexpected copy in response",
 			msg:             &pgproto3.CopyInResponse{},
 			expectation:     SyncReply,

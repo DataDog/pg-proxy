@@ -113,6 +113,9 @@ type State struct {
 	DynamicRoutingEnabled    bool
 	AutoPreparedStmtsEnabled bool
 	PreparedStatements       prepared.PreparedStatementState
+	// ExtendedCopyIn reports that an Execute started COPY FROM STDIN and the
+	// client has not yet ended it with CopyDone or CopyFail.
+	ExtendedCopyIn bool
 }
 
 // UsesUnnamedStmt reports whether name denotes the session's plain unnamed
@@ -285,6 +288,10 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 	case *pgproto3.Flush:
 		return ClientMessageAction{ProxyMsgToPg: m, FlushPostgres: true}, nil
 	case *pgproto3.Sync:
+		if state.ExtendedCopyIn {
+			// Postgres ignores a Sync during copy-in, so it gets no reply.
+			return ClientMessageAction{ProxyMsgToPg: m}, nil
+		}
 		return ClientMessageAction{
 			ProxyMsgToPg:        m,
 			AddReplyExpectation: query.SyncReply,
@@ -297,8 +304,27 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 	case *pgproto3.CopyData:
 		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.NoReply}, nil
 	case *pgproto3.CopyDone:
+		if state.ExtendedCopyIn {
+			// The Execute that started the copy completes with CommandComplete, but
+			// Postgres sends it only when it next flushes, and it ignored the Syncs and
+			// Flushes the client sent during the copy. Follow the CopyDone with a Flush
+			// so the reply arrives before the client's Sync, as an error would.
+			return ClientMessageAction{
+				ProxyMsgToPg:  m,
+				FlushPostgres: true,
+				AfterFlushAction: &ClientMessageAction{
+					ProxyMsgToPg:        &pgproto3.Flush{},
+					AddReplyExpectation: query.ExecuteReply,
+					FlushPostgres:       true,
+				},
+			}, nil
+		}
 		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.QueryReply, FlushPostgres: true}, nil
 	case *pgproto3.CopyFail:
+		if state.ExtendedCopyIn {
+			// Postgres flushes the ErrorResponse that ends the Execute.
+			return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.ExecuteReply, FlushPostgres: true}, nil
+		}
 		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.NoReply}, nil
 	case *pgproto3.FunctionCall: // No plans to support, "a legacy feature that is probably best avoided in new code."
 		return ClientMessageAction{}, fmt.Errorf("received unsupported message from client: %#v", msg)
