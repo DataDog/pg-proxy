@@ -17,6 +17,7 @@ import (
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/pool/peak"
+	"github.com/DataDog/pg-proxy/pkg/pool/resizable"
 )
 
 type recordingPeakMetrics struct {
@@ -288,4 +289,69 @@ func TestReplicaPoolRefreshesPerPoolTrackerAcrossSwapWhenPeakTrackerNil(t *testi
 	require.Len(t, exported, 2)
 	assert.Same(t, first, exported[0])
 	assert.Same(t, second, exported[1])
+}
+
+func TestResizablePoolStatsPopulatesEnforcedLimit(t *testing.T) {
+	newResizable := func(tracker *peak.Tracker, physicalMax, virtualLimit int32) (ConnectionPool, error) {
+		cfg, err := pgxpool.ParseConfig("postgres://localhost/test")
+		if err != nil {
+			return nil, err
+		}
+		cfg.MinConns = 0
+		cfg.MinIdleConns = 0
+		cfg.MaxConns = physicalMax
+		if tracker != nil {
+			cfg.ConnConfig.Tracer = tracker.Tracer(cfg.ConnConfig.Tracer)
+		}
+		p, err := resizable.New(context.Background(), cfg, virtualLimit)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(p.Close)
+		return p, nil
+	}
+
+	instTracker := peak.New()
+	inst := NewInstance(InstanceConfig{
+		Address:               "10.0.0.1",
+		IsResizable:           true,
+		ResizableVirtualLimit: 12,
+		PhysicalMaxConns:      100,
+		PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+			return newResizable(instTracker, 100, 12)
+		},
+	})
+	require.True(t, inst.EnsurePool(context.Background()))
+	t.Cleanup(inst.Close)
+	snap := inst.PoolStats()
+	require.NotNil(t, snap.Stat)
+	assert.EqualValues(t, 12, snap.EnforcedLimit)
+	assert.Same(t, instTracker, snap.Peak)
+	require.NoError(t, inst.ResizeMaxConns(30))
+	assert.EqualValues(t, 30, inst.PoolStats().EnforcedLimit)
+
+	replicaTracker := peak.New()
+	var got PoolStats
+	rp, err := NewReplicaPool(ReplicaPoolConfig{
+		Context:               context.Background(),
+		IsResizable:           true,
+		ResizableVirtualLimit: 15,
+		PhysicalMaxConns:      100,
+		PeakTracker:           replicaTracker,
+		NewBasePool: func() (ConnectionPool, error) {
+			return newResizable(replicaTracker, 100, 15)
+		},
+		Hooks: ReplicaPoolHooks{
+			ExportStats: func(stats PoolStats) { got = stats },
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(rp.ClosePools)
+	rp.ExportDirectPoolStats()
+	require.NotNil(t, got.Stat)
+	assert.EqualValues(t, 15, got.EnforcedLimit)
+	assert.Same(t, replicaTracker, got.Peak)
+	require.NoError(t, rp.ResizeMaxConns(25))
+	rp.ExportDirectPoolStats()
+	assert.EqualValues(t, 25, got.EnforcedLimit)
 }

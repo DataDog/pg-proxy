@@ -65,8 +65,8 @@ func exportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, maxC
 		// Resizable's async AfterRelease returns the connection), so both
 		// values can be below pool_acquired. pool_acquired_tracked staying
 		// above pool_acquired across exports means the tracker's count leaked,
-		// with one exception: a replica pool's tracker spans its swaps, while
-		// stats come from the current pool only. Until a replaced pool's
+		// with one exception: a replica pool's shared PeakTracker spans its
+		// swaps, while stats come from the current pool only. Until a replaced
 		// connections are released, tracked can exceed pool_acquired, and the
 		// peak can exceed pool_max for up to peak.Window longer.
 		snapshot := tracker.Snapshot()

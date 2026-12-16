@@ -33,8 +33,10 @@ type ReplicaPoolConfig struct {
 	ResizableVirtualLimit int32
 	PhysicalMaxConns      int32
 	// PeakTracker is an optional shared tracker spanning base-pool swaps.
-	// When nil, ReplicaPool uses the tracker installed on each active base
-	// pool (refreshing across Swap), if any.
+	// When set, NewBasePool must install PeakTracker.Tracer(...) on each base
+	// pool's config; otherwise both peak gauges will read 0. When nil,
+	// ReplicaPool uses the tracker installed on each active base pool
+	// (refreshing across Swap), if any.
 	PeakTracker          *peak.Tracker
 	Context              context.Context
 	NewBasePool          func() (ConnectionPool, error)
@@ -213,7 +215,11 @@ func (p *ReplicaPool) PeakTracker() *peak.Tracker { return p.basePool.Load().tra
 func (p *ReplicaPool) ExportDirectPoolStats() {
 	if p.hooks.ExportStats != nil {
 		ref := p.basePool.Load()
-		p.hooks.ExportStats(PoolStats{Stat: ref.pool.Stat(), Peak: ref.tracker})
+		p.hooks.ExportStats(PoolStats{
+			Stat:          ref.pool.Stat(),
+			EnforcedLimit: p.MaxConns(),
+			Peak:          ref.tracker,
+		})
 	}
 }
 

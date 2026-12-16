@@ -126,16 +126,25 @@ func (i *Instance) PeakTracker() *peak.Tracker {
 	return i.tracker
 }
 
-// PoolStats returns an atomic snapshot of the underlying pool's stats and
-// cached peak tracker. Stat is nil until the pool is initialized.
+// PoolStats returns an atomic snapshot of the underlying pool's stats,
+// enforced virtual limit (when resizable), and cached peak tracker. Stat is
+// nil until the pool is initialized.
 func (i *Instance) PoolStats() PoolStats {
 	i.mu.RLock()
 	pool, tracker := i.pool, i.tracker
+	var enforcedLimit int32
+	if i.isResizable {
+		enforcedLimit = i.resizableVirtualLimit
+	}
 	i.mu.RUnlock()
 	if pool == nil {
 		return PoolStats{}
 	}
-	return PoolStats{Stat: pool.Stat(), Peak: tracker}
+	return PoolStats{
+		Stat:          pool.Stat(),
+		EnforcedLimit: enforcedLimit,
+		Peak:          tracker,
+	}
 }
 
 // SetHealthy updates the health snapshot.
