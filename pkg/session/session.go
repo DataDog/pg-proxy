@@ -27,6 +27,7 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/mirror"
 	"github.com/DataDog/pg-proxy/pkg/prepared"
 	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
 const (
@@ -102,6 +103,9 @@ func (s *Session) receiveMessage() (pgproto3.FrontendMessage, error) {
 		// conns (clientNetConn != nil), so a read timeout with no net.Conn is
 		// unexpected — surface it rather than spin.
 		if err != nil && isReadTimeout(err) && s.clientNetConn != nil {
+			if !s.link.held() && !s.discardUntilSync {
+				return nil, err
+			}
 			s.resetDrainReadDeadline()
 			continue
 		}
@@ -142,6 +146,10 @@ type Session struct {
 	// which discards (and then re-grows) any write buffer larger than 1KB on every flush — a
 	// production profile showed that churn in DataRow.Encode dominated the proxy's allocations.
 	clientNetConn net.Conn
+	// clientWriteMu serializes whole-message writes/flushes to clientConn and
+	// clientNetConn between the session goroutine and the async LISTEN/NOTIFY
+	// delivery goroutine so wire frames never interleave.
+	clientWriteMu sync.Mutex
 	// clientReplyBuf is the reusable PG->client forwarding buffer. It is reused across the flushes
 	// of a reply AND retained across replies on this connection so small replies don't re-allocate.
 	// It stays within maxRetainedReplyBufCap so an idle connection never pins a large buffer: a
@@ -209,6 +217,20 @@ type Session struct {
 	mirrorBudget   *mirror.Budget // shared, process-wide byte budget for all mirror queues (set by the listener)
 	mirrorWorker   *mirror.Worker // drains s.mirror onto the shadow DB; started with s.mirror
 	hooksCloseOnce sync.Once
+
+	// Multiplexed LISTEN/UNLISTEN state; stays nil/zero for non-listening sessions.
+	pubsubSub                 *sessionSubscriber
+	pubsubActive              atomic.Bool
+	pubsubEvicted             atomic.Uint32
+	pubsubFatalSent           atomic.Bool
+	pubsubClosedOnRemap       bool
+	pubsubExtendedActive      bool
+	pubsubStmts               map[string]sessionsql.PubSubOp
+	pubsubPortals             map[string]sessionsql.PubSubOp
+	pendingPubSubOps          []sessionsql.PubSubOp
+	pendingPubSubInExplicitTx bool
+	pendingPubSubErrored      bool
+	unsyncedTxEnded           bool
 }
 
 var _ SessionHandle = (*Session)(nil)
@@ -649,6 +671,7 @@ func (s *Session) setLink(backendLink link.Link, tap *mirror.Tap) {
 	s.abortHandle.Store(link.AbortHandleFor(backendLink))
 	s.link = newCheckout(backendLink, tap)
 	s.unnamedStmtOnLink = false
+	s.unsyncedTxEnded = false
 	if backendLink == nil && s.hooks.RoutedLinkChanged != nil {
 		s.hooks.RoutedLinkChanged(nil)
 	}
@@ -796,16 +819,40 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 	if err := s.handleOneMessage(initialMsg); err != nil {
 		return err
 	}
-	for s.link.held() {
+	for s.link.held() || s.pubsubExtendedActive {
 		msg, err := s.receiveMessage()
 		if err != nil {
+			if s.pubsubEvicted.Load() != 0 {
+				s.close(io.EOF)
+				return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
+			}
+			if !s.link.held() && isReadTimeout(err) && s.clientNetConn != nil {
+				if s.ctx.Err() != nil {
+					return nil
+				}
+				_ = s.clientNetConn.SetReadDeadline(time.Time{})
+				if s.pending.Load() != nil {
+					s.handleStateRemapping()
+					if s.pubsubClosedOnRemap {
+						return io.EOF
+					}
+				}
+				continue
+			}
 			if s.clientDisconnected.Load() {
 				err = &clientDisconnectedError{cause: err}
 			}
 			s.close(err)
 			return fmt.Errorf("error receiving client message: %w", err)
 		}
+		if s.pubsubEvicted.Load() != 0 {
+			s.close(io.EOF)
+			return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
+		}
 		if s.handleStateRemapping() {
+			if s.pubsubClosedOnRemap {
+				return io.EOF
+			}
 			return nil
 		}
 		// Terminate must close the session even while the checkout is held.
@@ -829,18 +876,24 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 func (s *Session) rejectWithLoadShedding(msg pgproto3.FrontendMessage) error {
 	pgproxy.Logger().Debug("query rejected by load shedding", "session_id", s.pid)
 	s.recordLoadSheddingRejected()
-	s.clientConn.Send(&pgproto3.ErrorResponse{
+	errResp := &pgproto3.ErrorResponse{
 		Severity: "ERROR",
 		Code:     pgerrcode.InsufficientResources,
 		Message:  "This pg-proxy instance is experiencing high load and has rejected to serve the query as a protection. Please retry.",
-	})
+	}
 	if isExtendedQueryMessage(msg) {
 		s.setDiscardUntilSync(true)
-		s.clientConn.Flush()
+		s.clientWriteMu.Lock()
+		s.clientConn.Send(errResp)
+		_ = s.clientConn.Flush()
+		s.clientWriteMu.Unlock()
 		return s.drainUntilSync()
 	}
+	s.clientWriteMu.Lock()
+	s.clientConn.Send(errResp)
 	s.clientConn.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-	s.clientConn.Flush()
+	_ = s.clientConn.Flush()
+	s.clientWriteMu.Unlock()
 	return nil
 }
 
@@ -856,11 +909,19 @@ func (s *Session) drainUntilSync() error {
 	for s.discardUntilSync {
 		msg, err := s.receiveMessage()
 		if err != nil {
+			if s.pubsubEvicted.Load() != 0 {
+				s.close(io.EOF)
+				return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
+			}
 			if s.clientDisconnected.Load() {
 				err = &clientDisconnectedError{cause: err}
 			}
 			s.close(err)
 			return fmt.Errorf("error receiving client message: %w", err)
+		}
+		if s.pubsubEvicted.Load() != 0 {
+			s.close(io.EOF)
+			return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
 		}
 		if intercepted, err := s.interceptBypassingMessage(msg); intercepted {
 			if err != nil {
@@ -878,7 +939,25 @@ func (s *Session) drainUntilSync() error {
 func (s *Session) receiveAndHandleMessage() error {
 	msg, err := s.clientConn.Receive()
 	if err != nil {
+		if s.pubsubEvicted.Load() != 0 {
+			s.close(io.EOF)
+			return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
+		}
 		if isReadTimeout(err) {
+			// When not draining, always clear a past read deadline (e.g. from a
+			// RemapBackend wake-up whose remap was cancelled before Receive woke)
+			// so Run() can never busy-spin on immediate timeouts.
+			if s.ctx.Err() == nil {
+				if s.clientNetConn != nil {
+					_ = s.clientNetConn.SetReadDeadline(time.Time{})
+				}
+				if s.pending.Load() != nil {
+					s.handleStateRemapping()
+					if s.pubsubClosedOnRemap {
+						return io.EOF
+					}
+				}
+			}
 			// Read deadline set while draining to unblock Receive(); return nil so Run()
 			// re-checks the context and drains.
 			return nil
@@ -892,11 +971,18 @@ func (s *Session) receiveAndHandleMessage() error {
 		s.close(err)
 		return fmt.Errorf("error receiving client message: %w", err)
 	}
+	if s.pubsubEvicted.Load() != 0 {
+		s.close(io.EOF)
+		return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
+	}
 
 	s.recordClientMessageBodyLength(msg)
 
 	// The session may have been reset while waiting for a message.
 	if shouldSkipMessage := s.handleStateRemapping(); shouldSkipMessage {
+		if s.pubsubClosedOnRemap {
+			return io.EOF
+		}
 		return nil
 	}
 
@@ -961,12 +1047,17 @@ const drainMessage = "Pg-proxy session has been terminated. Reconnect to continu
 func (s *Session) drain() error {
 	for {
 		if s.Idle() {
-			s.clientConn.Send(&pgproto3.ErrorResponse{
-				Severity: "FATAL",
-				Code:     pgerrcode.AdminShutdown,
-				Message:  drainMessage,
-			})
-			s.clientConn.Flush()
+			s.closePubSub()
+			if s.pubsubFatalSent.CompareAndSwap(false, true) {
+				s.clientWriteMu.Lock()
+				s.clientConn.Send(&pgproto3.ErrorResponse{
+					Severity: "FATAL",
+					Code:     pgerrcode.AdminShutdown,
+					Message:  drainMessage,
+				})
+				_ = s.clientConn.Flush()
+				s.clientWriteMu.Unlock()
+			}
 			s.close(io.EOF)
 			s.recordDrained()
 			return nil
@@ -997,6 +1088,18 @@ func (s *Session) handleStateRemapping() bool {
 		return false
 	}
 
+	hadActivePubSub := s.pubsubSub != nil || len(s.pendingPubSubOps) > 0 || s.pubsubExtendedActive
+	if hadActivePubSub {
+		// Unsubscribe from the old backend's broker and disconnect the listening
+		// session so the client reconnects to the remapped cluster.
+		s.disconnectPubSubOnRemap()
+		return true
+	}
+	s.resetPendingPubSubTxState()
+	s.pubsubExtendedActive = false
+	s.clearPubSubPortals()
+	s.unsyncedTxEnded = false
+
 	if !s.link.held() {
 		// if the link wasn't busy we can just pretend nothing happened and process the received message
 		return false
@@ -1012,20 +1115,29 @@ func (s *Session) handleStateRemapping() bool {
 
 	// Inform the client about the reset
 	rollbackError := buildTransactionRollbackErrorResponse()
+	readyForQuery := buildReadyForQueryIdleMessage()
+	s.clientWriteMu.Lock()
 	if s.hooks.BackendMessage != nil {
 		s.hooks.BackendMessage(rollbackError)
 	}
 	s.notifyBackendMessage(rollbackError)
 	s.clientConn.Send(rollbackError)
-	readyForQuery := buildReadyForQueryIdleMessage()
 	if s.hooks.BackendMessage != nil {
 		s.hooks.BackendMessage(readyForQuery)
 	}
 	s.notifyBackendMessage(readyForQuery)
 	s.clientConn.Send(readyForQuery)
+	var flushErr error
 	if s.hooks.ClientFlushSucceeded == nil && len(s.observers) == 0 {
-		s.clientConn.Flush()
-	} else if s.flushClientConn() == nil {
+		_ = s.clientConn.Flush()
+	} else {
+		flushErr = s.clientConn.Flush()
+		if flushErr != nil {
+			s.clientDisconnected.Store(true)
+		}
+	}
+	s.clientWriteMu.Unlock()
+	if (s.hooks.ClientFlushSucceeded != nil || len(s.observers) > 0) && flushErr == nil {
 		if s.hooks.ClientFlushSucceeded != nil {
 			s.hooks.ClientFlushSucceeded()
 		}
@@ -1098,6 +1210,10 @@ func (s *Session) handleClientMessage(msg pgproto3.FrontendMessage) error {
 		s.obsVals.traceState.StartRootTrace(msg)
 	}
 
+	if handled, err := s.handlePubSubMessage(msg); handled {
+		return err
+	}
+
 	action, err := s.DecideClientMessageAction(msg)
 	if err != nil {
 		return fmt.Errorf("error processing client message: %w", err)
@@ -1110,6 +1226,7 @@ func (s *Session) handleClientMessage(msg pgproto3.FrontendMessage) error {
 			s.hooks.FrontendMessage(msg)
 		}
 		s.notifyFrontendMessage(msg)
+		s.obsVals.traceState.FinishRootTrace()
 	}
 
 	return s.handleAction(action)
@@ -1125,12 +1242,18 @@ func (s *Session) flushClientConn() error {
 
 func (s *Session) handleAction(action ClientMessageAction) error {
 	s.setDiscardUntilSync(action.DiscardUntilSync)
+	if action.DiscardUntilSync {
+		s.resetPendingPubSubTxState()
+		s.pubsubExtendedActive = false
+		s.clearPubSubPortals()
+	}
 
 	if action.InvalidateUnnamedPreparedStmt {
 		s.invalidateUnnamedStmt()
 	}
 
 	if len(action.ReplyMsgsToClient) > 0 {
+		s.clientWriteMu.Lock()
 		for _, msg := range action.ReplyMsgsToClient {
 			if s.hooks.BackendMessage != nil {
 				s.hooks.BackendMessage(msg)
@@ -1139,6 +1262,7 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 			s.clientConn.Send(msg)
 		}
 		err := s.flushClientConn()
+		s.clientWriteMu.Unlock()
 		if err != nil {
 			return fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
 		}
@@ -1281,6 +1405,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 			return fmt.Errorf("error linking session to a postgres conn: %w", err)
 		}
 		s.attachCheckout(acquired, s.startMirrorTap(acquired.Link))
+		s.pubsubExtendedActive = false
 		if s.hooks.RoutedLinkChanged != nil {
 			s.hooks.RoutedLinkChanged(acquired.Link)
 		}
@@ -1358,8 +1483,11 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 				s.hooks.BackendMessage(parseComplete)
 			}
 			s.notifyBackendMessage(parseComplete)
+			s.clientWriteMu.Lock()
 			s.clientConn.Send(parseComplete)
-			if err := s.flushClientConn(); err != nil {
+			err := s.flushClientConn()
+			s.clientWriteMu.Unlock()
+			if err != nil {
 				return false, fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
 			}
 			if s.hooks.ClientFlushSucceeded != nil {
@@ -1433,6 +1561,7 @@ func (s *Session) handleEnsureUnnamedPreparedStmt(action ClientMessageAction) {
 // restore them.
 func (s *Session) invalidateUnnamedStmt() {
 	s.unnamedStmt = nil
+	delete(s.pubsubStmts, "")
 	if s.paramTypes != nil {
 		s.paramTypes.unnamed = s.paramTypes.unnamed[:0]
 	}
@@ -1536,7 +1665,9 @@ func (s *Session) flushPostgres() (bool, error) {
 		// the partial reply is truncated. Skip when the client is gone (close() won't write to
 		// it either) or when the reply drained cleanly (replyBuf was reset by the last flush).
 		if len(replyBuf) > 0 && !s.clientDisconnected.Load() {
+			s.clientWriteMu.Lock()
 			_, _ = s.clientNetConn.Write(replyBuf)
+			s.clientWriteMu.Unlock()
 		}
 		if pooledBuf != nil {
 			// The last write to the client is done, so no write still reads these buffers.
@@ -1560,7 +1691,9 @@ func (s *Session) flushPostgres() (bool, error) {
 		if len(replyBuf) == 0 {
 			return nil
 		}
+		s.clientWriteMu.Lock()
 		_, err := s.clientNetConn.Write(replyBuf)
+		s.clientWriteMu.Unlock()
 		replyBuf = replyBuf[:0] // keep capacity for the next flush within this call
 		if err != nil {
 			s.clientDisconnected.Store(true)
@@ -1593,6 +1726,57 @@ func (s *Session) flushPostgres() (bool, error) {
 		if err != nil {
 			return discardedUntilSync, fmt.Errorf("error handling postgres message: %w", err)
 		}
+		if action.MarkLinkUnhealthy {
+			if unhealthy, ok := s.link.bare().(interface{ MarkUnhealthy() }); ok {
+				unhealthy.MarkUnhealthy()
+			}
+		}
+		switch m := msg.(type) {
+		case *pgproto3.CommandComplete:
+			switch string(m.CommandTag) {
+			case "COMMIT":
+				s.unsyncedTxEnded = true
+				if len(s.pubsubPortals) > 0 {
+					s.clearPubSubPortals()
+				}
+				if len(s.pendingPubSubOps) > 0 {
+					ops := s.pendingPubSubOps
+					s.resetPendingPubSubTxState()
+					if broker := s.pubsubBroker(); broker != nil {
+						if err := s.applyPubSubOps(broker, ops); err != nil {
+							s.drainCommittedLinkOnPubSubApplyErr(action)
+							return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
+						}
+					}
+				}
+			case "ROLLBACK":
+				// Discard immediately on ROLLBACK so ROLLBACK AND CHAIN and
+				// multi-statement "ROLLBACK; BEGIN; COMMIT;" never apply
+				// ops staged in the rolled-back transaction.
+				s.unsyncedTxEnded = true
+				if len(s.pubsubPortals) > 0 {
+					s.clearPubSubPortals()
+				}
+				if len(s.pendingPubSubOps) > 0 {
+					s.resetPendingPubSubTxState()
+				}
+			case "BEGIN", "START TRANSACTION":
+				s.unsyncedTxEnded = false
+			case "DISCARD ALL":
+				// In PostgreSQL, DISCARD ALL cannot run inside a transaction block
+				// and implicitly runs UNLISTEN *.
+				if s.pubsubSub != nil || len(s.pendingPubSubOps) > 0 || len(s.pubsubPortals) > 0 {
+					s.stopPubSubSubscriber()
+					s.resetPendingPubSubTxState()
+					s.clearPubSubPortals()
+				}
+			}
+		case *pgproto3.ErrorResponse:
+			if len(s.pendingPubSubOps) > 0 {
+				s.resetPendingPubSubTxState()
+				s.pendingPubSubErrored = true
+			}
+		}
 		if s.paramTypes != nil && len(s.paramTypes.describing) > 0 {
 			s.observeBackendMessage(msg)
 		}
@@ -1609,6 +1793,48 @@ func (s *Session) flushPostgres() (bool, error) {
 			if err != nil {
 				return discardedUntilSync, fmt.Errorf("error recording new prepared statement: %w", err)
 			}
+		}
+
+		// Apply or discard staged transactional LISTEN/UNLISTEN operations BEFORE
+		// encoding/flushing ReadyForQuery so implicit-pipeline ops are applied on
+		// PostgreSQL before the client sees ReadyForQuery('I').
+		if action.SetTxStatus != query.NoTxStatus {
+			s.unsyncedTxEnded = false
+			if action.SetTxStatus == query.Idle || action.SetTxStatus == query.InErroredTransaction {
+				s.clearPubSubPortals()
+			}
+			if len(s.pendingPubSubOps) > 0 {
+				switch action.SetTxStatus {
+				case query.InTransaction:
+					s.pendingPubSubInExplicitTx = true
+				case query.InErroredTransaction:
+					s.resetPendingPubSubTxState()
+				case query.Idle:
+					ops := s.pendingPubSubOps
+					inExplicit := s.pendingPubSubInExplicitTx
+					errored := s.pendingPubSubErrored
+					s.resetPendingPubSubTxState()
+					if !inExplicit && !errored {
+						if broker := s.pubsubBroker(); broker != nil {
+							if err := s.applyPubSubOps(broker, ops); err != nil {
+								// Resolve ReadyForQuery on the backend link first so the
+								// healthy idle pooled connection is returned to the pool
+								// instead of being destroyed as tx_open by close().
+								if action.ResolveReplyExpectation {
+									s.link.ResolveNextExpectation()
+								}
+								s.link.HandleReadyForQuery(action.SetTxStatus)
+								if action.ReleaseLinkIfIdle && s.link.Idle() {
+									s.invalidatePendingStmts(false)
+									s.releaseCurrentLink(false)
+								}
+								return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
+							}
+						}
+					}
+				}
+			}
+			s.pendingPubSubErrored = false
 		}
 
 		if action.ProxyMsgToClient != nil {
@@ -1656,6 +1882,7 @@ func (s *Session) flushPostgres() (bool, error) {
 			discardedUntilSync = true
 			pgSkippingUntilSync = true
 			s.invalidatePendingStmts(true)
+			s.resetPendingPubSubTxState()
 		}
 		if action.SetTxStatus != query.NoTxStatus {
 			s.link.HandleReadyForQuery(action.SetTxStatus)
@@ -1697,17 +1924,23 @@ func (s *Session) flushPostgres() (bool, error) {
 // RemapBackend queues a backend for the next message boundary; the last call wins.
 func (s *Session) RemapBackend(backend Backend) {
 	s.reportMu.Lock()
-	defer s.reportMu.Unlock()
 	next := s.pendingRemaps()
 	next.backend = backend
 	s.pending.Store(&next)
 	if s.hooks.BackendChanged != nil {
-		if backend == nil {
+		reportPending := backend
+		if reportPending == nil {
 			// Cancelled: the next boundary keeps the current backend. A nil pending
 			// value marks the applied report.
-			backend = s.backend
+			reportPending = s.backend
 		}
-		s.hooks.BackendChanged(s.backend, backend)
+		s.hooks.BackendChanged(s.backend, reportPending)
+	}
+	s.reportMu.Unlock()
+	// Wake an idle listening session blocked in Receive() so it unsubscribes
+	// from the old backend's broker and disconnects promptly.
+	if backend != nil && s.pubsubActive.Load() && s.clientNetConn != nil {
+		_ = s.clientNetConn.SetReadDeadline(time.Now())
 	}
 }
 
@@ -1791,6 +2024,9 @@ func (s *Session) close(err error) {
 
 	clientDisconnected := s.clientDisconnected.Load()
 
+	// Always unsubscribe from any active LISTEN channels before teardown.
+	s.closePubSub()
+
 	// A client EOF or Terminate received between checkouts bypasses the client
 	// monitor. Release closes the link when that disconnect leaves it non-idle.
 	s.releaseCurrentLink(clientDisconnected)
@@ -1808,11 +2044,13 @@ func (s *Session) close(err error) {
 	}
 	// The underlying conn is closed by the parent listener
 	var cde *clientDisconnectedError
-	suppressCloseError := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &cde)
+	suppressCloseError := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &cde) || s.pubsubFatalSent.Load()
 	if !suppressCloseError {
 		s.recordCloseError(err)
+		s.clientWriteMu.Lock()
 		s.clientConn.Send(closeErrorResponse(err))
 		_ = s.clientConn.Flush()
+		s.clientWriteMu.Unlock()
 	}
 }
 
