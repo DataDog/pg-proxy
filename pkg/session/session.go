@@ -524,7 +524,8 @@ func (s *Session) TraceState() *query.TraceState {
 	return s.obsVals.traceState
 }
 
-// CurrentLink and Backend take no lock. Call them on the session goroutine.
+// CurrentLink, Backend and ReadStates take no lock. Call them on the session
+// goroutine. PendingBackend is an atomic load and is safe from any goroutine.
 func (s *Session) CurrentLink() link.Link { return s.link.bare() }
 func (s *Session) ClientDisconnected() bool {
 	return s.clientDisconnected.Load()
@@ -542,7 +543,6 @@ func (s *Session) PendingBackend() Backend {
 	return nil
 }
 
-// ReadStates takes no lock. Call it on the session goroutine.
 func (s *Session) ReadStates() []ReadStateConfig {
 	return readStatesToConfig(s.currentReadStates())
 }

@@ -68,8 +68,20 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 
 Embedders that need to observe protocol traffic or attach per-checkout metadata (such as the exact pool selected after replica fallback and the effective PostgreSQL role) configure two complementary hooks:
 
-- `backend.Config.CheckoutAnnotator`: runs once per checkout with a value `session.CheckoutMeta` (containing `ClusterName`, `Pool`, `EffectiveRole`, `Rerouted`, and `ForReadQuery`) and returns an optional annotation stored in `CheckoutMeta.Annotation`. `EffectiveRole` is the passthrough role when a `RoleSessionFactory` sets it, and otherwise the user the connection logged in as. It never receives the underlying `link.Link` or `*pgxpool.Conn`. Panics are recovered, logged, and counted via `pg_proxy.backend.checkout_annotator_panic`.
+- `backend.Config.CheckoutAnnotator`: runs once per checkout with a `session.CheckoutMeta` value (containing `ClusterName`, `Pool`, `EffectiveRole`, `Rerouted`, and `ForReadQuery`) and returns an optional annotation stored in `CheckoutMeta.Annotation`. `EffectiveRole` is the passthrough role when a `RoleSessionFactory` sets it, and otherwise the user the connection logged in as. It never receives the underlying `link.Link` or `*pgxpool.Conn`. Panics are recovered, logged, and counted via `pg_proxy.backend.checkout_annotator_panic`.
 - `server.RuntimeConfig.Observers`: a slice of `server.SessionObserverFactory` functions composed in registration order. Each returned `session.Observer` (embed `session.NoopObserver` to implement only the callbacks needed) runs synchronously on the session goroutine with no session locks held, receiving `OnCheckout(CheckoutMeta)`, `OnFrontendMessage`, `OnBackendMessage`, `OnClientFlushSucceeded`, `OnRelease`, and `OnClosed`. A panic in any observer callback is recovered, disables only that observer, calls its `OnClosed` once, and emits `pg_proxy.session.observer_panic`; the session and remaining observers continue unaffected.
+
+### Migrating from the removed APIs
+
+| Removed | Replacement |
+| --- | --- |
+| `Hooks.FrontendMessage`, `BackendMessage`, `ClientFlushSucceeded`, `Closed` | `Observer.OnFrontendMessage`, `OnBackendMessage`, `OnClientFlushSucceeded`, `OnClosed` |
+| `Hooks.LinkChanged`, `RoutedLinkChanged` | `Observer.OnCheckout` and `OnRelease` |
+| `backend.LinkDecorator` and `session.Config.DecorateLink` | `backend.Config.CheckoutAnnotator`, with the selected pool in `CheckoutMeta.Pool` |
+| `server.SessionExtensions` and `SessionExtensionsFactory` | `server.RuntimeConfig.Observers` |
+| `Backend.Acquire` | `Backend.Checkout` |
+
+`Hooks.BackendChanged`, `ReadStatesChanged` and `DiscardChanged` have no replacement callback; they were removed on purpose, because their lock-ordering rules are what this API removes. An observer that needs this state can read `Session.Backend`, `ReadStates` and `DiscardUntilSync` from its callbacks, which run on the session goroutine. Remaps are visible there after they apply, at the next message boundary.
 
 ## Logical databases
 

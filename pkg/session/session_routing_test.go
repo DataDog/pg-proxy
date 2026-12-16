@@ -631,8 +631,8 @@ func TestRemapBackendNilCancelsQueuedBackend(t *testing.T) {
 	assert.Same(t, heldLink, session.CurrentLink())
 }
 
-// Read-states and backend remaps queued before one boundary apply together: read
-// states first, then the backend, which aborts the held transaction once.
+// Read-states and backend remaps queued before one boundary apply together, and
+// the backend remap aborts the held transaction once.
 func TestQueuedRemapsApplyTogether(t *testing.T) {
 	session, fakeClient, fakePg, _, closer := newRunningTestSessionWithBackend(t)
 	defer closer()
