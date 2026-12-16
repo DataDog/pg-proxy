@@ -285,6 +285,9 @@ func verifyProxyPoolStats(t *testing.T, backendURL string) {
 			}
 			tags := []string{"database:" + cfg.databases["primary"].ConnConfig.Database, "database_cluster:local"}
 			want := map[string][][]string{pgproxy.MetricName("pg_proxy.sessions.waiting"): {tags}}
+			for _, name := range []string{"broker_connections", "subscribed_channels", "subscriber_sessions"} {
+				want[pgproxy.MetricName("pg_proxy.pubsub."+name)] = [][]string{tags}
+			}
 			poolTags := append(slices.Clone(tags), "direct_pool:false")
 			for _, name := range []string{"pool_total", "pool_acquired", "pool_acquired_total", "pool_idle", "pool_constructing", "pool_max"} {
 				want[pgproxy.MetricName("pg_proxy.connections."+name)] = [][]string{poolTags}

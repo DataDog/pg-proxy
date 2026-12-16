@@ -640,3 +640,50 @@ func TestSessionLimitConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestListenNotifyConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		enabled      *bool
+		maxChannels  int32
+		maxSubs      int32
+		queueSize    int32
+		wantDisabled bool
+		invalid      string
+	}{
+		{name: "defaults", wantDisabled: false},
+		{name: "explicitly enabled", enabled: new(true), maxChannels: 500, maxSubs: 25, queueSize: 64, wantDisabled: false},
+		{name: "disabled", enabled: new(false), wantDisabled: true},
+		{name: "negative max_channels_per_db", maxChannels: -1, invalid: "proxy.max_channels_per_db"},
+		{name: "negative max_subscriptions_per_session", maxSubs: -1, invalid: "proxy.max_subscriptions_per_session"},
+		{name: "negative subscriber_queue_size", queueSize: -1, invalid: "proxy.subscriber_queue_size"},
+	} {
+		for _, format := range []string{"json", "yaml"} {
+			t.Run(format+"/"+tc.name, func(t *testing.T) {
+				shared := ossConfig()
+				shared.Proxy.ListenNotifyEnabled = tc.enabled
+				shared.Proxy.MaxChannelsPerDB = tc.maxChannels
+				shared.Proxy.MaxSubscriptionsPerSession = tc.maxSubs
+				shared.Proxy.SubscriberQueueSize = tc.queueSize
+				var data []byte
+				var err error
+				if format == "json" {
+					data, err = json.Marshal(shared)
+				} else {
+					data, err = yaml.Marshal(shared)
+				}
+				require.NoError(t, err)
+				cfg, err := parseConfig([]string{"-config", writeConfig(t, format, string(data)), "-telemetry", "none"})
+				if tc.invalid != "" {
+					require.ErrorContains(t, err, tc.invalid)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantDisabled, cfg.listenNotifyDisabled)
+				require.Equal(t, int(tc.maxChannels), cfg.maxChannelsPerDB)
+				require.Equal(t, int(tc.maxSubs), cfg.maxSubscriptionsPerSession)
+				require.Equal(t, int(tc.queueSize), cfg.subscriberQueueSize)
+			})
+		}
+	}
+}

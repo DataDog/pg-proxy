@@ -362,6 +362,10 @@ func (cfg config) withSharedConfig(shared pgconfig.Config) (config, error) {
 	}
 	cfg.clientDisconnectTimer = shared.Proxy.ClientDisconnectTimer
 	cfg.replyBufferPool = shared.Proxy.ReplyBufferPool
+	cfg.listenNotifyDisabled = shared.Proxy.ListenNotifyEnabled != nil && !*shared.Proxy.ListenNotifyEnabled
+	cfg.maxChannelsPerDB = int(shared.Proxy.MaxChannelsPerDB)
+	cfg.maxSubscriptionsPerSession = int(shared.Proxy.MaxSubscriptionsPerSession)
+	cfg.subscriberQueueSize = int(shared.Proxy.SubscriberQueueSize)
 	issues = append(issues, cfg.validateSettings())
 	// A TLS load error already explains the missing certificate. Still check the
 	// listener address, using the requested authentication policy to avoid cascades.

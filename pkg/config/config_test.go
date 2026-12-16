@@ -138,3 +138,20 @@ func TestEmptyConfigSections(t *testing.T) {
 		t.Fatalf("empty config did not round-trip: %v", err)
 	}
 }
+
+func TestListenNotifySettings(t *testing.T) {
+	fromYAML, err := ReadYAML(strings.NewReader("proxy:\n  listen_notify_enabled: false\n  max_channels_per_db: 50\n  max_subscriptions_per_session: 10\n  subscriber_queue_size: 64\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromJSON, err := ReadJSON(strings.NewReader(`{"proxy":{"listenNotifyEnabled":false,"maxChannelsPerDB":50,"maxSubscriptionsPerSession":10,"subscriberQueueSize":64}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fromYAML.Proxy.ListenNotifyEnabled == nil || *fromYAML.Proxy.ListenNotifyEnabled {
+		t.Fatal("expected listen_notify_enabled=false from YAML")
+	}
+	if !reflect.DeepEqual(fromYAML.Proxy, fromJSON.Proxy) {
+		t.Fatalf("YAML and JSON listen/notify settings differ: %+v vs %+v", fromYAML.Proxy, fromJSON.Proxy)
+	}
+}

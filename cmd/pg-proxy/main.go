@@ -32,6 +32,7 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/listener"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/protocol"
+	"github.com/DataDog/pg-proxy/pkg/pubsub"
 	"github.com/DataDog/pg-proxy/pkg/server"
 	"github.com/DataDog/pg-proxy/pkg/session"
 	"github.com/DataDog/pg-proxy/pkg/topology"
@@ -62,7 +63,11 @@ type config struct {
 	clusters            map[string]pgconfig.Cluster // Primary and replica database names.
 	logicalDatabases    map[string]topology.LogicalDatabase
 
-	clientDisconnectTimer bool // see pgconfig.ProxySettings.ClientDisconnectTimer
+	clientDisconnectTimer      bool // see pgconfig.ProxySettings.ClientDisconnectTimer
+	listenNotifyDisabled       bool // inverted so zero value enables LISTEN/NOTIFY
+	maxChannelsPerDB           int
+	maxSubscriptionsPerSession int
+	subscriberQueueSize        int
 }
 
 func main() {
@@ -122,6 +127,15 @@ func (c config) validateSettings() error {
 	}
 	if c.messageBufferSize < 0 {
 		issues = append(issues, errors.New("postgres_msg_buffer_size must not be negative"))
+	}
+	if c.maxChannelsPerDB < 0 {
+		issues = append(issues, errors.New("proxy.max_channels_per_db must not be negative"))
+	}
+	if c.maxSubscriptionsPerSession < 0 {
+		issues = append(issues, errors.New("proxy.max_subscriptions_per_session must not be negative"))
+	}
+	if c.subscriberQueueSize < 0 {
+		issues = append(issues, errors.New("proxy.subscriber_queue_size must not be negative"))
 	}
 	for _, section := range []struct {
 		name string
@@ -366,10 +380,19 @@ func openBackend(ctx context.Context, cfg config, name string) (*backend.Runtime
 	for i, database := range databases {
 		resets[i] = cfg.resets[database]
 	}
+	var psCfg *pubsub.Config
+	if !cfg.listenNotifyDisabled {
+		psCfg = &pubsub.Config{
+			MaxChannels:                cfg.maxChannelsPerDB,
+			MaxSubscriptionsPerSession: cfg.maxSubscriptionsPerSession,
+			SubscriberQueueSize:        cfg.subscriberQueueSize,
+		}
+	}
 	return backend.New(backend.Config{
 		ClusterName: name, PrimaryDatabaseName: cfg.databases[cluster.Primary].ConnConfig.Database,
 		Primary: pools[0], Replicas: pools[1:], ParameterStatuses: statuses[0],
 		PrimaryReset: resets[0], ReplicaResets: resets[1:],
+		PubSub: psCfg,
 	}), nil
 }
 

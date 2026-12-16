@@ -112,6 +112,18 @@ type ProxySettings struct {
 	// a pool that all sessions share, so that replies of many rows do not grow a
 	// new buffer each time. Off by default.
 	ReplyBufferPool bool `mapstructure:"reply_buffer_pool" json:"replyBufferPool,omitempty" yaml:"reply_buffer_pool,omitempty"`
+	// ListenNotifyEnabled enables multiplexed LISTEN/UNLISTEN support using at
+	// most one dedicated primary backend connection per cluster. Nil defaults to true.
+	ListenNotifyEnabled *bool `mapstructure:"listen_notify_enabled" json:"listenNotifyEnabled,omitempty" yaml:"listen_notify_enabled,omitempty"`
+	// MaxChannelsPerDB caps distinct LISTEN channels per cluster broker.
+	// Zero uses the default (1000).
+	MaxChannelsPerDB int32 `mapstructure:"max_channels_per_db" json:"maxChannelsPerDB,omitempty" yaml:"max_channels_per_db,omitempty"`
+	// MaxSubscriptionsPerSession caps active LISTEN channels per client session.
+	// Zero uses the default (100).
+	MaxSubscriptionsPerSession int32 `mapstructure:"max_subscriptions_per_session" json:"maxSubscriptionsPerSession,omitempty" yaml:"max_subscriptions_per_session,omitempty"`
+	// SubscriberQueueSize bounds buffered notifications per subscribed session
+	// before a slow subscriber is evicted. Zero uses the default (128).
+	SubscriberQueueSize int32 `mapstructure:"subscriber_queue_size" json:"subscriberQueueSize,omitempty" yaml:"subscriber_queue_size,omitempty"`
 }
 
 // Proxy contains listener settings and TLS certificate file paths.

@@ -21,6 +21,7 @@ import (
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/pool"
+	"github.com/DataDog/pg-proxy/pkg/pubsub"
 	"github.com/DataDog/pg-proxy/pkg/session"
 )
 
@@ -87,6 +88,9 @@ type Config struct {
 	// A missing entry, like the zero ResetPolicy, resets on every release.
 	PrimaryReset  link.ResetPolicy
 	ReplicaResets []link.ResetPolicy
+	// PubSub enables multiplexed LISTEN/UNLISTEN support using at most one
+	// dedicated primary connection outside the transaction pool. Nil disables it.
+	PubSub *pubsub.Config
 }
 
 // Runtime owns routing and connection checkout for one logical database cluster.
@@ -107,11 +111,13 @@ type Runtime struct {
 	linkDecorator       LinkDecorator
 	primaryReset        link.ResetPolicy
 	replicaResets       []link.ResetPolicy
+	broker              *pubsub.Broker
 }
 
 var (
 	_ session.Backend         = (*Runtime)(nil)
 	_ session.CheckoutBackend = (*Runtime)(nil)
+	_ session.PubSubBackend   = (*Runtime)(nil)
 )
 
 // PoolSelector selects the primary or a replica pool for a checkout.
@@ -132,6 +138,25 @@ func New(cfg Config) *Runtime {
 	if linkFactory == nil {
 		linkFactory = link.New
 	}
+	var broker *pubsub.Broker
+	if cfg.PubSub != nil {
+		psCfg := *cfg.PubSub
+		if psCfg.Dial == nil {
+			psCfg.Dial = pubsub.NewPGDialer(pool.PGXPoolConfig(cfg.Primary))
+		}
+		if len(psCfg.MetricTags) == 0 {
+			psCfg.MetricTags = []string{
+				"database:" + cfg.PrimaryDatabaseName,
+				"database_cluster:" + cfg.ClusterName,
+			}
+		}
+		if psCfg.Dial != nil {
+			broker = pubsub.NewBroker(psCfg)
+		} else {
+			pgproxy.Logger().Warn("listen/notify enabled on backend but primary pool does not expose a dialer",
+				"cluster", cfg.ClusterName)
+		}
+	}
 	return &Runtime{
 		selector: &PoolSelector{
 			primary:     cfg.Primary,
@@ -151,6 +176,7 @@ func New(cfg Config) *Runtime {
 		linkDecorator:       cfg.LinkDecorator,
 		primaryReset:        cfg.PrimaryReset,
 		replicaResets:       append([]link.ResetPolicy(nil), cfg.ReplicaResets...),
+		broker:              broker,
 	}
 }
 
@@ -168,6 +194,9 @@ func (r *Runtime) resetPolicy(replica int) link.ResetPolicy {
 
 // PrimaryPool returns the primary pool for app-owned lifecycle integrations such as probers.
 func (r *Runtime) PrimaryPool() pool.Pool { return r.selector.primary }
+
+// PubSubBroker returns this cluster's multiplexed LISTEN/NOTIFY broker, or nil if disabled.
+func (r *Runtime) PubSubBroker() *pubsub.Broker { return r.broker }
 
 // ParameterStatuses returns the cached primary backend parameter statuses.
 func (r *Runtime) ParameterStatuses() map[string]string { return r.parameterStatuses }
@@ -439,16 +468,22 @@ func (r *Runtime) exportStats() {
 		case <-ticker.C:
 			_ = pgproxy.Metrics().Gauge("pg_proxy.sessions.waiting", float64(r.SessionsWaiting()), tags, 1)
 			r.selector.primary.ExportStats(tags)
+			if r.broker != nil {
+				r.broker.ExportStats()
+			}
 		case <-r.stopExportStats:
 			return
 		}
 	}
 }
 
-// Close stops stats export and closes all pools.
+// Close stops stats export, closes the LISTEN/NOTIFY broker, and closes all pools.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
 		close(r.stopExportStats)
+		if r.broker != nil {
+			r.broker.Close()
+		}
 		for _, replica := range r.selector.replicas {
 			replica.Close()
 		}

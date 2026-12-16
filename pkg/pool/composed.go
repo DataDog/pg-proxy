@@ -134,3 +134,26 @@ func (p *DirectOnlyPool) Reset() { p.Direct.Reset() }
 
 // ConnectionPool returns the underlying physical pool.
 func (p *PGXPool) ConnectionPool() ConnectionPool { return p.pool }
+
+// PGXPoolConfig extracts the underlying pgxpool.Config from p when p wraps a
+// PGXPool (directly or via FallbackPool.Primary), or returns nil.
+// Zero-value *pgxpool.Pool stubs used in tests panic inside Config(), so this
+// mirrors Acquire's panic guard until PGXPool drops direct zero-value stubs.
+func PGXPoolConfig(p Pool) (cfg *pgxpool.Config) {
+	defer func() {
+		if recover() != nil {
+			cfg = nil
+		}
+	}()
+	switch p := p.(type) {
+	case *PGXPool:
+		if p != nil && p.pool != nil {
+			return p.pool.Config()
+		}
+	case *FallbackPool:
+		if p != nil {
+			return PGXPoolConfig(p.Primary)
+		}
+	}
+	return nil
+}
