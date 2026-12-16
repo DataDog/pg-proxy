@@ -58,3 +58,14 @@ Traffic mirroring can drop copies when queues are full, replay fails, or session
 ## SCRAM channel binding is not implemented
 
 PG Proxy's built-in SCRAM helper offers `SCRAM-SHA-256`, but not `SCRAM-SHA-256-PLUS`. Clients that require channel binding cannot authenticate through this helper. TLS connections are supported separately. See [Authentication and TLS](../explanation/authentication.md) for how these pieces fit together.
+
+## Multiplexed `LISTEN` and `NOTIFY` boundaries
+
+PG Proxy multiplexes direct `LISTEN <channel>`, `UNLISTEN <channel>`, and `UNLISTEN *` statements (in both the simple and extended query protocols) over at most one dedicated primary connection per cluster. A few constraints apply:
+
+- **Indirect `LISTEN` is not multiplexed.** A `LISTEN` executed inside a PL/pgSQL function, trigger, or `DO` block runs on a pooled backend connection. If that backend later emits an unexpected `NotificationResponse`, PG Proxy drops it and closes that backend connection on release instead of returning it to the pool.
+- **Lossless disconnect on failure or lag.** If the broker's dedicated primary connection drops (for example during primary failover), PG Proxy disconnects all currently subscribed client sessions with `FATAL 57P01` so clients reconnect and run a catch-up query rather than silently missing notifications. Likewise, if a client fails to drain notifications and fills its bounded queue (`proxy.subscriber_queue_size`), PG Proxy evicts and disconnects that slow session without blocking healthy subscribers.
+- **`pg_listening_channels()` reflects pooled backends.** Querying `pg_listening_channels()` runs on a pooled backend connection and does not list channels registered on the proxy's broker.
+- **Multi-statement mixing.** Queries that mix `LISTEN`/`UNLISTEN` with other SQL statements in a single simple-query string—including mixed driver reset batches such as `asyncpg`'s `SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;`—are not intercepted by the broker (whereas standalone `UNLISTEN *` and `DISCARD ALL` do clear broker subscriptions). Send `LISTEN`/`UNLISTEN` statements separately or in a multi-statement batch containing only `LISTEN`/`UNLISTEN` commands.
+- **Mid-transaction delivery.** `NotificationResponse` messages may be delivered immediately while the client has an open transaction (`BEGIN`), whereas native PostgreSQL defers delivery until `COMMIT` or `ROLLBACK`.
+- **Subtransactions (`SAVEPOINT`).** Staged `LISTEN`/`UNLISTEN` statements are tracked per top-level transaction (`COMMIT`/`ROLLBACK`), not per `SAVEPOINT`. `ROLLBACK TO SAVEPOINT` discards all staged `LISTEN`/`UNLISTEN` commands in the current transaction rather than rolling back only to the savepoint.

@@ -112,9 +112,13 @@ A map from the name clients connect to, to its routing.
 | `postgres_msg_buffer_size` | `postgresMsgBufferSize` | `10240` | Bytes of PostgreSQL replies the proxy buffers before it flushes them to the client. |
 | `client_disconnect_timer` | `clientDisconnectTimer` | `false` | How each session checks for a client that disconnects during a backend checkout. `false` starts a goroutine and a ticker for each checkout. `true` keeps one timer for the session and arms it for each checkout. Both check every 100 ms and act the same way on a disconnect. |
 | `reply_buffer_pool` | `replyBufferPool` | `false` | `true` lets a reply of 512 bytes or more continue in a buffer from a pool that all sessions share, so that replies of many rows do not allocate a new buffer each time. `false` keeps one buffer of at most 1 KiB for each session, and a larger reply grows its own buffer. |
+| `listen_notify_enabled` | `listenNotifyEnabled` | `true` | Enable multiplexed `LISTEN`/`UNLISTEN` support using at most one dedicated primary connection per cluster. Set to `false` to disable. |
+| `max_channels_per_db` | `maxChannelsPerDB` | `1000` | Maximum distinct `LISTEN` channels per cluster broker. Zero uses the default. |
+| `max_subscriptions_per_session` | `maxSubscriptionsPerSession` | `100` | Maximum active `LISTEN` channels per client session. Zero uses the default. |
+| `subscriber_queue_size` | `subscriberQueueSize` | `128` | Bounded notification queue size per subscribed session before the slow subscriber is evicted. Zero uses the default. |
 | `jwt_auth_enabled` | `jwtAuthEnabled` | `false` | Not supported by the binary; `true` fails startup. |
 
-Negative session limits fail startup. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../how-to/set-pool-limits.md).
+Negative session or `LISTEN`/`NOTIFY` limits fail startup. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../how-to/set-pool-limits.md).
 
 ## `users`
 

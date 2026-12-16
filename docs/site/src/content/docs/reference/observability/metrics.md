@@ -76,7 +76,7 @@ These names use the prefix `datadog.pg_proxy.` and are emitted through the proce
 | --- | --- | --- |
 | `sessions.waiting` | Gauge | Sessions currently waiting for backend checkout, exported every 2 seconds with the [connection-pool gauges](#connection-pool-gauges). |
 | `sessions.connect_wait_us` | Distribution | Time through a successful backend acquisition, in microseconds. Failed acquisitions are not included. |
-| `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse; includes a `state` tag. |
+| `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse (including `state:unhealthy` after an unexpected `NotificationResponse` from an indirect `LISTEN`); includes a `state` tag. |
 | `sessions.connections.guc_reset_failure` | Count | Failed resets before connection reuse. The reset runs `RESET ALL`; without role management it first runs `RESET SESSION AUTHORIZATION` and `RESET ROLE`. |
 | `sessions.connections.reset` | Count | Releases that reach the reset decision, one each, with `outcome:reset` or `outcome:skipped` and a `reason` tag (see below). A release that closes its connection first, such as one left in an unsafe state, is not counted. |
 | `sessions.connections.reset.latency_us` | Distribution | Time to send the reset and read its reply, in microseconds, including the `audit` check. Only releases whose reset succeeded; tagged with `reason`, and `check` when present. |
@@ -117,6 +117,19 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 | `mirror.worker.stop_abandoned` | The worker still had not stopped after the second waiting period. |
 
 These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../explanation/traffic-mirroring.md).
+
+## Multiplexed `LISTEN` / `NOTIFY`
+
+These metrics use the prefix `datadog.pg_proxy.pubsub.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>`. The gauges are updated on subscription/connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
+
+| Name after prefix | Type | Measurement |
+| --- | --- | --- |
+| `broker_connections` | Gauge | Active dedicated broker connections for the cluster (`0` or `1`). |
+| `subscribed_channels` | Gauge | Distinct channels currently listened to by the cluster's broker. |
+| `subscriber_sessions` | Gauge | Client sessions with at least one active subscription on the cluster's broker. |
+| `notifications_fanned_out` | Count | Notification deliveries enqueued to subscribed client sessions. |
+| `slow_subscriber_evictions` | Count | Subscribed sessions evicted because their notification queue overflowed or their client write failed or timed out. |
+| `broker_disconnects` | Count | Unexpected broker primary connection drops that evicted subscribed sessions. |
 
 ## Trace operations
 

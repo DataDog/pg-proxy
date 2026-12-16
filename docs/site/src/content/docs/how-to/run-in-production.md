@@ -164,4 +164,4 @@ Clients must reconnect when a connection closes. Most driver pools do this autom
 
 ## 8. Check compatibility before go-live
 
-Transaction pooling changes the lifetime of session state. Session-level `SET`, session-level advisory locks, `LISTEN`, and temporary tables do not behave as they do on a dedicated connection. Review [Transaction-pooling compatibility](../reference/compatibility.md) and [Limitations](../reference/limitations.md) against your application before switching traffic.
+Transaction pooling changes the lifetime of session state. Session-level `SET`, session-level advisory locks, and temporary tables do not behave as they do on a dedicated connection, and `LISTEN` / `UNLISTEN` runs through the proxy's multiplexed broker rather than pinning a backend connection. Review [Transaction-pooling compatibility](../reference/compatibility.md) and [Limitations](../reference/limitations.md) against your application before switching traffic.

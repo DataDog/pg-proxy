@@ -20,7 +20,7 @@ A client session is not a dedicated PostgreSQL connection. The next transaction 
 | SQL `PREPARE` / `EXECUTE` | Not covered by the protocol-level mapping. Do not rely on these statements across transactions. |
 | Session-level advisory locks | Do not use them as locks owned by the client session. Use transaction-level advisory locks where appropriate. |
 | Temporary tables | Do not rely on a temporary table being available in a later transaction or automatically removed on release. |
-| Session-scoped subscriptions such as `LISTEN` | Require connection affinity that transaction pooling does not provide. |
+| `LISTEN` / `UNLISTEN` / `NOTIFY` | Supported through multiplexed `LISTEN` / `UNLISTEN` / `UNLISTEN *` (enabled by default; see [Multiplexed `LISTEN` and `NOTIFY`](../explanation/pooling.md#multiplexed-listen-and-notify)). `NOTIFY` and `pg_notify()` run as normal transactional SQL. Do not execute `LISTEN` indirectly inside functions or `DO` blocks. |
 
 For example, keep a query-specific setting and the query in the same transaction:
 
