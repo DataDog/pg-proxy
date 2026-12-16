@@ -67,8 +67,8 @@ func exportPoolStats(stats *pgxpool.Stat, tags []string, isDirectPool bool, maxC
 		// above pool_acquired across exports means the tracker's count leaked,
 		// with one exception: a replica pool's shared PeakTracker spans its
 		// swaps, while stats come from the current pool only. Until a replaced
-		// connections are released, tracked can exceed pool_acquired, and the
-		// peak can exceed pool_max for up to peak.Window longer.
+		// pool's connections are released, tracked can exceed pool_acquired,
+		// and the peak can exceed pool_max for up to peak.Window longer.
 		snapshot := tracker.Snapshot()
 		_ = metrics.Gauge("pg_proxy.connections.pool_acquired_peak", float64(snapshot.Peak), tags, 1)
 		_ = metrics.Gauge("pg_proxy.connections.pool_acquired_tracked", float64(snapshot.Current), tags, 1)
