@@ -1735,6 +1735,10 @@ func (s *Session) flushPostgres() (bool, error) {
 				}
 			case "BEGIN", "START TRANSACTION":
 				s.unsyncedTxEnded = false
+			case "CLOSE CURSOR":
+				if len(s.backendPortals) > 0 {
+					clear(s.backendPortals)
+				}
 			case "DISCARD ALL":
 				// In PostgreSQL, DISCARD ALL cannot run inside a transaction block
 				// and implicitly runs UNLISTEN *.

@@ -2185,3 +2185,95 @@ func TestSessionBindListenRejectsBackendNamedPortalCollision(t *testing.T) {
 	require.Empty(t, s.pubsubPortals)
 	require.Empty(t, fc.Queries())
 }
+
+func TestSessionBindListenAfterSQLCloseCursor(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := pubsub.NewBroker(pubsub.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	be := &pubsubTestBackend{
+		broker: broker,
+		acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+			proxyPg, fakePg := net.Pipe()
+			go func() {
+				defer fakePg.Close()
+				pgBe := pgproto3.NewBackend(fakePg, fakePg)
+				txStatus := byte('I')
+				for {
+					msg, err := pgBe.Receive()
+					if err != nil {
+						return
+					}
+					switch m := msg.(type) {
+					case *pgproto3.Query:
+						switch m.String {
+						case "BEGIN":
+							txStatus = 'T'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+						case "CLOSE p1":
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("CLOSE CURSOR")})
+						case "COMMIT":
+							txStatus = 'I'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+						}
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					case *pgproto3.Parse:
+						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Bind:
+						pgBe.Send(&pgproto3.BindComplete{})
+					case *pgproto3.Sync:
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					}
+				}
+			}()
+			t.Cleanup(func() { _ = proxyPg.Close() })
+			return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+		},
+	}
+
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Bind SELECT 1 to named backend portal "p1", then close it via SQL CLOSE.
+	fe.Send(&pgproto3.Parse{Query: "SELECT 1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Query{String: "CLOSE p1"})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	require.Equal(t, "CLOSE CURSOR", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('T'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	// Reusing portal "p1" for prepared LISTEN ch must succeed without a false 42P03 error.
+	fe.Send(&pgproto3.Parse{Name: "l1", Query: "LISTEN ch"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Execute{Portal: "p1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 4)
+	require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+	require.IsType(t, &pgproto3.BindComplete{}, r[1])
+	require.Equal(t, "LISTEN", string(r[2].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('T'), r[3].(*pgproto3.ReadyForQuery).TxStatus)
+
+	fe.Send(&pgproto3.Query{String: "COMMIT"})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	require.Equal(t, "COMMIT", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+	require.Equal(t, []string{`LISTEN "ch"`}, fc.Queries())
+}
