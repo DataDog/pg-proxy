@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
@@ -703,4 +704,78 @@ func TestBrokerApplyOpsAtomicAndRollback(t *testing.T) {
 		require.Equal(t, 1, broker.SubscriptionCount(sub1))
 		require.Equal(t, 0, broker.SubscriptionCount(sub2), "failed batch must not partially subscribe")
 	}
+}
+
+func TestBrokerEnsureConnectedRelease(t *testing.T) {
+	var mu sync.Mutex
+	var conns []*fakeConn
+	broker := NewBroker(Config{
+		HeartbeatInterval: 10 * time.Millisecond,
+		Dial: func(ctx context.Context) (Conn, error) {
+			fc := newFakeConn()
+			fc.autoReply = false
+			fc.onQuery = func(sql string, c *fakeConn) {
+				if sql == heartbeatQuery {
+					c.push(&pgproto3.RowDescription{}, nil)
+					c.push(&pgproto3.DataRow{Values: [][]byte{[]byte("f")}}, nil)
+					c.push(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}, nil)
+					c.push(&pgproto3.ReadyForQuery{TxStatus: 'I'}, nil)
+					return
+				}
+				tag := "LISTEN"
+				if strings.HasPrefix(sql, "UNLISTEN") {
+					tag = "UNLISTEN"
+				}
+				c.push(&pgproto3.CommandComplete{CommandTag: []byte(tag)}, nil)
+				c.push(&pgproto3.ReadyForQuery{TxStatus: 'I'}, nil)
+			}
+			mu.Lock()
+			conns = append(conns, fc)
+			mu.Unlock()
+			return fc, nil
+		},
+	})
+	defer broker.Close()
+
+	// Releasing an unused EnsureConnected closes the connection and leaks 0 goroutines.
+	release, err := broker.EnsureConnected(t.Context())
+	require.NoError(t, err)
+	connected, chs, subs := broker.Stats()
+	require.True(t, connected)
+	require.Equal(t, 0, chs)
+	require.Equal(t, 0, subs)
+
+	release()
+	release() // idempotent
+	require.True(t, conns[0].closed.Load())
+	connected, _, _ = broker.Stats()
+	require.False(t, connected)
+	goleak.VerifyNone(t)
+
+	// Releasing after a subscriber registers keeps the connection open.
+	release, err = broker.EnsureConnected(t.Context())
+	require.NoError(t, err)
+	sub := newTestSub(8)
+	require.NoError(t, broker.Subscribe(t.Context(), sub, "orders"))
+	require.Len(t, conns, 2)
+
+	release()
+	require.False(t, conns[1].closed.Load())
+	connected, chs, subs = broker.Stats()
+	require.True(t, connected)
+	require.Equal(t, 1, chs)
+	require.Equal(t, 1, subs)
+
+	// An active preflight keeps the connection open across Unsubscribe until released.
+	release, err = broker.EnsureConnected(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, broker.Unsubscribe(t.Context(), sub, "orders"))
+	require.False(t, conns[1].closed.Load())
+	require.Equal(t, []string{`LISTEN "orders"`, `UNLISTEN "orders"`}, conns[1].Queries())
+
+	release()
+	require.True(t, conns[1].closed.Load())
+	connected, _, _ = broker.Stats()
+	require.False(t, connected)
+	goleak.VerifyNone(t)
 }

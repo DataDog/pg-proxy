@@ -728,9 +728,13 @@ func (s *Session) handlePubSubSimpleQuery(broker *pubsub.Broker, q *pgproto3.Que
 			// Pre-check broker limits and reachability BEFORE sending Sync so a
 			// failing simple LISTEN aborts any unsynced implicit transaction
 			// instead of committing it.
+			var releasePreflight func()
 			preErr := broker.ValidateOps(s.pubsubSub, s.pendingPubSubOps, ops)
 			if preErr == nil && hasPubSubListen(ops) {
-				preErr = broker.EnsureConnected(context.Background())
+				releasePreflight, preErr = broker.EnsureConnected(context.Background())
+				if releasePreflight != nil {
+					defer releasePreflight()
+				}
 			}
 			if preErr != nil {
 				s.observePubSubFrontendMessage(q)

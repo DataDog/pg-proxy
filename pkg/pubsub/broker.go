@@ -133,6 +133,7 @@ type Broker struct {
 	closed     bool
 	closedFlag atomic.Bool
 	conn       *brokerConn
+	preflights int
 
 	// subMu guards only the in-memory channel/subscriber maps so readLoop
 	// fan-out never contends with opMu (which may be waiting on Postgres I/O).
@@ -271,18 +272,36 @@ func (b *Broker) ValidateOps(sub Subscriber, priorOps, newOps []sessionsql.PubSu
 
 // EnsureConnected verifies that the broker is open and its dedicated primary
 // connection is established (lazily dialing if needed), without subscribing to
-// any channel.
-func (b *Broker) EnsureConnected(ctx context.Context) error {
+// any channel. The returned release function must be called when the caller
+// finishes or abandons the preflight; if no channels are subscribed when the
+// last preflight releases, the unused broker connection is closed.
+func (b *Broker) EnsureConnected(ctx context.Context) (release func(), err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 	if b.closed {
-		return ErrBrokerClosed
+		return nil, ErrBrokerClosed
 	}
-	_, err := b.ensureConnLocked(ctx)
-	return err
+	if _, err := b.ensureConnLocked(ctx); err != nil {
+		return nil, err
+	}
+	b.preflights++
+	return sync.OnceFunc(func() {
+		b.opMu.Lock()
+		defer b.opMu.Unlock()
+		b.preflights--
+		if b.preflights == 0 && b.conn != nil {
+			b.subMu.RLock()
+			empty := len(b.channels) == 0
+			b.subMu.RUnlock()
+			if empty {
+				b.closeConnLocked(b.conn)
+				b.ExportStats()
+			}
+		}
+	}), nil
 }
 
 // validateOpsLocked simulates applying priorOps then newOps for sub and returns
@@ -469,7 +488,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 				}
 				empty := len(b.channels) == 0
 				b.subMu.Unlock()
-				if empty && b.conn == bc {
+				if empty && b.preflights == 0 && b.conn == bc {
 					b.closeConnLocked(bc)
 				}
 				b.ExportStats()
@@ -498,7 +517,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 		b.subMu.Unlock()
 	}
 
-	if empty && bc != nil && b.conn == bc {
+	if empty && b.preflights == 0 && bc != nil && b.conn == bc {
 		b.closeConnLocked(bc)
 	} else if len(unlistenNeeded) > 0 && bc != nil && b.conn == bc {
 		execCtx, cancel := withDefaultTimeout(ctx)
@@ -617,7 +636,7 @@ func (b *Broker) subscribe(ctx context.Context, sub Subscriber, channel string) 
 			b.removeSubChannelLocked(sub, channel)
 			empty := len(b.channels) == 0
 			b.subMu.Unlock()
-			if empty && b.conn == bc {
+			if empty && b.preflights == 0 && b.conn == bc {
 				b.closeConnLocked(bc)
 			}
 			b.ExportStats()
@@ -681,7 +700,7 @@ func (b *Broker) unsubscribe(ctx context.Context, sub Subscriber, channel string
 	b.subMu.Unlock()
 
 	var toEvict []Subscriber
-	if empty && b.conn != nil {
+	if empty && b.preflights == 0 && b.conn != nil {
 		b.closeConnLocked(b.conn)
 	} else if dropped && b.conn != nil {
 		bc := b.conn
@@ -749,7 +768,7 @@ func (b *Broker) unsubscribeAll(sub Subscriber) []Subscriber {
 	b.subMu.Unlock()
 
 	var toEvict []Subscriber
-	if empty && b.conn != nil {
+	if empty && b.preflights == 0 && b.conn != nil {
 		b.closeConnLocked(b.conn)
 	} else if len(dropped) > 0 && b.conn != nil {
 		slices.Sort(dropped)
