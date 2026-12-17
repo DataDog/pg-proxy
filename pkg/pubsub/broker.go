@@ -129,9 +129,10 @@ type Broker struct {
 
 	// opMu serializes control-plane mutations (Subscribe, Unsubscribe,
 	// UnsubscribeAll, dial, close, and connection-loss recovery).
-	opMu   sync.Mutex
-	closed bool
-	conn   *brokerConn
+	opMu       sync.Mutex
+	closed     bool
+	closedFlag atomic.Bool
+	conn       *brokerConn
 
 	// subMu guards only the in-memory channel/subscriber maps so readLoop
 	// fan-out never contends with opMu (which may be waiting on Postgres I/O).
@@ -260,11 +261,27 @@ func (b *Broker) SubscribedChannels(sub Subscriber) []string {
 
 // ValidateOps checks whether applying newOps for sub (after any previously
 // staged priorOps) would violate MaxSubscriptionsPerSession or MaxChannels,
-// without mutating broker state.
+// or fail because the broker is closed, without mutating broker state.
 func (b *Broker) ValidateOps(sub Subscriber, priorOps, newOps []sessionsql.PubSubOp) error {
 	b.subMu.RLock()
 	defer b.subMu.RUnlock()
 	_, err := b.validateOpsLocked(sub, priorOps, newOps)
+	return err
+}
+
+// EnsureConnected verifies that the broker is open and its dedicated primary
+// connection is established (lazily dialing if needed), without subscribing to
+// any channel.
+func (b *Broker) EnsureConnected(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.opMu.Lock()
+	defer b.opMu.Unlock()
+	if b.closed {
+		return ErrBrokerClosed
+	}
+	_, err := b.ensureConnLocked(ctx)
 	return err
 }
 
@@ -282,6 +299,9 @@ func (b *Broker) validateOpsLocked(sub Subscriber, priorOps, newOps []sessionsql
 			case sessionsql.PubSubListen:
 				if op.Channel == "" {
 					return errors.New("empty channel name")
+				}
+				if b.closedFlag.Load() {
+					return ErrBrokerClosed
 				}
 				if _, already := subActive[op.Channel]; !already {
 					if len(subActive)+1 > b.maxSubsPerSession {
@@ -756,6 +776,7 @@ func (b *Broker) Close() {
 		return
 	}
 	b.closed = true
+	b.closedFlag.Store(true)
 	bc := b.conn
 	b.conn = nil
 	b.connActive.Store(false)

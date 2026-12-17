@@ -45,8 +45,10 @@ type DialFunc func(ctx context.Context) (Conn, error)
 
 // NewPGDialer builds a DialFunc that dials the primary described by poolCfg
 // directly via pgconn.ConnectConfig (consuming zero slots from the transaction
-// pool and bypassing pool release/reset hooks). It verifies immediately that
-// the connected server is not in recovery (standby) before returning.
+// pool and bypassing pool release/reset hooks). Callers should obtain poolCfg
+// from pool.PGXPoolConfig (or Resizable.DialConfig) so pool-accounting hooks
+// are not attached. It verifies immediately that the connected server is not in
+// recovery (standby) before returning.
 func NewPGDialer(poolCfg *pgxpool.Config) DialFunc {
 	if poolCfg == nil {
 		return nil

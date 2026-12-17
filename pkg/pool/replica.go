@@ -14,13 +14,15 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/DataDog/pg-proxy/pkg/pool/peak"
 )
 
 // ReplicaPoolHooks adapt replica lifecycle events to host telemetry.
 type ReplicaPoolHooks struct {
 	SwapFailed   func(string, error)
 	SwapFinished func(string)
-	ExportStats  func(*pgxpool.Stat)
+	ExportStats  func(PoolStats)
 	Close        func()
 }
 
@@ -30,20 +32,30 @@ type ReplicaPoolConfig struct {
 	// ResizableVirtualLimit applies only when IsResizable is true.
 	ResizableVirtualLimit int32
 	PhysicalMaxConns      int32
-	Context               context.Context
-	NewBasePool           func() (ConnectionPool, error)
-	Snapshot              func() map[string]bool
-	HealthUpdates         HealthUpdates
-	Hooks                 ReplicaPoolHooks
-	InitializeSnapshot    bool
-	StartSnapshotRefresh  bool
+	// PeakTracker is an optional shared tracker spanning base-pool swaps.
+	// When set, NewBasePool must install PeakTracker.Tracer(...) on each base
+	// pool's config; otherwise both peak gauges will read 0. When nil,
+	// ReplicaPool uses the tracker installed on each active base pool
+	// (refreshing across Swap), if any.
+	PeakTracker          *peak.Tracker
+	Context              context.Context
+	NewBasePool          func() (ConnectionPool, error)
+	Snapshot             func() map[string]bool
+	HealthUpdates        HealthUpdates
+	Hooks                ReplicaPoolHooks
+	InitializeSnapshot   bool
+	StartSnapshotRefresh bool
 }
 
-type physicalPoolRef struct{ pool ConnectionPool }
+type physicalPoolRef struct {
+	pool    ConnectionPool
+	tracker *peak.Tracker
+}
 
 // ReplicaPool owns the portable shared-pool and health-snapshot lifecycle.
 type ReplicaPool struct {
 	basePool              atomic.Pointer[physicalPoolRef]
+	sharedTracker         *peak.Tracker
 	newBasePool           func() (ConnectionPool, error)
 	snapshot              func() map[string]bool
 	healthUpdates         HealthUpdates
@@ -70,6 +82,7 @@ func NewReplicaPool(cfg ReplicaPoolConfig) (*ReplicaPool, error) {
 	pool := &ReplicaPool{
 		isResizable:      cfg.IsResizable,
 		physicalMaxConns: cfg.PhysicalMaxConns,
+		sharedTracker:    cfg.PeakTracker,
 		newBasePool:      cfg.NewBasePool,
 		snapshot:         cfg.Snapshot,
 		healthUpdates:    cfg.HealthUpdates,
@@ -92,7 +105,11 @@ func NewReplicaPool(cfg ReplicaPoolConfig) (*ReplicaPool, error) {
 			return nil, err
 		}
 	}
-	pool.basePool.Store(&physicalPoolRef{pool: base})
+	tracker := pool.sharedTracker
+	if tracker == nil {
+		tracker = peakTrackerFromPool(base)
+	}
+	pool.basePool.Store(&physicalPoolRef{pool: base, tracker: tracker})
 	if cfg.InitializeSnapshot {
 		pool.RefreshSnapshot()
 	}
@@ -159,6 +176,10 @@ func (p *ReplicaPool) Swap(source string) {
 		}
 		return
 	}
+	nextTracker := p.sharedTracker
+	if nextTracker == nil {
+		nextTracker = peakTrackerFromPool(next)
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -177,7 +198,7 @@ func (p *ReplicaPool) Swap(source string) {
 			return
 		}
 	}
-	previous := p.basePool.Swap(&physicalPoolRef{pool: next})
+	previous := p.basePool.Swap(&physicalPoolRef{pool: next, tracker: nextTracker})
 	p.mu.Unlock()
 	if previous != nil && previous.pool != nil {
 		go previous.pool.Close()
@@ -187,10 +208,18 @@ func (p *ReplicaPool) Swap(source string) {
 	}
 }
 
+// PeakTracker returns the active peak tracker for this replica pool, or nil.
+func (p *ReplicaPool) PeakTracker() *peak.Tracker { return p.basePool.Load().tracker }
+
 // ExportDirectPoolStats exports stats from the current shared pool.
 func (p *ReplicaPool) ExportDirectPoolStats() {
 	if p.hooks.ExportStats != nil {
-		p.hooks.ExportStats(p.basePool.Load().pool.Stat())
+		ref := p.basePool.Load()
+		p.hooks.ExportStats(PoolStats{
+			Stat:          ref.pool.Stat(),
+			EnforcedLimit: p.MaxConns(),
+			Peak:          ref.tracker,
+		})
 	}
 }
 

@@ -472,17 +472,11 @@ func (s *Session) handlePubSubMessage(msg pgproto3.FrontendMessage) (bool, error
 
 func (s *Session) observePubSubFrontendMessage(msg pgproto3.FrontendMessage) {
 	s.obsVals.traceState.AddMessage(msg)
-	if s.hooks.FrontendMessage != nil {
-		s.hooks.FrontendMessage(msg)
-	}
 	s.notifyFrontendMessage(msg)
 }
 
 func (s *Session) sendLocalPubSubReply(msgs ...pgproto3.BackendMessage) error {
 	for _, msg := range msgs {
-		if s.hooks.BackendMessage != nil {
-			s.hooks.BackendMessage(msg)
-		}
 		s.notifyBackendMessage(msg)
 	}
 	s.clientWriteMu.Lock()
@@ -494,9 +488,6 @@ func (s *Session) sendLocalPubSubReply(msgs ...pgproto3.BackendMessage) error {
 	if err != nil {
 		s.clientDisconnected.Store(true)
 		return fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
-	}
-	if s.hooks.ClientFlushSucceeded != nil {
-		s.hooks.ClientFlushSucceeded()
 	}
 	s.notifyClientFlushSucceeded()
 	return nil
@@ -565,12 +556,34 @@ func (s *Session) drainCommittedLinkOnPubSubApplyErr(action query.PgMessageActio
 	}
 }
 
+// invalidateUnnamedStmtOnHeldLink forgets the session's unnamed prepared
+// statement and, when the held backend link currently has an unnamed statement
+// prepared on Postgres, queues Close('S', "") with ProxyCloseReply so Postgres
+// drops it without forwarding CloseComplete to the client.
+func (s *Session) invalidateUnnamedStmtOnHeldLink() {
+	s.invalidateUnnamedStmt()
+	if s.link.held() && s.unnamedStmtOnLink {
+		s.unnamedStmtOnLink = false
+		s.link.Send(&pgproto3.Close{ObjectType: 'S'}, query.ProxyCloseReply)
+	}
+}
+
+func hasPubSubListen(ops []sessionsql.PubSubOp) bool {
+	for _, op := range ops {
+		if op.Kind == sessionsql.PubSubListen {
+			return true
+		}
+	}
+	return false
+}
+
 // abortBackendTxOnLocalPubSubError aborts any active (explicit or unsynced
 // implicit) Postgres transaction on the held link and drops any staged ops
 // when a local pubsub error occurs, matching PostgreSQL's transaction-abort
 // semantics.
 func (s *Session) abortBackendTxOnLocalPubSubError() error {
 	s.clearPubSubPortals()
+	s.clearBackendPortals()
 	s.resetPendingPubSubTxState()
 	if !s.link.held() || s.link.TxStatus() == query.InErroredTransaction {
 		return nil
@@ -667,6 +680,7 @@ func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *pubsub.Broker) (*pg
 			switch status {
 			case query.Idle:
 				s.clearPubSubPortals()
+				s.clearBackendPortals()
 				ops := s.pendingPubSubOps
 				inExplicit := s.pendingPubSubInExplicitTx
 				errored := s.pendingPubSubErrored
@@ -688,6 +702,7 @@ func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *pubsub.Broker) (*pg
 				s.pendingPubSubErrored = false
 			case query.InErroredTransaction:
 				s.clearPubSubPortals()
+				s.clearBackendPortals()
 				s.resetPendingPubSubTxState()
 			}
 			return syncErrResp, nil
@@ -710,6 +725,39 @@ func (s *Session) handlePubSubSimpleQuery(broker *pubsub.Broker, q *pgproto3.Que
 			return nil
 		}
 		if s.link.held() && (s.link.TxStatus() == query.Idle || s.unsyncedTxEnded) {
+			// Pre-check broker limits and reachability BEFORE sending Sync so a
+			// failing simple LISTEN aborts any unsynced implicit transaction
+			// instead of committing it.
+			preErr := broker.ValidateOps(s.pubsubSub, s.pendingPubSubOps, ops)
+			if preErr == nil && hasPubSubListen(ops) {
+				preErr = broker.EnsureConnected(context.Background())
+			}
+			if preErr != nil {
+				s.observePubSubFrontendMessage(q)
+				s.recordQueryObserved()
+				s.invalidateUnnamedStmt()
+				s.clearPubSubPortals()
+				if abortErr := s.abortBackendTxOnLocalPubSubError(); abortErr != nil {
+					return abortErr
+				}
+				txStatus := query.Idle
+				if s.link.held() {
+					txStatus = s.link.TxStatus()
+					if s.link.Idle() {
+						s.invalidatePendingStmts(false)
+						s.releaseCurrentLink(false)
+					}
+				}
+				if s.pubsubEvicted.Load() != 0 {
+					return s.finishPubSubEviction()
+				}
+				s.obsVals.traceState.FinishRootTrace(preErr)
+				return s.sendLocalPubSubReply(
+					pubSubErrorResponse(preErr),
+					&pgproto3.ReadyForQuery{TxStatus: txStatusByte(txStatus)},
+				)
+			}
+
 			syncErrResp, err := s.syncHeldIdleLinkBeforeSimplePubSub(broker)
 			if err != nil {
 				if s.pubsubEvicted.Load() != 0 {
@@ -741,10 +789,10 @@ func (s *Session) handlePubSubSimpleQuery(broker *pubsub.Broker, q *pgproto3.Que
 
 		s.observePubSubFrontendMessage(q)
 		s.recordQueryObserved()
-		s.invalidateUnnamedStmt()
 		s.clearPubSubPortals()
 
 		if err := broker.ValidateOps(s.pubsubSub, s.pendingPubSubOps, ops); err != nil {
+			s.invalidateUnnamedStmt()
 			if abortErr := s.abortBackendTxOnLocalPubSubError(); abortErr != nil {
 				return abortErr
 			}
@@ -754,6 +802,7 @@ func (s *Session) handlePubSubSimpleQuery(broker *pubsub.Broker, q *pgproto3.Que
 				&pgproto3.ReadyForQuery{TxStatus: txStatusByte(s.link.TxStatus())},
 			)
 		}
+		s.invalidateUnnamedStmtOnHeldLink()
 		s.stagePubSubOps(ops)
 		replies := make([]pgproto3.BackendMessage, 0, len(ops)+1)
 		for _, op := range ops {
@@ -836,7 +885,7 @@ func (s *Session) handlePubSubParse(m *pgproto3.Parse, op sessionsql.PubSubOp) e
 			return s.finishLocalExtendedError(actions.BuildPreparedStatementAlreadyExistsErrorResponse(m.Name))
 		}
 	} else {
-		s.invalidateUnnamedStmt()
+		s.invalidateUnnamedStmtOnHeldLink()
 		if s.autoPreparedStatementsEnabled() {
 			s.pStmtState.DeallocateNamedStmtFromClientName("")
 		}
@@ -935,7 +984,9 @@ func (s *Session) handlePubSubBind(m *pgproto3.Bind, op sessionsql.PubSubOp) err
 		return s.finishLocalExtendedError(inFailedSQLTransactionErrorResponse())
 	}
 	if m.DestinationPortal != "" {
-		if _, exists := s.pubsubPortals[m.DestinationPortal]; exists {
+		_, dupLocal := s.pubsubPortals[m.DestinationPortal]
+		_, dupBackend := s.backendPortals[m.DestinationPortal]
+		if dupLocal || dupBackend {
 			return s.finishLocalExtendedError(&pgproto3.ErrorResponse{
 				Severity: "ERROR",
 				Code:     pgerrcode.DuplicateCursor,

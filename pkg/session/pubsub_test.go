@@ -106,12 +106,16 @@ type pubsubTestBackend struct {
 	loadShedder LoadShedder
 }
 
-func (b *pubsubTestBackend) Acquire(ctx context.Context, req LinkRequest) (link.Link, error) {
+func (b *pubsubTestBackend) Checkout(ctx context.Context, req LinkRequest) (AcquiredLink, error) {
 	b.acquires.Add(1)
 	if b.acquireFn != nil {
-		return b.acquireFn(ctx, req)
+		l, err := b.acquireFn(ctx, req)
+		if err != nil {
+			return AcquiredLink{}, err
+		}
+		return AcquiredLink{Link: l}, nil
 	}
-	return nil, errors.New("unexpected backend checkout")
+	return AcquiredLink{}, errors.New("unexpected backend checkout")
 }
 
 func (b *pubsubTestBackend) LoadShedder() LoadShedder {
@@ -915,6 +919,8 @@ func TestSessionExtendedFlushCommitAndLocalErrorPendingPubSub(t *testing.T) {
 					case *pgproto3.Parse:
 						lastQuery = strings.ToUpper(strings.TrimSpace(m.Query))
 						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Close:
+						pgBe.Send(&pgproto3.CloseComplete{})
 					case *pgproto3.Bind:
 						pgBe.Send(&pgproto3.BindComplete{})
 					case *pgproto3.Execute:
@@ -1132,6 +1138,8 @@ func TestSessionPubSubCommitAppliedImmediatelyAcrossMultiTxAndExtendedPipeline(t
 					case *pgproto3.Parse:
 						lastQuery = strings.ToUpper(strings.TrimSpace(m.Query))
 						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Close:
+						pgBe.Send(&pgproto3.CloseComplete{})
 					case *pgproto3.Bind:
 						pgBe.Send(&pgproto3.BindComplete{})
 					case *pgproto3.Execute:
@@ -1273,6 +1281,8 @@ func TestSessionLocalExtendedPubSubErrorAbortsUnsyncedTxAndSyncErrorForwarded(t 
 					case *pgproto3.Parse:
 						lastQuery = strings.ToUpper(strings.TrimSpace(m.Query))
 						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Close:
+						pgBe.Send(&pgproto3.CloseComplete{})
 					case *pgproto3.Bind:
 						pgBe.Send(&pgproto3.BindComplete{})
 					case *pgproto3.Execute:
@@ -1628,6 +1638,8 @@ func TestSessionUnsyncedExtendedCommitFollowedByListen(t *testing.T) {
 					case *pgproto3.Parse:
 						lastQuery = strings.ToUpper(strings.TrimSpace(m.Query))
 						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Close:
+						pgBe.Send(&pgproto3.CloseComplete{})
 					case *pgproto3.Bind:
 						pgBe.Send(&pgproto3.BindComplete{})
 					case *pgproto3.Execute:
@@ -1841,4 +1853,335 @@ func TestSessionDiscardAllClearsPubSubSubscriptions(t *testing.T) {
 	require.Equal(t, 0, subs)
 	require.True(t, fc.closed.Load())
 	require.False(t, s.pubsubActive.Load())
+}
+
+func TestSessionLocalListenInvalidatesBackendUnnamedStmt(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := pubsub.NewBroker(pubsub.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	var closeUnnamedCount atomic.Int32
+	be := &pubsubTestBackend{
+		broker: broker,
+		acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+			proxyPg, fakePg := net.Pipe()
+			go func() {
+				defer fakePg.Close()
+				pgBe := pgproto3.NewBackend(fakePg, fakePg)
+				txStatus := byte('I')
+				hasUnnamed := false
+				for {
+					msg, err := pgBe.Receive()
+					if err != nil {
+						return
+					}
+					switch m := msg.(type) {
+					case *pgproto3.Query:
+						switch m.String {
+						case "BEGIN":
+							txStatus = 'T'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+						case "ROLLBACK":
+							txStatus = 'I'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
+						}
+						hasUnnamed = false
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+						if txStatus == 'I' {
+							return
+						}
+					case *pgproto3.Parse:
+						if m.Name == "" {
+							hasUnnamed = true
+						}
+						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Close:
+						if m.ObjectType == 'S' && m.Name == "" {
+							hasUnnamed = false
+							closeUnnamedCount.Add(1)
+						}
+						pgBe.Send(&pgproto3.CloseComplete{})
+					case *pgproto3.Bind:
+						if m.PreparedStatement == "" && !hasUnnamed {
+							txStatus = 'E'
+							pgBe.Send(&pgproto3.ErrorResponse{
+								Severity: "ERROR",
+								Code:     pgerrcode.InvalidSQLStatementName,
+								Message:  "unnamed prepared statement does not exist",
+							})
+						} else {
+							pgBe.Send(&pgproto3.BindComplete{})
+						}
+					case *pgproto3.Execute:
+						if txStatus != 'E' {
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("INSERT 0 1")})
+						}
+					case *pgproto3.Flush:
+						_ = pgBe.Flush()
+					case *pgproto3.Sync:
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					}
+				}
+			}()
+			t.Cleanup(func() { _ = proxyPg.Close() })
+			return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+		},
+	}
+
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+	// Case 1: simple Query("LISTEN ch") invalidates Postgres's unnamed statement via ProxyCloseReply.
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Query: "INSERT INTO t VALUES (1)"})
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Query{String: "LISTEN ch"})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.Equal(t, "LISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('T'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2, "ProxyCloseReply CloseComplete must not leak to client")
+	require.Equal(t, pgerrcode.InvalidSQLStatementName, r[0].(*pgproto3.ErrorResponse).Code)
+	require.Equal(t, byte('E'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+	require.EqualValues(t, 1, closeUnnamedCount.Load())
+
+	fe.Send(&pgproto3.Query{String: "ROLLBACK"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Case 2: unnamed Parse("LISTEN ch2") + Close('S', "") also closes Postgres's unnamed statement.
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Query: "INSERT INTO t VALUES (2)"})
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Query: "LISTEN ch2"})
+	fe.Send(&pgproto3.Close{ObjectType: 'S'})
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 4)
+	require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+	require.IsType(t, &pgproto3.CloseComplete{}, r[1])
+	require.Equal(t, pgerrcode.InvalidSQLStatementName, r[2].(*pgproto3.ErrorResponse).Code)
+	require.Equal(t, byte('E'), r[3].(*pgproto3.ReadyForQuery).TxStatus)
+	require.EqualValues(t, 2, closeUnnamedCount.Load())
+}
+
+func TestSessionSimpleListenFailureAbortsUnsyncedImplicitTx(t *testing.T) {
+	tests := []struct {
+		name     string
+		setup    func(t *testing.T) (*pubsub.Broker, string)
+		wantCode string
+	}{
+		{
+			name: "max_subscriptions_exceeded",
+			setup: func(t *testing.T) (*pubsub.Broker, string) {
+				fc := newFakeBrokerConn()
+				b := pubsub.NewBroker(pubsub.Config{
+					MaxSubscriptionsPerSession: 1,
+					HeartbeatInterval:          -1,
+					Dial:                       func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+				})
+				t.Cleanup(b.Close)
+				return b, "ch2"
+			},
+			wantCode: pgerrcode.ProgramLimitExceeded,
+		},
+		{
+			name: "broker_dial_error",
+			setup: func(t *testing.T) (*pubsub.Broker, string) {
+				b := pubsub.NewBroker(pubsub.Config{
+					HeartbeatInterval: -1,
+					Dial:              func(ctx context.Context) (pubsub.Conn, error) { return nil, errors.New("dial failed") },
+				})
+				t.Cleanup(b.Close)
+				return b, "ch1"
+			},
+			wantCode: pgerrcode.ConnectionFailure,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			broker, listenCh := tc.setup(t)
+			var sawSync, sawAbort atomic.Bool
+			be := &pubsubTestBackend{
+				broker: broker,
+				acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+					proxyPg, fakePg := net.Pipe()
+					go func() {
+						defer fakePg.Close()
+						pgBe := pgproto3.NewBackend(fakePg, fakePg)
+						for {
+							msg, err := pgBe.Receive()
+							if err != nil {
+								return
+							}
+							switch m := msg.(type) {
+							case *pgproto3.Parse:
+								pgBe.Send(&pgproto3.ParseComplete{})
+							case *pgproto3.Bind:
+								pgBe.Send(&pgproto3.BindComplete{})
+							case *pgproto3.Execute:
+								pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("INSERT 0 1")})
+							case *pgproto3.Flush:
+								_ = pgBe.Flush()
+							case *pgproto3.Sync:
+								sawSync.Store(true)
+								pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+								_ = pgBe.Flush()
+								return
+							case *pgproto3.Query:
+								if m.String == ";SELECT" {
+									sawAbort.Store(true)
+									pgBe.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.SyntaxError, Message: "syntax error"})
+									pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+									_ = pgBe.Flush()
+									return
+								}
+							}
+						}
+					}()
+					t.Cleanup(func() { _ = proxyPg.Close() })
+					return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+				},
+			}
+
+			fe, clientConn, s, _ := startSessionPair(t, t.Context(), be, 0)
+			if tc.name == "max_subscriptions_exceeded" {
+				fe.Send(&pgproto3.Query{String: "LISTEN ch1"})
+				require.NoError(t, fe.Flush())
+				_ = readUntilReady(t, fe, clientConn)
+			}
+
+			// Start an unsynced implicit transaction with INSERT + Flush.
+			fe.Send(&pgproto3.Parse{Query: "INSERT INTO t VALUES (1)"})
+			fe.Send(&pgproto3.Bind{})
+			fe.Send(&pgproto3.Execute{})
+			fe.Send(&pgproto3.Flush{})
+			require.NoError(t, fe.Flush())
+			require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+			for range 3 {
+				_, err := fe.Receive()
+				require.NoError(t, err)
+			}
+
+			// Failing simple LISTEN must abort the unsynced INSERT via ;SELECT instead of committing via Sync.
+			fe.Send(&pgproto3.Query{String: "LISTEN " + listenCh})
+			require.NoError(t, fe.Flush())
+			r := readUntilReady(t, fe, clientConn)
+			require.Len(t, r, 2)
+			require.Equal(t, tc.wantCode, r[0].(*pgproto3.ErrorResponse).Code)
+			require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+			require.False(t, sawSync.Load(), "unsynced implicit tx must not be committed via Sync")
+			require.True(t, sawAbort.Load(), "unsynced implicit tx must be aborted via ;SELECT")
+			require.True(t, s.Idle())
+			require.Nil(t, s.CurrentLink())
+		})
+	}
+}
+
+func TestSessionBindListenRejectsBackendNamedPortalCollision(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := pubsub.NewBroker(pubsub.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	var sawAbort atomic.Bool
+	be := &pubsubTestBackend{
+		broker: broker,
+		acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+			proxyPg, fakePg := net.Pipe()
+			go func() {
+				defer fakePg.Close()
+				pgBe := pgproto3.NewBackend(fakePg, fakePg)
+				txStatus := byte('I')
+				for {
+					msg, err := pgBe.Receive()
+					if err != nil {
+						return
+					}
+					switch m := msg.(type) {
+					case *pgproto3.Query:
+						switch m.String {
+						case "BEGIN":
+							txStatus = 'T'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+						case ";SELECT":
+							sawAbort.Store(true)
+							txStatus = 'E'
+							pgBe.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.SyntaxError, Message: "syntax error"})
+						}
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					case *pgproto3.Parse:
+						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Bind:
+						pgBe.Send(&pgproto3.BindComplete{})
+					case *pgproto3.Sync:
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					}
+				}
+			}()
+			t.Cleanup(func() { _ = proxyPg.Close() })
+			return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+		},
+	}
+
+	fe, clientConn, s, _ := startSessionPair(t, t.Context(), be, 0)
+
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Bind SELECT 1 to named backend portal "p1".
+	fe.Send(&pgproto3.Parse{Query: "SELECT 1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Binding prepared LISTEN ch to the same portal "p1" must fail with 42P03 and abort the tx.
+	fe.Send(&pgproto3.Parse{Name: "l1", Query: "LISTEN ch"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 3)
+	require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+	require.Equal(t, pgerrcode.DuplicateCursor, r[1].(*pgproto3.ErrorResponse).Code)
+	require.Equal(t, byte('E'), r[2].(*pgproto3.ReadyForQuery).TxStatus)
+	require.True(t, sawAbort.Load())
+	require.Empty(t, s.pubsubPortals)
+	require.Empty(t, fc.Queries())
 }

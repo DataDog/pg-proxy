@@ -23,7 +23,7 @@ type DirectAcquireRunner func(
 type DirectRuntimeHooks struct {
 	AcquireFinished func(error, int)
 	HealthyUpdated  func([]string)
-	ExportStats     func(string, *pgxpool.Stat)
+	ExportStats     func(string, PoolStats)
 }
 
 // DirectRuntimeConfig configures a multi-instance direct pool.
@@ -118,7 +118,13 @@ func (r *DirectRuntime) ExportDirectPoolStats() {
 		return
 	}
 	r.state.Range(func(address string, instance PostgresInstance) bool {
-		if stats := instance.Stat(); stats != nil {
+		var stats PoolStats
+		if provider, ok := instance.(interface{ PoolStats() PoolStats }); ok {
+			stats = provider.PoolStats()
+		} else {
+			stats = PoolStats{Stat: instance.Stat()}
+		}
+		if stats.Stat != nil {
 			r.hooks.ExportStats(address, stats)
 		}
 		return true
