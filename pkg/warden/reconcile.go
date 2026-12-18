@@ -136,6 +136,9 @@ func (r *Reconciler[D]) Accept(next Snapshot[D]) error {
 	if err := r.reconcileClusters(next); err != nil {
 		return err
 	}
+	// A retry must remap against the routing snapshot in effect when it completes.
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	r.runtime.ReconcileLogicalDatabases(next.LogicalDatabases)
 	return nil
 }
@@ -413,21 +416,39 @@ func (r *Reconciler[D]) createBackend(name Identifier) (ManagedBackend, error) {
 
 func (r *Reconciler[D]) registerBackend(name Identifier, pending *future[ManagedBackend]) {
 	r.lifecycleMu.Lock()
-	defer r.lifecycleMu.Unlock()
 	previous, _ := r.backends.Get(name)
 	// Both inventories reference the same future, so a completed retry is
 	// immediately visible to session lookups.
 	r.backends.Put(name, pending)
 	r.runtime.registerPendingBackend(name, pending)
-	if pending.IsReady() {
-		if backend, err := pending.Get(); err == nil {
-			// A backend can be recreated without changing its cluster name. Remap
-			// sessions before closing the old pools so their next checkout cannot
-			// retain a retired backend.
-			r.runtime.RemapBackend(name, backend)
-		}
+	if backend, err := pending.Get(); err == nil {
+		// Remap sessions before retiring the old pool when the replacement is ready.
+		r.runtime.RemapBackend(name, backend)
+	} else {
+		go r.remapBackendAfterRetry(name, pending)
 	}
+	// Closing the retired pool can wait for active connections. The retry
+	// must be able to remap their sessions while the pool drains.
+	r.lifecycleMu.Unlock()
 	closePendingBackend(previous)
+}
+
+func (r *Reconciler[D]) remapBackendAfterRetry(name Identifier, pending *future[ManagedBackend]) {
+	select {
+	case <-pending.Done():
+	case <-r.ctx.Done():
+		return
+	}
+
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	current, ok := r.backends.Get(name)
+	if !ok || current != pending {
+		return
+	}
+	if backend, err := pending.Get(); err == nil {
+		r.runtime.RemapBackend(name, backend)
+	}
 }
 
 func (r *Reconciler[D]) deregisterBackend(name Identifier) {
