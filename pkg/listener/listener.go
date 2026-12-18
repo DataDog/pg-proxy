@@ -34,6 +34,12 @@ import (
 
 const loadSheddingStartupPeekTimeout = time.Second
 
+// clientPIDOffset places proxy-assigned client BackendKeyData PIDs above
+// Linux's maximum process ID (2^22) and below 2^31 (signed int32 drivers),
+// so client PIDs never collide with real PostgreSQL backend PIDs carried in
+// NotificationResponse messages.
+const clientPIDOffset uint32 = 0x40000000
+
 // StartupRequest is the portable information parsed from a startup packet.
 type StartupRequest struct {
 	User       string
@@ -555,7 +561,7 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	}
 	registered = true
 
-	pid := l.connCount.Add(1)
+	pid := clientPIDOffset + (l.connCount.Add(1) & 0x3fffffff)
 	secretUint32, err := generateSecret()
 	if err != nil {
 		return nil, startupErrorAt("generate_secret", err)
