@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dustin/go-humanize"
 	"github.com/jackc/pgx/v5/pgproto3"
 
 	pgproxy "github.com/DataDog/pg-proxy"
@@ -81,7 +80,7 @@ func (t *TraceState) AddMessage(msg interface{}) {
 
 // AddForwarded records msg, encoded as n bytes, as forwarded to the client.
 // Only DataRows count toward the trace's rowsReturned/Affected and
-// rowsTotalSize tags.
+// rowsTotalSizeBytes tags, which a sampled trace gets as integers.
 func (t *TraceState) AddForwarded(msg pgproto3.BackendMessage, n int) {
 	if t.operationMetrics != nil && !t.keepChildSpans {
 		return
@@ -331,8 +330,13 @@ func (t *TraceState) finishTrace(failure pgproxy.OperationOutcome, errs ...error
 	if t.operation != "" {
 		elapsed = time.Since(t.operationStarted)
 	}
-	messages := t.getMessages()
-	t.trace = finishSpan(t.trace, messages, t.rowsNumber, t.rowsSize, errs...)
+	// The tracer drops an unsampled trace's tags, and a no-op tracer's spans
+	// report unsampled, so skip boxing the row counts for either.
+	if t.trace != nil && t.rowsSize > 0 && t.Sampled() {
+		t.trace.SetTag("rowsReturned/Affected", t.rowsNumber)
+		t.trace.SetTag("rowsTotalSizeBytes", t.rowsSize)
+	}
+	t.trace = finishSpan(t.trace, t.getMessages(), errs...)
 	if t.operation != "" {
 		outcome := pgproxy.OperationSucceeded
 		if !containsOnlyBenignEOF(errs...) && errors.Join(errs...) != nil {
@@ -353,7 +357,7 @@ func (t *TraceState) FinishRootTrace(errs ...error) {
 	if t.bindParams.Recorded() {
 		t.bindParams.Render(t.rootTrace.SetTag)
 	}
-	t.rootTrace = finishSpan(t.rootTrace, nil, 0, 0, errs...)
+	t.rootTrace = finishSpan(t.rootTrace, nil, errs...)
 	t.operationMetrics = nil
 
 	t.rootQuery = ""
@@ -361,18 +365,13 @@ func (t *TraceState) FinishRootTrace(errs ...error) {
 	t.usingFullPropagation = false
 }
 
-func finishSpan(span pgproxy.Span, messages []string, rowsNumber int, rowsTotalSize int, errs ...error) pgproxy.Span {
+func finishSpan(span pgproxy.Span, messages []string, errs ...error) pgproxy.Span {
 	if span == nil {
 		return nil
 	}
 
 	if len(messages) > 0 {
 		span.SetTag("messages", strings.Join(messages, ", "))
-	}
-
-	if rowsTotalSize > 0 {
-		span.SetTag("rowsReturned/Affected", rowsNumber)
-		span.SetTag("rowsTotalSize", humanize.Bytes(uint64(rowsTotalSize)))
 	}
 
 	if containsOnlyBenignEOF(errs...) {
