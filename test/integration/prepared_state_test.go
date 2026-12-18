@@ -23,8 +23,6 @@ const (
 		"and for a new client on the same backend"
 	statementsDiscarded = "TODO: proxy does not notice that %s dropped the backend's statements, " +
 		"so it answers a later client's Parse of the same SQL locally and Bind gets 26000"
-	sameSQLInPipeline = "TODO: when two statement names in one pipeline have the same SQL, " +
-		"proxy does not record the second name, so Bind of it gets 26000"
 	localErrorInTransaction = "TODO: proxy answers a duplicate Parse inside BEGIN with a local 42P05 " +
 		"that PostgreSQL never sees, so ReadyForQuery stays T and a later COMMIT commits"
 	sqlDeallocate = "TODO: proxy passes SQL DEALLOCATE of a client statement name to PostgreSQL, " +
@@ -107,14 +105,58 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 		discarded("a later client after DISCARD ALL", "DISCARD ALL"),
 		discarded("a later client after DEALLOCATE ALL", "DEALLOCATE ALL"),
 		{
-			name:      "two names for the same SQL in one pipeline",
-			proxySkip: sameSQLInPipeline,
+			name: "two names for the same SQL in one pipeline",
 			steps: []step{ready(append([]pgproto3.FrontendMessage{
 				&pgproto3.Parse{Name: "first", Query: "SELECT 'one pipeline' AS label"},
 				&pgproto3.Parse{Name: "second", Query: "SELECT 'one pipeline' AS label"},
 			}, bindExecute("second")...)...)},
 			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
 				requireReplies(t, replies, append([]string{"ParseComplete"}, parsedAndSelected("one pipeline")...))
+			},
+		}, {
+			name: "three names for the same SQL in one pipeline",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 31"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 31"},
+					&pgproto3.Parse{Name: "third", Query: "SELECT 31"}, &pgproto3.Sync{}),
+				ready(bindExecute("first")...),
+				ready(bindExecute("second")...),
+				ready(bindExecute("third")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ParseComplete", "ReadyForQuery I"},
+					selected("31"), selected("31"), selected("31"),
+				)
+			},
+		}, {
+			name: "reuse the second name in the same pipeline",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 32"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 32"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 33"}, &pgproto3.Sync{}),
+				ready(bindExecute("second")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ErrorResponse 42P05", "ReadyForQuery I"},
+					selected("32"),
+				)
+			},
+		}, {
+			name: "Parse error after two names for the same SQL",
+			steps: []step{
+				ready(&pgproto3.Parse{Name: "first", Query: "SELECT 34"},
+					&pgproto3.Parse{Name: "second", Query: "SELECT 34"},
+					&pgproto3.Parse{Name: "bad", Query: "SELEC 1"}, &pgproto3.Sync{}),
+				ready(bindExecute("first")...),
+				ready(bindExecute("second")...),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"ParseComplete", "ParseComplete", "ErrorResponse 42601", "ReadyForQuery I"},
+					selected("34"), selected("34"),
+				)
 			},
 		}, {
 			name: "two names for the same SQL across syncs",
