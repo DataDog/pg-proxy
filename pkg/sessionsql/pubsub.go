@@ -113,6 +113,108 @@ func ParseSinglePubSub(sql string) (PubSubOp, bool) {
 	return found, true
 }
 
+// ParseCloseCursor parses sql if and only if it is a standalone CLOSE ALL or
+// CLOSE <ident> statement (skipping leading/trailing whitespace, comments, and
+// empty semicolons). Extra tokens or multi-statement queries return ok=false.
+//
+// It performs zero allocations when the first word is not CLOSE.
+func ParseCloseCursor(sql string) (name string, all bool, ok bool) {
+	n := len(sql)
+	i := 0
+	for i < n {
+		next, valid := skipSpaceAndComments(sql, i)
+		if !valid {
+			return "", false, false
+		}
+		i = next
+		if i >= n {
+			return "", false, false
+		}
+		if sql[i] == ';' {
+			i++
+			continue
+		}
+		break
+	}
+
+	if i >= n || lexClass[sql[i]] != clsIdentStart {
+		return "", false, false
+	}
+	j := i + 1
+	for j < n && identCont[sql[j]] {
+		j++
+	}
+	if !eqFold(sql[i:j], "close") {
+		return "", false, false
+	}
+
+	i, valid := skipSpaceAndComments(sql, j)
+	if !valid || i >= n {
+		return "", false, false
+	}
+
+	switch {
+	case sql[i] == '"':
+		end, valid := skipQuotedIdent(sql, i)
+		if !valid {
+			return "", false, false
+		}
+		raw := sql[i+1 : end-1]
+		if len(raw) == 0 {
+			return "", false, false
+		}
+		name = NormalizeIdentifier(raw, true)
+		i = end
+	case lexClass[sql[i]] == clsIdentStart:
+		end := i + 1
+		for end < n && identCont[sql[end]] {
+			end++
+		}
+		// Reject U&"..." Unicode-escaped identifiers so PostgreSQL handles them.
+		if end-i == 1 && (sql[i] == 'U' || sql[i] == 'u') && end+1 < n && sql[end] == '&' && sql[end+1] == '"' {
+			return "", false, false
+		}
+		raw := sql[i:end]
+		if eqFold(raw, "all") {
+			all = true
+		} else {
+			normalized := NormalizeIdentifier(raw, false)
+			if isDisallowedUnquotedChannel(normalized) {
+				return "", false, false
+			}
+			name = normalized
+		}
+		i = end
+	default:
+		return "", false, false
+	}
+
+	i, valid = skipSpaceAndComments(sql, i)
+	if !valid {
+		return "", false, false
+	}
+	if i < n {
+		if sql[i] != ';' {
+			return "", false, false
+		}
+		for i < n {
+			i, valid = skipSpaceAndComments(sql, i)
+			if !valid {
+				return "", false, false
+			}
+			if i >= n {
+				break
+			}
+			if sql[i] != ';' {
+				return "", false, false
+			}
+			i++
+		}
+	}
+
+	return name, all, true
+}
+
 // parseOnePubSubStmt parses a single LISTEN/UNLISTEN statement starting at i
 // (which must not be whitespace, comment, or ';') through its terminating ';'
 // or end of string.

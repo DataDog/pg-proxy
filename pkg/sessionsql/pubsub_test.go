@@ -179,7 +179,54 @@ func TestParsePubSubZeroAllocsOnNonPubSub(t *testing.T) {
 			if _, ok := ParseSinglePubSub(q); ok {
 				t.Fatalf("unexpected single match for %q", q)
 			}
+			if _, _, ok := ParseCloseCursor(q); ok {
+				t.Fatalf("unexpected close match for %q", q)
+			}
 		})
 		require.Zero(t, allocs, "expected 0 allocs for %q", q)
+	}
+}
+
+func TestParseCloseCursor(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		wantName string
+		wantAll  bool
+		wantOK   bool
+	}{
+		{name: "close all", sql: "CLOSE ALL", wantAll: true, wantOK: true},
+		{name: "close all lowercase with comments and semicolons", sql: "; /* c */ close -- x\n all ; ;", wantAll: true, wantOK: true},
+		{name: "close unquoted identifier", sql: "CLOSE My_Cursor$1;", wantName: "my_cursor$1", wantOK: true},
+		{name: "close quoted identifier preserves case", sql: `CLOSE "MyCursor"`, wantName: "MyCursor", wantOK: true},
+		{name: "close quoted ALL is cursor name", sql: `CLOSE "ALL"`, wantName: "ALL", wantOK: true},
+		{name: "close quoted escaped quotes", sql: `CLOSE "a""b"`, wantName: `a"b`, wantOK: true},
+		{name: "close truncated to 63 bytes", sql: "CLOSE " + strings.Repeat("X", 70), wantName: strings.Repeat("x", 63), wantOK: true},
+		// Rejections
+		{name: "empty", sql: ""},
+		{name: "semicolons only", sql: ";;"},
+		{name: "select", sql: "SELECT 1"},
+		{name: "close missing target", sql: "CLOSE"},
+		{name: "close extra token", sql: "CLOSE foo bar"},
+		{name: "close all extra token", sql: "CLOSE ALL foo"},
+		{name: "multi-statement close", sql: "CLOSE a; CLOSE b"},
+		{name: "close followed by select", sql: "CLOSE a; SELECT 1"},
+		{name: "select followed by close", sql: "SELECT 1; CLOSE a"},
+		{name: "close empty quoted", sql: `CLOSE ""`},
+		{name: "close unterminated quote", sql: `CLOSE "abc`},
+		{name: "close unterminated comment", sql: `/* unclosed CLOSE a`},
+		{name: "close unicode escape", sql: `CLOSE U&"foo"`},
+		{name: "close numeric", sql: "CLOSE 123"},
+		{name: "close unquoted reserved keyword", sql: "CLOSE select"},
+		{name: "close quoted reserved keyword", sql: `CLOSE "select"`, wantName: "select", wantOK: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			name, all, ok := ParseCloseCursor(tc.sql)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantAll, all)
+			require.Equal(t, tc.wantName, name)
+		})
 	}
 }
