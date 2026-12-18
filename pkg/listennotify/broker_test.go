@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/)
 // Copyright 2026-Present Datadog, Inc.
 
-package pubsub
+package listennotify
 
 import (
 	"context"
@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
@@ -106,24 +107,26 @@ func (fc *fakeConn) Queries() []string {
 }
 
 type testSub struct {
-	ch       chan Notification
-	evicted  chan EvictReason
-	evictCnt atomic.Int32
+	ch           chan Notification
+	evicted      chan EvictReason
+	evictCnt     atomic.Int32
+	rejectReason EvictReason
 }
 
 func newTestSub(queueCap int) *testSub {
 	return &testSub{
-		ch:      make(chan Notification, queueCap),
-		evicted: make(chan EvictReason, 4),
+		ch:           make(chan Notification, queueCap),
+		evicted:      make(chan EvictReason, 4),
+		rejectReason: EvictQueueOverflow,
 	}
 }
 
-func (s *testSub) Deliver(n Notification) bool {
+func (s *testSub) Deliver(n Notification) EvictReason {
 	select {
 	case s.ch <- n:
-		return true
+		return 0
 	default:
-		return false
+		return s.rejectReason
 	}
 }
 
@@ -133,6 +136,74 @@ func (s *testSub) Evict(reason EvictReason) {
 	case s.evicted <- reason:
 	default:
 	}
+}
+
+type metricEvent struct {
+	name string
+	tags []string
+	val  float64
+}
+
+type recordingMetrics struct {
+	pgproxy.NoopMetrics
+	mu     sync.Mutex
+	counts []metricEvent
+	gauges []metricEvent
+	dists  []metricEvent
+}
+
+func (m *recordingMetrics) Count(name string, value int64, tags []string, _ float64) error {
+	m.mu.Lock()
+	m.counts = append(m.counts, metricEvent{name: name, tags: slices.Clone(tags), val: float64(value)})
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *recordingMetrics) Gauge(name string, value float64, tags []string, _ float64) error {
+	m.mu.Lock()
+	m.gauges = append(m.gauges, metricEvent{name: name, tags: slices.Clone(tags), val: value})
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *recordingMetrics) Distribution(name string, value float64, tags []string, _ float64) error {
+	m.mu.Lock()
+	m.dists = append(m.dists, metricEvent{name: name, tags: slices.Clone(tags), val: value})
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *recordingMetrics) hasCountWithTag(name, tag string) bool {
+	want := pgproxy.MetricName(name)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ev := range m.counts {
+		if ev.name == want && slices.Contains(ev.tags, tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestQueueBudget(t *testing.T) {
+	b := NewQueueBudget(100)
+	require.Equal(t, int64(100), b.Cap())
+	require.Equal(t, int64(0), b.Bytes())
+
+	require.True(t, b.Reserve(60))
+	require.Equal(t, int64(60), b.Bytes())
+	require.False(t, b.Reserve(41))
+	require.Equal(t, int64(60), b.Bytes())
+	require.True(t, b.Reserve(40))
+	require.Equal(t, int64(100), b.Bytes())
+
+	b.Release(40)
+	require.Equal(t, int64(60), b.Bytes())
+	b.Release(60)
+	require.Equal(t, int64(0), b.Bytes())
+
+	def := NewQueueBudget(0)
+	require.Equal(t, DefaultGlobalQueueMaxBytes, def.Cap())
 }
 
 func TestBrokerRefCountLifecycle(t *testing.T) {
@@ -299,7 +370,7 @@ func TestBrokerSlowSubscriberEvictionDoesNotBlockHealthy(t *testing.T) {
 	// Slow subscriber must be evicted exactly once and removed from broker.
 	select {
 	case reason := <-slow.evicted:
-		require.Equal(t, EvictSlowSubscriber, reason)
+		require.Equal(t, EvictQueueOverflow, reason)
 	case <-time.After(time.Second):
 		t.Fatal("slow subscriber was not evicted")
 	}
@@ -358,27 +429,50 @@ func TestBrokerDisconnectEvictsAllAndRedialsLazily(t *testing.T) {
 	require.Equal(t, []string{`LISTEN "ch1"`}, conns[1].Queries())
 }
 
-func TestBrokerGuardrails(t *testing.T) {
+func TestBrokerGuardrailsAndMetrics(t *testing.T) {
+	rec := &recordingMetrics{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
+
+	var failDial atomic.Bool
 	fc := newFakeConn()
 	broker := NewBroker(Config{
 		MaxChannels:                2,
 		MaxSubscriptionsPerSession: 2,
-		Dial:                       func(ctx context.Context) (Conn, error) { return fc, nil },
+		HeartbeatInterval:          -1,
+		MetricTags:                 []string{"database:app", "database_cluster:main"},
+		Dial: func(ctx context.Context) (Conn, error) {
+			if failDial.Load() {
+				return nil, errors.New("dial failed")
+			}
+			return fc, nil
+		},
 	})
 	defer broker.Close()
 
 	sub1 := newTestSub(8)
 	sub2 := newTestSub(8)
 
+	failDial.Store(true)
+	require.Error(t, broker.Subscribe(t.Context(), sub1, "c1"))
+	require.True(t, rec.hasCountWithTag(MetricBrokerConnectAttempts, "outcome:error"))
+	failDial.Store(false)
+
 	require.NoError(t, broker.Subscribe(t.Context(), sub1, "c1"))
+	require.True(t, rec.hasCountWithTag(MetricBrokerConnectAttempts, "outcome:success"))
 	require.NoError(t, broker.Subscribe(t.Context(), sub1, "c2"))
 	// Session limit reached for sub1.
 	require.ErrorIs(t, broker.Subscribe(t.Context(), sub1, "c3"), ErrMaxSubscriptionsExceeded)
+	require.True(t, rec.hasCountWithTag(MetricRejected, "reason:max_subscriptions"))
 
 	// sub2 can still subscribe to an existing channel c1 (doesn't add a new DB channel).
 	require.NoError(t, broker.Subscribe(t.Context(), sub2, "c1"))
 	// sub2 trying a brand-new 3rd channel hits MaxChannels.
 	require.ErrorIs(t, broker.Subscribe(t.Context(), sub2, "c3"), ErrMaxChannelsExceeded)
+	require.True(t, rec.hasCountWithTag(MetricRejected, "reason:max_channels"))
+
+	broker.Close()
+	require.ErrorIs(t, broker.Subscribe(t.Context(), sub2, "c1"), ErrBrokerClosed)
+	require.True(t, rec.hasCountWithTag(MetricRejected, "reason:broker_closed"))
 }
 
 func TestBrokerUnsubscribeAllDropsMultipleChannels(t *testing.T) {
@@ -435,6 +529,9 @@ func TestBrokerSubscribeDisconnectEvictsExistingSubscriberAndIgnoresCanceledCtx(
 }
 
 func TestBrokerHeartbeatEvictsOnDemotedPrimary(t *testing.T) {
+	rec := &recordingMetrics{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
+
 	var inRecovery atomic.Bool
 	var probes atomic.Int32
 
@@ -485,6 +582,7 @@ func TestBrokerHeartbeatEvictsOnDemotedPrimary(t *testing.T) {
 		t.Fatal("subscriber was not evicted when primary entered recovery")
 	}
 	require.True(t, fc.closed.Load())
+	require.True(t, rec.hasCountWithTag(MetricBrokerDisconnects, "reason:demoted_primary"))
 	require.Eventually(t, func() bool {
 		connected, chs, subs := broker.Stats()
 		return !connected && chs == 0 && subs == 0
@@ -492,6 +590,9 @@ func TestBrokerHeartbeatEvictsOnDemotedPrimary(t *testing.T) {
 }
 
 func TestBrokerHeartbeatEvictsOnBlackholedPrimary(t *testing.T) {
+	rec := &recordingMetrics{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
+
 	fc := newFakeConn()
 	fc.autoReply = false
 	fc.onQuery = func(sql string, c *fakeConn) {
@@ -520,6 +621,7 @@ func TestBrokerHeartbeatEvictsOnBlackholedPrimary(t *testing.T) {
 		t.Fatal("subscriber was not evicted when primary blackholed heartbeat")
 	}
 	require.True(t, fc.closed.Load())
+	require.True(t, rec.hasCountWithTag(MetricBrokerDisconnects, "reason:heartbeat_timeout"))
 	require.Eventually(t, func() bool {
 		connected, chs, subs := broker.Stats()
 		return !connected && chs == 0 && subs == 0

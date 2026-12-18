@@ -3,10 +3,10 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/)
 // Copyright 2026-Present Datadog, Inc.
 
-// Package pubsub multiplexes PostgreSQL LISTEN/UNLISTEN subscriptions across
-// transaction-pooled client sessions using at most one dedicated primary
-// backend connection per logical database cluster.
-package pubsub
+// Package listennotify multiplexes PostgreSQL LISTEN/UNLISTEN subscriptions
+// across transaction-pooled client sessions using at most one dedicated primary
+// backend connection per cluster.
+package listennotify
 
 import (
 	"cmp"
@@ -33,8 +33,13 @@ const (
 	DefaultMaxChannelsPerDB = 1000
 	// DefaultMaxSubscriptionsPerSession is the default cap on active channels per session.
 	DefaultMaxSubscriptionsPerSession = 100
-	// DefaultSubscriberQueueSize is the default bounded notification queue size per session.
-	DefaultSubscriberQueueSize = 128
+	// DefaultSubscriberQueueMaxBytes is the default per-session notification queue byte cap.
+	DefaultSubscriberQueueMaxBytes int64 = 4 << 20 // 4 MiB
+	// DefaultSubscriberMaxLag is the default max age of the oldest unread notification
+	// before a slow subscriber is evicted.
+	DefaultSubscriberMaxLag = 30 * time.Second
+	// DefaultGlobalQueueMaxBytes is the default proxy-wide cap on buffered notification bytes.
+	DefaultGlobalQueueMaxBytes int64 = 256 << 20 // 256 MiB
 	// DefaultHeartbeatInterval is how often the broker probes its dedicated
 	// primary connection with SELECT pg_is_in_recovery().
 	DefaultHeartbeatInterval = 5 * time.Second
@@ -44,6 +49,11 @@ const (
 
 	defaultCommandTimeout = 10 * time.Second
 	heartbeatQuery        = "SELECT pg_is_in_recovery();"
+
+	disconnectReasonSocketError      = "socket_error"
+	disconnectReasonDemotedPrimary   = "demoted_primary"
+	disconnectReasonHeartbeatTimeout = "heartbeat_timeout"
+	disconnectReasonFatalError       = "fatal_error"
 )
 
 var (
@@ -65,21 +75,44 @@ type Notification struct {
 }
 
 // EvictReason explains why the broker evicted a subscriber session.
+// Zero means no eviction (notification accepted).
 type EvictReason uint8
 
 const (
-	// EvictSlowSubscriber means the subscriber's queue overflowed or its client write failed.
-	EvictSlowSubscriber EvictReason = iota + 1
+	// EvictQueueOverflow means the subscriber exceeded SubscriberQueueMaxBytes.
+	EvictQueueOverflow EvictReason = iota + 1
+	// EvictGlobalBudget means the shared GlobalQueueBudget was exceeded.
+	EvictGlobalBudget
+	// EvictSlowLag means the oldest buffered notification exceeded SubscriberMaxLag.
+	EvictSlowLag
+	// EvictWriteFailed means writing notifications to the client socket failed or timed out.
+	EvictWriteFailed
 	// EvictBrokerDisconnect means the broker's dedicated primary connection dropped.
 	EvictBrokerDisconnect
 	// EvictBrokerClosed means the broker was shut down.
 	EvictBrokerClosed
 )
 
+// IsSlowSubscriber reports whether r is a per-subscriber slowness or write failure.
+func (r EvictReason) IsSlowSubscriber() bool {
+	switch r {
+	case EvictQueueOverflow, EvictGlobalBudget, EvictSlowLag, EvictWriteFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r EvictReason) String() string {
 	switch r {
-	case EvictSlowSubscriber:
-		return "slow_subscriber"
+	case EvictQueueOverflow:
+		return "overflow"
+	case EvictGlobalBudget:
+		return "global_budget"
+	case EvictSlowLag:
+		return "lag"
+	case EvictWriteFailed:
+		return "write_error"
 	case EvictBrokerDisconnect:
 		return "broker_disconnect"
 	case EvictBrokerClosed:
@@ -91,9 +124,10 @@ func (r EvictReason) String() string {
 
 // Subscriber receives fanned-out notifications from a Broker.
 type Subscriber interface {
-	// Deliver enqueues n without blocking. Returning false signals that the
-	// subscriber's queue is full or closed and the broker must evict it.
-	Deliver(n Notification) bool
+	// Deliver enqueues n without blocking. Returning 0 means accepted; returning
+	// a non-zero EvictReason signals that the notification was rejected and the
+	// broker must evict this subscriber when reason.IsSlowSubscriber() is true.
+	Deliver(n Notification) EvictReason
 	// Evict notifies the subscriber that it has been removed from all channels
 	// and must disconnect its client session. Evict is always invoked outside
 	// Broker locks and must not block.
@@ -104,7 +138,15 @@ type Subscriber interface {
 type Config struct {
 	MaxChannels                int
 	MaxSubscriptionsPerSession int
-	SubscriberQueueSize        int
+	// SubscriberQueueMaxBytes bounds buffered notification bytes per subscriber.
+	// Non-positive values use DefaultSubscriberQueueMaxBytes (4 MiB).
+	SubscriberQueueMaxBytes int64
+	// SubscriberMaxLag bounds how long the oldest unread notification may sit
+	// queued before a subscriber is evicted. Non-positive values use DefaultSubscriberMaxLag (30s).
+	SubscriberMaxLag time.Duration
+	// GlobalQueueBudget optionally shares a global buffered-byte cap across
+	// multiple brokers. Nil creates a per-broker budget with DefaultGlobalQueueMaxBytes.
+	GlobalQueueBudget *QueueBudget
 	// HeartbeatInterval controls how often the broker probes its dedicated
 	// primary connection with SELECT pg_is_in_recovery() to detect silent
 	// blackholes or a demoted primary. Zero uses DefaultHeartbeatInterval;
@@ -116,16 +158,18 @@ type Config struct {
 	MetricTags       []string
 }
 
-// Broker multiplexes LISTEN/UNLISTEN subscriptions for one logical cluster over
+// Broker multiplexes LISTEN/UNLISTEN subscriptions for one cluster over
 // at most one lazily-opened dedicated primary PostgreSQL connection.
 type Broker struct {
-	maxChannels        int
-	maxSubsPerSession  int
-	subscriberQueueCap int
-	heartbeatInterval  time.Duration
-	heartbeatTimeout   time.Duration
-	dial               DialFunc
-	tags               []string
+	maxChannels             int
+	maxSubsPerSession       int
+	subscriberQueueMaxBytes int64
+	subscriberMaxLag        time.Duration
+	queueBudget             *QueueBudget
+	heartbeatInterval       time.Duration
+	heartbeatTimeout        time.Duration
+	dial                    DialFunc
+	tags                    []string
 
 	// opMu serializes control-plane mutations (Subscribe, Unsubscribe,
 	// UnsubscribeAll, dial, close, and connection-loss recovery).
@@ -162,9 +206,17 @@ func NewBroker(cfg Config) *Broker {
 	if maxSubs <= 0 {
 		maxSubs = DefaultMaxSubscriptionsPerSession
 	}
-	queueCap := cfg.SubscriberQueueSize
-	if queueCap <= 0 {
-		queueCap = DefaultSubscriberQueueSize
+	maxQueueBytes := cfg.SubscriberQueueMaxBytes
+	if maxQueueBytes <= 0 {
+		maxQueueBytes = DefaultSubscriberQueueMaxBytes
+	}
+	maxLag := cfg.SubscriberMaxLag
+	if maxLag <= 0 {
+		maxLag = DefaultSubscriberMaxLag
+	}
+	budget := cfg.GlobalQueueBudget
+	if budget == nil {
+		budget = NewQueueBudget(DefaultGlobalQueueMaxBytes)
 	}
 	hbInterval := cfg.HeartbeatInterval
 	if hbInterval == 0 {
@@ -175,27 +227,39 @@ func NewBroker(cfg Config) *Broker {
 		hbTimeout = DefaultHeartbeatTimeout
 	}
 	return &Broker{
-		maxChannels:        maxCh,
-		maxSubsPerSession:  maxSubs,
-		subscriberQueueCap: queueCap,
-		heartbeatInterval:  hbInterval,
-		heartbeatTimeout:   hbTimeout,
-		dial:               cfg.Dial,
-		tags:               slices.Clone(cfg.MetricTags),
-		channels:           make(map[string]map[Subscriber]struct{}),
-		bySub:              make(map[Subscriber]map[string]struct{}),
-		evicting:           make(map[Subscriber]struct{}),
+		maxChannels:             maxCh,
+		maxSubsPerSession:       maxSubs,
+		subscriberQueueMaxBytes: maxQueueBytes,
+		subscriberMaxLag:        maxLag,
+		queueBudget:             budget,
+		heartbeatInterval:       hbInterval,
+		heartbeatTimeout:        hbTimeout,
+		dial:                    cfg.Dial,
+		tags:                    slices.Clone(cfg.MetricTags),
+		channels:                make(map[string]map[Subscriber]struct{}),
+		bySub:                   make(map[Subscriber]map[string]struct{}),
+		evicting:                make(map[Subscriber]struct{}),
 	}
 }
 
-// MaxChannels returns the configured per-database distinct channel cap.
+// MaxChannels returns the configured per-cluster distinct channel cap.
 func (b *Broker) MaxChannels() int { return b.maxChannels }
 
 // MaxSubscriptionsPerSession returns the configured per-session channel cap.
 func (b *Broker) MaxSubscriptionsPerSession() int { return b.maxSubsPerSession }
 
-// SubscriberQueueSize returns the configured per-session notification buffer cap.
-func (b *Broker) SubscriberQueueSize() int { return b.subscriberQueueCap }
+// SubscriberQueueMaxBytes returns the configured per-session notification byte cap.
+func (b *Broker) SubscriberQueueMaxBytes() int64 { return b.subscriberQueueMaxBytes }
+
+// SubscriberMaxLag returns the configured max lag for unread notifications.
+func (b *Broker) SubscriberMaxLag() time.Duration { return b.subscriberMaxLag }
+
+// GlobalQueueBudget returns the shared byte budget used by this broker's subscribers.
+func (b *Broker) GlobalQueueBudget() *QueueBudget { return b.queueBudget }
+
+// QueueBytes returns the global bytes currently buffered across queues sharing
+// this broker's QueueBudget.
+func (b *Broker) QueueBytes() int64 { return b.queueBudget.Bytes() }
 
 // Stats returns a snapshot of (brokerConnected, subscribedChannels, subscriberSessions).
 func (b *Broker) Stats() (connected bool, channels int, sessions int) {
@@ -216,11 +280,25 @@ func (b *Broker) ExportStats() {
 	_ = pgproxy.Metrics().Gauge(MetricBrokerConnections, connVal, b.tags, 1)
 	_ = pgproxy.Metrics().Gauge(MetricSubscribedChannels, float64(channels), b.tags, 1)
 	_ = pgproxy.Metrics().Gauge(MetricSubscriberSessions, float64(sessions), b.tags, 1)
+	_ = pgproxy.Metrics().Gauge(MetricQueueBytes, float64(b.queueBudget.Bytes()), b.tags, 1)
+}
+
+func (b *Broker) tagsWith(tag string) []string {
+	tags := make([]string, len(b.tags)+1)
+	copy(tags, b.tags)
+	tags[len(b.tags)] = tag
+	return tags
+}
+
+// RecordSubscriberHighWater emits the peak buffered notification bytes for a
+// closing subscriber session.
+func (b *Broker) RecordSubscriberHighWater(bytes int64) {
+	_ = pgproxy.Metrics().Distribution(MetricSubscriberQueueHighWaterBytes, float64(bytes), b.tags, 1)
 }
 
 // RecordSlowSubscriberEviction increments the slow-subscriber eviction counter
 // at most once while sub is registered on the broker.
-func (b *Broker) RecordSlowSubscriberEviction(sub Subscriber) {
+func (b *Broker) RecordSlowSubscriberEviction(sub Subscriber, reason EvictReason) {
 	b.subMu.Lock()
 	_, active := b.bySub[sub]
 	_, already := b.evicting[sub]
@@ -229,12 +307,27 @@ func (b *Broker) RecordSlowSubscriberEviction(sub Subscriber) {
 	}
 	b.subMu.Unlock()
 	if active && !already {
-		b.recordSlowSubscriberEviction()
+		b.recordSlowSubscriberEviction(reason)
 	}
 }
 
-func (b *Broker) recordSlowSubscriberEviction() {
-	_ = pgproxy.Metrics().Count(MetricSlowSubscriberEvictions, 1, b.tags, 1)
+func (b *Broker) recordSlowSubscriberEviction(reason EvictReason) {
+	_ = pgproxy.Metrics().Count(MetricSlowSubscriberEvictions, 1, b.tagsWith("reason:"+reason.String()), 1)
+}
+
+func (b *Broker) recordRejection(err error) {
+	var reason string
+	switch {
+	case errors.Is(err, ErrMaxChannelsExceeded):
+		reason = "max_channels"
+	case errors.Is(err, ErrMaxSubscriptionsExceeded):
+		reason = "max_subscriptions"
+	case errors.Is(err, ErrBrokerClosed):
+		reason = "broker_closed"
+	default:
+		return
+	}
+	_ = pgproxy.Metrics().Count(MetricRejected, 1, b.tagsWith("reason:"+reason), 1)
 }
 
 // SubscriptionCount returns how many channels sub is currently subscribed to.
@@ -265,8 +358,11 @@ func (b *Broker) SubscribedChannels(sub Subscriber) []string {
 // or fail because the broker is closed, without mutating broker state.
 func (b *Broker) ValidateOps(sub Subscriber, priorOps, newOps []sessionsql.PubSubOp) error {
 	b.subMu.RLock()
-	defer b.subMu.RUnlock()
 	_, err := b.validateOpsLocked(sub, priorOps, newOps)
+	b.subMu.RUnlock()
+	if err != nil {
+		b.recordRejection(err)
+	}
 	return err
 }
 
@@ -282,6 +378,7 @@ func (b *Broker) EnsureConnected(ctx context.Context) (release func(), err error
 	b.opMu.Lock()
 	defer b.opMu.Unlock()
 	if b.closed {
+		b.recordRejection(ErrBrokerClosed)
 		return nil, ErrBrokerClosed
 	}
 	if _, err := b.ensureConnLocked(ctx); err != nil {
@@ -409,6 +506,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 
 	if b.closed {
 		if hasListen {
+			b.recordRejection(ErrBrokerClosed)
 			return nil, ErrBrokerClosed
 		}
 		return nil, nil
@@ -418,6 +516,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 	desired, err := b.validateOpsLocked(sub, nil, ops)
 	if err != nil {
 		b.subMu.RUnlock()
+		b.recordRejection(err)
 		return nil, err
 	}
 	origSub := b.bySub[sub]
@@ -478,7 +577,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 
 	if len(listenNeeded) > 0 {
 		execCtx, cancel := withDefaultTimeout(ctx)
-		execErr := bc.exec(execCtx, buildPubSubSQL("LISTEN", listenNeeded))
+		execErr := bc.exec(execCtx, buildListenNotifySQL("LISTEN", listenNeeded))
 		cancel()
 		if execErr != nil {
 			if pgErr, ok := errors.AsType[*pgconn.PgError](execErr); ok && !isFatalSeverity(pgErr.SeverityUnlocalized, pgErr.Severity) {
@@ -498,7 +597,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 			if !hadPriorSubs {
 				exclude = sub
 			}
-			toEvict := b.dropConnAndClearLocked(bc, exclude)
+			toEvict := b.dropConnAndClearLocked(bc, exclude, disconnectReasonForErr(execErr))
 			b.ExportStats()
 			return toEvict, execErr
 		}
@@ -521,12 +620,12 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 		b.closeConnLocked(bc)
 	} else if len(unlistenNeeded) > 0 && bc != nil && b.conn == bc {
 		execCtx, cancel := withDefaultTimeout(ctx)
-		execErr := bc.exec(execCtx, buildPubSubSQL("UNLISTEN", unlistenNeeded))
+		execErr := bc.exec(execCtx, buildListenNotifySQL("UNLISTEN", unlistenNeeded))
 		cancel()
 		if execErr != nil {
 			var toEvict []Subscriber
 			if b.conn == bc {
-				toEvict = b.dropConnAndClearLocked(bc, nil)
+				toEvict = b.dropConnAndClearLocked(bc, nil, disconnectReasonForErr(execErr))
 			}
 			b.ExportStats()
 			return toEvict, execErr
@@ -537,7 +636,7 @@ func (b *Broker) applyOps(ctx context.Context, sub Subscriber, ops []sessionsql.
 	return nil, nil
 }
 
-func buildPubSubSQL(verb string, channels []string) string {
+func buildListenNotifySQL(verb string, channels []string) string {
 	var sb strings.Builder
 	for i, ch := range channels {
 		if i > 0 {
@@ -577,6 +676,7 @@ func (b *Broker) subscribe(ctx context.Context, sub Subscriber, channel string) 
 	defer b.opMu.Unlock()
 
 	if b.closed {
+		b.recordRejection(ErrBrokerClosed)
 		return nil, ErrBrokerClosed
 	}
 
@@ -589,11 +689,13 @@ func (b *Broker) subscribe(ctx context.Context, sub Subscriber, channel string) 
 	}
 	if len(subChans) >= b.maxSubsPerSession {
 		b.subMu.RUnlock()
+		b.recordRejection(ErrMaxSubscriptionsExceeded)
 		return nil, ErrMaxSubscriptionsExceeded
 	}
 	existingCount := len(b.channels[channel])
 	if existingCount == 0 && len(b.channels) >= b.maxChannels {
 		b.subMu.RUnlock()
+		b.recordRejection(ErrMaxChannelsExceeded)
 		return nil, ErrMaxChannelsExceeded
 	}
 	b.subMu.RUnlock()
@@ -650,7 +752,7 @@ func (b *Broker) subscribe(ctx context.Context, sub Subscriber, channel string) 
 		if !hadOtherSubs {
 			exclude = sub
 		}
-		toEvict := b.dropConnAndClearLocked(bc, exclude)
+		toEvict := b.dropConnAndClearLocked(bc, exclude, disconnectReasonForErr(err))
 		b.ExportStats()
 		return toEvict, err
 	}
@@ -708,7 +810,7 @@ func (b *Broker) unsubscribe(ctx context.Context, sub Subscriber, channel string
 		defer cancel()
 		if err := bc.exec(execCtx, "UNLISTEN "+sessionsql.QuoteIdentifier(channel)); err != nil {
 			if b.conn == bc {
-				toEvict = b.dropConnAndClearLocked(bc, nil)
+				toEvict = b.dropConnAndClearLocked(bc, nil, disconnectReasonForErr(err))
 			}
 			b.ExportStats()
 			return toEvict, err
@@ -775,9 +877,9 @@ func (b *Broker) unsubscribeAll(sub Subscriber) []Subscriber {
 		bc := b.conn
 		execCtx, cancel := context.WithTimeout(context.Background(), defaultCommandTimeout)
 		defer cancel()
-		if err := bc.exec(execCtx, buildPubSubSQL("UNLISTEN", dropped)); err != nil {
+		if err := bc.exec(execCtx, buildListenNotifySQL("UNLISTEN", dropped)); err != nil {
 			if b.conn == bc {
-				toEvict = b.dropConnAndClearLocked(bc, nil)
+				toEvict = b.dropConnAndClearLocked(bc, nil, disconnectReasonForErr(err))
 			}
 		}
 	}
@@ -854,8 +956,10 @@ func (b *Broker) ensureConnLocked(ctx context.Context) (*brokerConn, error) {
 	defer cancel()
 	raw, err := b.dial(dialCtx)
 	if err != nil {
+		_ = pgproxy.Metrics().Count(MetricBrokerConnectAttempts, 1, b.tagsWith("outcome:error"), 1)
 		return nil, fmt.Errorf("dialing listen/notify broker connection: %w", err)
 	}
+	_ = pgproxy.Metrics().Count(MetricBrokerConnectAttempts, 1, b.tagsWith("outcome:success"), 1)
 	bc := &brokerConn{
 		conn:   raw,
 		stopCh: make(chan struct{}),
@@ -879,10 +983,17 @@ func (b *Broker) closeConnLocked(bc *brokerConn) {
 	bc.close()
 }
 
+func disconnectReasonForErr(err error) string {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && isFatalSeverity(pgErr.SeverityUnlocalized, pgErr.Severity) {
+		return disconnectReasonFatalError
+	}
+	return disconnectReasonSocketError
+}
+
 // dropConnAndClearLocked handles an unexpected error on bc: closes bc, clears
 // all subscriptions, records the disconnect metric, and returns all subscribers
 // (except exclude) to evict after releasing opMu. Caller holds opMu.
-func (b *Broker) dropConnAndClearLocked(bc *brokerConn, exclude Subscriber) []Subscriber {
+func (b *Broker) dropConnAndClearLocked(bc *brokerConn, exclude Subscriber, reason string) []Subscriber {
 	if b.conn != bc {
 		return nil
 	}
@@ -902,13 +1013,13 @@ func (b *Broker) dropConnAndClearLocked(bc *brokerConn, exclude Subscriber) []Su
 	clear(b.evicting)
 	b.subMu.Unlock()
 
-	_ = pgproxy.Metrics().Count(MetricBrokerDisconnects, 1, b.tags, 1)
+	_ = pgproxy.Metrics().Count(MetricBrokerDisconnects, 1, b.tagsWith("reason:"+reason), 1)
 	return toEvict
 }
 
-func (b *Broker) handleConnLost(bc *brokerConn, err error) {
+func (b *Broker) handleConnLost(bc *brokerConn, err error, reason string) {
 	b.opMu.Lock()
-	toEvict := b.dropConnAndClearLocked(bc, nil)
+	toEvict := b.dropConnAndClearLocked(bc, nil, reason)
 	if len(toEvict) > 0 || err != nil {
 		b.ExportStats()
 	}
@@ -916,7 +1027,7 @@ func (b *Broker) handleConnLost(bc *brokerConn, err error) {
 
 	if len(toEvict) > 0 {
 		pgproxy.Logger().Warn("listen/notify broker connection lost; evicting subscribed sessions",
-			"evicted_sessions", len(toEvict), "error", err)
+			"evicted_sessions", len(toEvict), "reason", reason, "error", err)
 	}
 	for _, sub := range toEvict {
 		sub.Evict(EvictBrokerDisconnect)
@@ -940,11 +1051,18 @@ func (b *Broker) heartbeatLoop(bc *brokerConn) {
 				return
 			}
 			var lostErr error
+			var reason string
 			switch {
 			case res.err != nil:
 				lostErr = fmt.Errorf("broker heartbeat failed: %w", res.err)
+				if errors.Is(res.err, context.DeadlineExceeded) {
+					reason = disconnectReasonHeartbeatTimeout
+				} else {
+					reason = disconnectReasonForErr(res.err)
+				}
 			case res.scalar != "f":
 				lostErr = fmt.Errorf("broker backend is no longer primary (pg_is_in_recovery=%q)", res.scalar)
+				reason = disconnectReasonDemotedPrimary
 			default:
 				continue
 			}
@@ -952,7 +1070,7 @@ func (b *Broker) heartbeatLoop(bc *brokerConn) {
 			// Close bc before handleConnLost so any Subscribe/Unsubscribe
 			// blocked on this dead socket under opMu wakes immediately.
 			bc.close()
-			b.handleConnLost(bc, lostErr)
+			b.handleConnLost(bc, lostErr, reason)
 			return
 		}
 	}
@@ -968,7 +1086,7 @@ func (b *Broker) readLoop(bc *brokerConn) {
 			_ = bc.conn.Close()
 			bc.failAllPending(err)
 			if !bc.closing.Load() {
-				b.handleConnLost(bc, err)
+				b.handleConnLost(bc, err, disconnectReasonSocketError)
 			}
 			return
 		}
@@ -991,7 +1109,7 @@ func (b *Broker) readLoop(bc *brokerConn) {
 				_ = bc.conn.Close()
 				bc.failAllPending(pgErr)
 				if !bc.closing.Load() {
-					b.handleConnLost(bc, pgErr)
+					b.handleConnLost(bc, pgErr, disconnectReasonFatalError)
 				}
 				return
 			}
@@ -1008,17 +1126,22 @@ func (b *Broker) readLoop(bc *brokerConn) {
 	}
 }
 
+type slowEviction struct {
+	sub    Subscriber
+	reason EvictReason
+}
+
 func (b *Broker) fanOut(n Notification) {
 	var delivered int64
-	var slow []Subscriber
+	var slow []slowEviction
 
 	b.subMu.RLock()
 	subs := b.channels[n.Channel]
 	for sub := range subs {
-		if sub.Deliver(n) {
+		if reason := sub.Deliver(n); reason == 0 {
 			delivered++
-		} else {
-			slow = append(slow, sub)
+		} else if reason.IsSlowSubscriber() {
+			slow = append(slow, slowEviction{sub: sub, reason: reason})
 		}
 	}
 	b.subMu.RUnlock()
@@ -1030,28 +1153,28 @@ func (b *Broker) fanOut(n Notification) {
 		return
 	}
 
-	var toSpawn []Subscriber
+	var toSpawn []slowEviction
 	b.subMu.Lock()
-	for _, sub := range slow {
-		if _, exists := b.bySub[sub]; !exists {
+	for _, ev := range slow {
+		if _, exists := b.bySub[ev.sub]; !exists {
 			continue
 		}
-		if _, already := b.evicting[sub]; already {
+		if _, already := b.evicting[ev.sub]; already {
 			continue
 		}
-		b.evicting[sub] = struct{}{}
-		toSpawn = append(toSpawn, sub)
+		b.evicting[ev.sub] = struct{}{}
+		toSpawn = append(toSpawn, ev)
 	}
 	b.subMu.Unlock()
 
-	for _, sub := range toSpawn {
-		b.wg.Go(func() { b.evictSlowSubscriber(sub) })
+	for _, ev := range toSpawn {
+		b.wg.Go(func() { b.evictSlowSubscriber(ev.sub, ev.reason) })
 	}
 }
 
-func (b *Broker) evictSlowSubscriber(sub Subscriber) {
-	b.recordSlowSubscriberEviction()
-	sub.Evict(EvictSlowSubscriber)
+func (b *Broker) evictSlowSubscriber(sub Subscriber, reason EvictReason) {
+	b.recordSlowSubscriberEviction(reason)
+	sub.Evict(reason)
 	b.UnsubscribeAll(sub)
 }
 

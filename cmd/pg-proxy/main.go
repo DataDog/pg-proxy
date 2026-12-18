@@ -30,9 +30,9 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/limiter"
 	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/listener"
+	"github.com/DataDog/pg-proxy/pkg/listennotify"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/protocol"
-	"github.com/DataDog/pg-proxy/pkg/pubsub"
 	"github.com/DataDog/pg-proxy/pkg/server"
 	"github.com/DataDog/pg-proxy/pkg/session"
 	"github.com/DataDog/pg-proxy/pkg/topology"
@@ -67,7 +67,9 @@ type config struct {
 	listenNotifyDisabled       bool // inverted so zero value enables LISTEN/NOTIFY
 	maxChannelsPerDB           int
 	maxSubscriptionsPerSession int
-	subscriberQueueSize        int
+	subscriberQueueMaxBytes    int64
+	subscriberMaxLag           time.Duration
+	listenNotifyMaxQueueBytes  int64
 }
 
 func main() {
@@ -134,8 +136,14 @@ func (c config) validateSettings() error {
 	if c.maxSubscriptionsPerSession < 0 {
 		issues = append(issues, errors.New("proxy.max_subscriptions_per_session must not be negative"))
 	}
-	if c.subscriberQueueSize < 0 {
-		issues = append(issues, errors.New("proxy.subscriber_queue_size must not be negative"))
+	if c.subscriberQueueMaxBytes < 0 {
+		issues = append(issues, errors.New("proxy.subscriber_queue_max_bytes must not be negative"))
+	}
+	if c.subscriberMaxLag < 0 {
+		issues = append(issues, errors.New("proxy.subscriber_max_lag must be positive"))
+	}
+	if c.listenNotifyMaxQueueBytes < 0 {
+		issues = append(issues, errors.New("proxy.listen_notify_max_queue_bytes must not be negative"))
 	}
 	for _, section := range []struct {
 		name string
@@ -288,6 +296,10 @@ func newProxy(ctx context.Context, cfg config) (*localProxy, error) {
 			inventory.Close()
 		}
 	}()
+	var listenNotifyBudget *listennotify.QueueBudget
+	if !cfg.listenNotifyDisabled {
+		listenNotifyBudget = listennotify.NewQueueBudget(cfg.listenNotifyMaxQueueBytes)
+	}
 	// Open clusters concurrently so startup waits for the slowest check, not
 	// the sum of all checks.
 	names := slices.Sorted(maps.Keys(cfg.clusters))
@@ -295,7 +307,7 @@ func newProxy(ctx context.Context, cfg config) (*localProxy, error) {
 	errs := make([]error, len(names))
 	var opening sync.WaitGroup
 	for i, name := range names {
-		opening.Go(func() { runtimes[i], errs[i] = openBackend(ctx, cfg, name) })
+		opening.Go(func() { runtimes[i], errs[i] = openBackend(ctx, cfg, name, listenNotifyBudget) })
 	}
 	opening.Wait()
 	for i, runtime := range runtimes {
@@ -351,7 +363,7 @@ func newProxy(ctx context.Context, cfg config) (*localProxy, error) {
 // fallback rate limit, but each replica must accept a connection at startup so
 // that a configuration error stops the proxy. Clients receive the primary's
 // parameter statuses, so the replicas' statuses are not kept.
-func openBackend(ctx context.Context, cfg config, name string) (*backend.Runtime, error) {
+func openBackend(ctx context.Context, cfg config, name string, listenNotifyBudget *listennotify.QueueBudget) (*backend.Runtime, error) {
 	cluster := cfg.clusters[name]
 	databases := append([]string{cluster.Primary}, cluster.Replicas...)
 	pools := make([]pool.Pool, len(databases))
@@ -380,19 +392,21 @@ func openBackend(ctx context.Context, cfg config, name string) (*backend.Runtime
 	for i, database := range databases {
 		resets[i] = cfg.resets[database]
 	}
-	var psCfg *pubsub.Config
+	var lnCfg *listennotify.Config
 	if !cfg.listenNotifyDisabled {
-		psCfg = &pubsub.Config{
+		lnCfg = &listennotify.Config{
 			MaxChannels:                cfg.maxChannelsPerDB,
 			MaxSubscriptionsPerSession: cfg.maxSubscriptionsPerSession,
-			SubscriberQueueSize:        cfg.subscriberQueueSize,
+			SubscriberQueueMaxBytes:    cfg.subscriberQueueMaxBytes,
+			SubscriberMaxLag:           cfg.subscriberMaxLag,
+			GlobalQueueBudget:          listenNotifyBudget,
 		}
 	}
 	return backend.New(backend.Config{
 		ClusterName: name, PrimaryDatabaseName: cfg.databases[cluster.Primary].ConnConfig.Database,
 		Primary: pools[0], Replicas: pools[1:], ParameterStatuses: statuses[0],
 		PrimaryReset: resets[0], ReplicaResets: resets[1:],
-		PubSub: psCfg,
+		ListenNotify: lnCfg,
 	}), nil
 }
 

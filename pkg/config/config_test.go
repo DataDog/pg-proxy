@@ -140,16 +140,19 @@ func TestEmptyConfigSections(t *testing.T) {
 }
 
 func TestListenNotifySettings(t *testing.T) {
-	fromYAML, err := ReadYAML(strings.NewReader("proxy:\n  listen_notify_enabled: false\n  max_channels_per_db: 50\n  max_subscriptions_per_session: 10\n  subscriber_queue_size: 64\n"))
+	fromYAML, err := ReadYAML(strings.NewReader("proxy:\n  listen_notify_enabled: false\n  max_channels_per_db: 50\n  max_subscriptions_per_session: 10\n  subscriber_queue_max_bytes: 1048576\n  subscriber_max_lag: 15s\n  listen_notify_max_queue_bytes: 16777216\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	fromJSON, err := ReadJSON(strings.NewReader(`{"proxy":{"listenNotifyEnabled":false,"maxChannelsPerDB":50,"maxSubscriptionsPerSession":10,"subscriberQueueSize":64}}`))
+	fromJSON, err := ReadJSON(strings.NewReader(`{"proxy":{"listenNotifyEnabled":false,"maxChannelsPerDB":50,"maxSubscriptionsPerSession":10,"subscriberQueueMaxBytes":1048576,"subscriberMaxLag":"15s","listenNotifyMaxQueueBytes":16777216}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fromYAML.Proxy.ListenNotifyEnabled == nil || *fromYAML.Proxy.ListenNotifyEnabled {
 		t.Fatal("expected listen_notify_enabled=false from YAML")
+	}
+	if fromYAML.Proxy.SubscriberQueueMaxBytes != 1048576 || fromYAML.Proxy.SubscriberMaxLag != "15s" || fromYAML.Proxy.ListenNotifyMaxQueueBytes != 16777216 {
+		t.Fatalf("unexpected listen/notify queue settings: %+v", fromYAML.Proxy)
 	}
 	if !reflect.DeepEqual(fromYAML.Proxy, fromJSON.Proxy) {
 		t.Fatalf("YAML and JSON listen/notify settings differ: %+v vs %+v", fromYAML.Proxy, fromJSON.Proxy)

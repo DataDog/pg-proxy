@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/)
 // Copyright 2026-Present Datadog, Inc.
 
-package pubsub
+package listennotify
 
 import (
 	"context"
@@ -53,12 +53,32 @@ func NewPGDialer(poolCfg *pgxpool.Config) DialFunc {
 	if poolCfg == nil {
 		return nil
 	}
+	return NewDynamicPGDialer(func() (*pgxpool.Config, error) {
+		return poolCfg, nil
+	})
+}
+
+// NewDynamicPGDialer builds a DialFunc that calls resolve on every dial attempt
+// to obtain the current primary's pgxpool.Config (supporting dynamic direct
+// leader pools as well as static pgxpool configs). It verifies immediately that
+// the connected server is not in recovery (standby) before returning.
+func NewDynamicPGDialer(resolve func() (*pgxpool.Config, error)) DialFunc {
+	if resolve == nil {
+		return nil
+	}
 	return func(ctx context.Context) (Conn, error) {
+		poolCfg, err := resolve()
+		if err != nil {
+			return nil, err
+		}
+		if poolCfg == nil {
+			return nil, ErrNoDialer
+		}
 		connCfg := poolCfg.ConnConfig.Copy()
 		if connCfg.RuntimeParams == nil {
 			connCfg.RuntimeParams = make(map[string]string, 1)
 		}
-		connCfg.RuntimeParams["application_name"] = pubsubApplicationName(connCfg.RuntimeParams["application_name"])
+		connCfg.RuntimeParams["application_name"] = listenNotifyApplicationName(connCfg.RuntimeParams["application_name"])
 		if poolCfg.BeforeConnect != nil {
 			if err := poolCfg.BeforeConnect(ctx, connCfg); err != nil {
 				return nil, err
@@ -117,11 +137,11 @@ func configureBrokerKeepalive(conn net.Conn) {
 	}
 }
 
-func pubsubApplicationName(base string) string {
+func listenNotifyApplicationName(base string) string {
 	if base == "" {
-		return "pg-proxy-pubsub"
+		return "pg-proxy-listen-notify"
 	}
-	return sessionsql.TruncateIdentifier(base + "-pubsub")
+	return sessionsql.TruncateIdentifier(base + "-listen-notify")
 }
 
 // pgConnAdapter adapts a hijacked pgconn connection to Conn.

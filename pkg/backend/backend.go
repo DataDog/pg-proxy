@@ -20,8 +20,8 @@ import (
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/link"
+	"github.com/DataDog/pg-proxy/pkg/listennotify"
 	"github.com/DataDog/pg-proxy/pkg/pool"
-	"github.com/DataDog/pg-proxy/pkg/pubsub"
 	"github.com/DataDog/pg-proxy/pkg/session"
 )
 
@@ -77,9 +77,9 @@ type Config struct {
 	// A missing entry, like the zero ResetPolicy, resets on every release.
 	PrimaryReset  link.ResetPolicy
 	ReplicaResets []link.ResetPolicy
-	// PubSub enables multiplexed LISTEN/UNLISTEN support using at most one
+	// ListenNotify enables multiplexed LISTEN/UNLISTEN support using at most one
 	// dedicated primary connection outside the transaction pool. Nil disables it.
-	PubSub *pubsub.Config
+	ListenNotify *listennotify.Config
 }
 
 // Runtime owns routing and connection checkout for one logical database cluster.
@@ -99,12 +99,13 @@ type Runtime struct {
 	checkoutAnnotator   CheckoutAnnotator
 	primaryReset        link.ResetPolicy
 	replicaResets       []link.ResetPolicy
-	broker              *pubsub.Broker
+	listenNotifyEnabled bool
+	broker              *listennotify.Broker
 }
 
 var (
-	_ session.Backend       = (*Runtime)(nil)
-	_ session.PubSubBackend = (*Runtime)(nil)
+	_ session.Backend             = (*Runtime)(nil)
+	_ session.ListenNotifyBackend = (*Runtime)(nil)
 )
 
 // PoolSelector selects the primary or a replica pool for a checkout.
@@ -125,20 +126,23 @@ func New(cfg Config) *Runtime {
 	if linkFactory == nil {
 		linkFactory = link.New
 	}
-	var broker *pubsub.Broker
-	if cfg.PubSub != nil {
-		psCfg := *cfg.PubSub
-		if psCfg.Dial == nil {
-			psCfg.Dial = pubsub.NewPGDialer(pool.PGXPoolConfig(cfg.Primary))
+	var broker *listennotify.Broker
+	listenNotifyEnabled := cfg.ListenNotify != nil
+	if cfg.ListenNotify != nil {
+		lnCfg := *cfg.ListenNotify
+		if lnCfg.Dial == nil {
+			if resolve := pool.DialConfigResolver(cfg.Primary); resolve != nil {
+				lnCfg.Dial = listennotify.NewDynamicPGDialer(resolve)
+			}
 		}
-		if len(psCfg.MetricTags) == 0 {
-			psCfg.MetricTags = []string{
+		if len(lnCfg.MetricTags) == 0 {
+			lnCfg.MetricTags = []string{
 				"database:" + cfg.PrimaryDatabaseName,
 				"database_cluster:" + cfg.ClusterName,
 			}
 		}
-		if psCfg.Dial != nil {
-			broker = pubsub.NewBroker(psCfg)
+		if lnCfg.Dial != nil {
+			broker = listennotify.NewBroker(lnCfg)
 		} else {
 			pgproxy.Logger().Warn("listen/notify enabled on backend but primary pool does not expose a dialer",
 				"cluster", cfg.ClusterName)
@@ -162,6 +166,7 @@ func New(cfg Config) *Runtime {
 		checkoutAnnotator:   cfg.CheckoutAnnotator,
 		primaryReset:        cfg.PrimaryReset,
 		replicaResets:       append([]link.ResetPolicy(nil), cfg.ReplicaResets...),
+		listenNotifyEnabled: listenNotifyEnabled,
 		broker:              broker,
 	}
 }
@@ -181,8 +186,12 @@ func (r *Runtime) resetPolicy(replica int) link.ResetPolicy {
 // PrimaryPool returns the primary pool for app-owned lifecycle integrations such as probers.
 func (r *Runtime) PrimaryPool() pool.Pool { return r.selector.primary }
 
-// PubSubBroker returns this cluster's multiplexed LISTEN/NOTIFY broker, or nil if disabled.
-func (r *Runtime) PubSubBroker() *pubsub.Broker { return r.broker }
+// ListenNotifyBroker returns this cluster's multiplexed LISTEN/NOTIFY broker,
+// or nil if disabled or unsupported by the primary pool.
+func (r *Runtime) ListenNotifyBroker() *listennotify.Broker { return r.broker }
+
+// ListenNotifyEnabled reports whether LISTEN/UNLISTEN support was enabled on this backend.
+func (r *Runtime) ListenNotifyEnabled() bool { return r.listenNotifyEnabled }
 
 // ParameterStatuses returns the cached primary backend parameter statuses.
 func (r *Runtime) ParameterStatuses() map[string]string { return r.parameterStatuses }

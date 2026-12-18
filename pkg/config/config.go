@@ -121,9 +121,16 @@ type ProxySettings struct {
 	// MaxSubscriptionsPerSession caps active LISTEN channels per client session.
 	// Zero uses the default (100).
 	MaxSubscriptionsPerSession int32 `mapstructure:"max_subscriptions_per_session" json:"maxSubscriptionsPerSession,omitempty" yaml:"max_subscriptions_per_session,omitempty"`
-	// SubscriberQueueSize bounds buffered notifications per subscribed session
-	// before a slow subscriber is evicted. Zero uses the default (128).
-	SubscriberQueueSize int32 `mapstructure:"subscriber_queue_size" json:"subscriberQueueSize,omitempty" yaml:"subscriber_queue_size,omitempty"`
+	// SubscriberQueueMaxBytes bounds buffered notification bytes per subscribed
+	// session before a slow subscriber is evicted. Zero uses the default (4 MiB).
+	SubscriberQueueMaxBytes int64 `mapstructure:"subscriber_queue_max_bytes" json:"subscriberQueueMaxBytes,omitempty" yaml:"subscriber_queue_max_bytes,omitempty"`
+	// SubscriberMaxLag bounds how long the oldest unread notification may sit
+	// queued before a slow subscriber is evicted. Empty uses the default (30s);
+	// nonempty values are positive Go durations.
+	SubscriberMaxLag string `mapstructure:"subscriber_max_lag" json:"subscriberMaxLag,omitempty" yaml:"subscriber_max_lag,omitempty"`
+	// ListenNotifyMaxQueueBytes bounds total buffered notification bytes across
+	// all subscribed sessions in the proxy. Zero uses the default (256 MiB).
+	ListenNotifyMaxQueueBytes int64 `mapstructure:"listen_notify_max_queue_bytes" json:"listenNotifyMaxQueueBytes,omitempty" yaml:"listen_notify_max_queue_bytes,omitempty"`
 }
 
 // Proxy contains listener settings and TLS certificate file paths.

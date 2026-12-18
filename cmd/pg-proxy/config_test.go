@@ -647,16 +647,24 @@ func TestListenNotifyConfig(t *testing.T) {
 		enabled      *bool
 		maxChannels  int32
 		maxSubs      int32
-		queueSize    int32
+		queueBytes   int64
+		maxLag       string
+		globalBytes  int64
 		wantDisabled bool
+		wantLag      time.Duration
 		invalid      string
 	}{
 		{name: "defaults", wantDisabled: false},
-		{name: "explicitly enabled", enabled: new(true), maxChannels: 500, maxSubs: 25, queueSize: 64, wantDisabled: false},
+		{name: "explicitly enabled", enabled: new(true), maxChannels: 500, maxSubs: 25, queueBytes: 1 << 20, maxLag: "15s", globalBytes: 32 << 20, wantDisabled: false, wantLag: 15 * time.Second},
 		{name: "disabled", enabled: new(false), wantDisabled: true},
 		{name: "negative max_channels_per_db", maxChannels: -1, invalid: "proxy.max_channels_per_db"},
 		{name: "negative max_subscriptions_per_session", maxSubs: -1, invalid: "proxy.max_subscriptions_per_session"},
-		{name: "negative subscriber_queue_size", queueSize: -1, invalid: "proxy.subscriber_queue_size"},
+		{name: "negative subscriber_queue_max_bytes", queueBytes: -1, invalid: "proxy.subscriber_queue_max_bytes"},
+		{name: "negative listen_notify_max_queue_bytes", globalBytes: -1, invalid: "proxy.listen_notify_max_queue_bytes"},
+		{name: "zero subscriber_max_lag", maxLag: "0s", invalid: "proxy.subscriber_max_lag must be a positive duration"},
+		{name: "negative subscriber_max_lag", maxLag: "-1s", invalid: "proxy.subscriber_max_lag must be a positive duration"},
+		{name: "unitless subscriber_max_lag", maxLag: "30", invalid: "proxy.subscriber_max_lag must be a positive duration"},
+		{name: "invalid subscriber_max_lag", maxLag: "invalid-secret-value", invalid: "proxy.subscriber_max_lag must be a positive duration"},
 	} {
 		for _, format := range []string{"json", "yaml"} {
 			t.Run(format+"/"+tc.name, func(t *testing.T) {
@@ -664,7 +672,9 @@ func TestListenNotifyConfig(t *testing.T) {
 				shared.Proxy.ListenNotifyEnabled = tc.enabled
 				shared.Proxy.MaxChannelsPerDB = tc.maxChannels
 				shared.Proxy.MaxSubscriptionsPerSession = tc.maxSubs
-				shared.Proxy.SubscriberQueueSize = tc.queueSize
+				shared.Proxy.SubscriberQueueMaxBytes = tc.queueBytes
+				shared.Proxy.SubscriberMaxLag = tc.maxLag
+				shared.Proxy.ListenNotifyMaxQueueBytes = tc.globalBytes
 				var data []byte
 				var err error
 				if format == "json" {
@@ -676,13 +686,16 @@ func TestListenNotifyConfig(t *testing.T) {
 				cfg, err := parseConfig([]string{"-config", writeConfig(t, format, string(data)), "-telemetry", "none"})
 				if tc.invalid != "" {
 					require.ErrorContains(t, err, tc.invalid)
+					require.NotContains(t, err.Error(), "invalid-secret-value")
 					return
 				}
 				require.NoError(t, err)
 				require.Equal(t, tc.wantDisabled, cfg.listenNotifyDisabled)
 				require.Equal(t, int(tc.maxChannels), cfg.maxChannelsPerDB)
 				require.Equal(t, int(tc.maxSubs), cfg.maxSubscriptionsPerSession)
-				require.Equal(t, int(tc.queueSize), cfg.subscriberQueueSize)
+				require.Equal(t, tc.queueBytes, cfg.subscriberQueueMaxBytes)
+				require.Equal(t, tc.wantLag, cfg.subscriberMaxLag)
+				require.Equal(t, tc.globalBytes, cfg.listenNotifyMaxQueueBytes)
 			})
 		}
 	}
