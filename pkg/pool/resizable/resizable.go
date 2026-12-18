@@ -23,6 +23,41 @@ const (
 	retirementRetryInterval = 50 * time.Millisecond
 )
 
+// GateWaits holds cumulative counts for Acquire calls that waited because the
+// virtual limit left no capacity and no idle connection. Waits at the physical
+// ceiling, inside pgx, are not included; pgxpool's own statistics cover them.
+//
+// Each value only grows for the life of the Resizable and starts again at zero
+// in a new one; callers that report rates should take differences between
+// reads of the same Resizable. The fields are read separately, so one read can
+// be slightly out of step with acquisitions in progress, but within one read
+// Canceled never exceeds Acquires.
+type GateWaits struct {
+	// Acquires is the number of Acquire calls that waited at least once. It is
+	// counted once, when a call first waits, whatever the call's result. It
+	// includes calls whose only wait ended at once because capacity had just
+	// been freed, so WaitTime is the better measure of how much acquisitions
+	// were held up.
+	Acquires int64
+	// Canceled is the number of those calls that ended because their context
+	// ended while they waited for capacity, before reaching pgx again. pgxpool
+	// does not count these in Stat().CanceledAcquireCount(), so the two can be
+	// added together. A call whose context has already ended when it starts is
+	// counted by neither.
+	Canceled int64
+	// WaitTime is the total time those calls spent waiting for capacity, added
+	// as each short retry wait ends, so it grows during a long stall. It
+	// excludes time spent in pgx, such as constructing a connection.
+	WaitTime time.Duration
+}
+
+// GateWaitSource reports how often acquisitions waited for capacity.
+type GateWaitSource interface {
+	GateWaits() GateWaits
+}
+
+var _ GateWaitSource = (*Resizable)(nil)
+
 // Resizable wraps one pgxpool.Pool and enforces a dynamic virtual limit on its
 // total physical connections without changing the configured MaxConns ceiling.
 type Resizable struct {
@@ -84,14 +119,24 @@ func (r *Resizable) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
 	}, r.pgx.Acquire)
 }
 
+// GateWaits reports Acquire calls that waited for capacity under the virtual
+// limit.
+func (r *Resizable) GateWaits() GateWaits { return r.gate.getWaits() }
+
 func acquireWithGate(
 	ctx context.Context,
 	gate *resizableGate,
 	idleAvailable func() bool,
 	acquire func(context.Context) (*pgxpool.Conn, error),
 ) (*pgxpool.Conn, error) {
+	// Wait counters are touched only after the first wait, so an acquisition
+	// that finds capacity pays nothing for them.
+	waited := false
 	for {
 		if err := ctx.Err(); err != nil {
+			if waited {
+				gate.recordCanceledWait()
+			}
 			return nil, err
 		}
 		signal := gate.getAvailabilitySignal()
@@ -103,7 +148,17 @@ func acquireWithGate(
 				return conn, err
 			}
 		}
-		if err := gate.wait(ctx, signal); err != nil {
+		if !waited {
+			waited = true
+			gate.recordWaitStarted()
+		}
+		start := time.Now()
+		err := gate.wait(ctx, signal)
+		// Each wait lasts at most acquireRetryInterval unless woken sooner, so
+		// recording it now keeps WaitTime current during a long stall.
+		gate.recordWaitTime(time.Since(start))
+		if err != nil {
+			gate.recordCanceledWait()
 			return nil, err
 		}
 	}
