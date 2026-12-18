@@ -8,7 +8,6 @@
 package integration
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -21,14 +20,10 @@ const (
 	staleAfterResultTypeChange = "TODO: after a result-type change, proxy answers a re-Parse of the same SQL " +
 		"with a local ParseComplete for the backend's stale statement, so 0A000 repeats on every retry " +
 		"and for a new client on the same backend"
-	statementsDiscarded = "TODO: proxy does not notice that %s dropped the backend's statements, " +
-		"so it answers a later client's Parse of the same SQL locally and Bind gets 26000"
 	sameSQLInPipeline = "TODO: when two statement names in one pipeline have the same SQL, " +
 		"proxy does not record the second name, so Bind of it gets 26000"
 	localErrorInTransaction = "TODO: proxy answers a duplicate Parse inside BEGIN with a local 42P05 " +
 		"that PostgreSQL never sees, so ReadyForQuery stays T and a later COMMIT commits"
-	sqlDeallocate = "TODO: proxy passes SQL DEALLOCATE of a client statement name to PostgreSQL, " +
-		"which returns 26000, and keeps the name: a re-Parse gets 42P05 and a later Bind runs the old SQL"
 )
 
 // TestPreparedStatementLifecycle verifies that named statements behave as in
@@ -60,8 +55,7 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 	plusOne := "SELECT $1::int + 1 AS n"
 	discarded := func(name, statement string) protocolCase {
 		return protocolCase{
-			name:      name,
-			proxySkip: fmt.Sprintf(statementsDiscarded, statement),
+			name: name,
 			steps: []step{
 				parseBindExecute(&pgproto3.Parse{Name: "a", Query: plusOne}, "1"),
 				simpleQuery(statement),
@@ -158,8 +152,7 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 				)
 			},
 		}, {
-			name:      "SQL DEALLOCATE of a statement name",
-			proxySkip: sqlDeallocate,
+			name: "SQL DEALLOCATE of a statement name",
 			steps: []step{
 				ready(&pgproto3.Parse{Name: "deallocated", Query: "SELECT 7"}, &pgproto3.Sync{}),
 				simpleQuery("DEALLOCATE deallocated"),
@@ -172,6 +165,26 @@ func TestPreparedStatementLifecycle(t *testing.T) {
 					[]string{"CommandComplete DEALLOCATE", "ReadyForQuery I"},
 					[]string{"ParseComplete", "ReadyForQuery I"},
 					selected("8"),
+				)
+			},
+		}, {
+			name: "SQL DEALLOCATE PREPARE of a statement name in a transaction",
+			steps: []step{
+				simpleQuery("BEGIN"),
+				ready(&pgproto3.Parse{Name: "Deallocated", Query: "SELECT 11"}, &pgproto3.Sync{}),
+				simpleQuery(`DEALLOCATE PREPARE "Deallocated";`),
+				ready(&pgproto3.Parse{Name: "Deallocated", Query: "SELECT 12"}, &pgproto3.Sync{}),
+				ready(bindExecute("Deallocated")...),
+				simpleQuery("COMMIT"),
+			},
+			check: func(t testing.TB, replies [][]pgproto3.BackendMessage) {
+				requireReplies(t, replies,
+					[]string{"CommandComplete BEGIN", "ReadyForQuery T"},
+					[]string{"ParseComplete", "ReadyForQuery T"},
+					[]string{"CommandComplete DEALLOCATE", "ReadyForQuery T"},
+					[]string{"ParseComplete", "ReadyForQuery T"},
+					[]string{"BindComplete", "DataRow 12", "CommandComplete SELECT 1", "ReadyForQuery T"},
+					[]string{"CommandComplete COMMIT", "ReadyForQuery I"},
 				)
 			},
 		}, {

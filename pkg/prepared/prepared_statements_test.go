@@ -94,6 +94,17 @@ func (p *PreparedStatementsSuite) TestAddConfirmedNamedStmt_AutoCached() {
 	assert.Equal(p.T(), pStmt, p.pStmtState.FindConfirmedNamedStmtFromClientName(pStmt.GetClientName()))
 }
 
+func (p *PreparedStatementsSuite) TestDeallocateClientNamedStmts() {
+	named := CreatePreparedStatement("clientName", "proxyName", "sql", []uint32{})
+	autoCached := CreatePreparedStatement("", "autoCachedName", "other sql", []uint32{})
+	assert.NoError(p.T(), p.pStmtState.AddConfirmedNamedStmt(named))
+	assert.NoError(p.T(), p.pStmtState.AddConfirmedNamedStmt(autoCached))
+
+	p.pStmtState.DeallocateClientNamedStmts()
+	assert.Nil(p.T(), p.pStmtState.FindConfirmedNamedStmtFromClientName("clientName"))
+	assert.Equal(p.T(), autoCached, p.pStmtState.FindConfirmedNamedStmtFromClientName(""))
+}
+
 func (p *PreparedStatementsSuite) TestConfirmPendingStmt() {
 	unnamedPStmt := CreatePreparedStatement("", "", "sql", []uint32{})
 	namedPStmt := CreatePreparedStatement("clientName", "proxyName", "sql", []uint32{})

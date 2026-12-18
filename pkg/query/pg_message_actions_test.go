@@ -396,6 +396,19 @@ func TestPgMessageActions(t *testing.T) {
 		},
 	}
 
+	for _, tag := range []string{"DISCARD ALL", "DEALLOCATE ALL"} {
+		for _, expectation := range []ReplyExpectation{QueryReply, ExecuteReply} {
+			action, err := DecidePgMessageAction(&pgproto3.CommandComplete{CommandTag: []byte(tag)}, expectation, &TraceState{})
+			assert.NoError(err)
+			assert.True(action.NamedStmtsDropped, "%s for %s", tag, expectation)
+		}
+	}
+	for _, tag := range []string{"DEALLOCATE", "DISCARD PLANS", "DISCARD TEMP", "SELECT 1"} {
+		action, err := DecidePgMessageAction(&pgproto3.CommandComplete{CommandTag: []byte(tag)}, QueryReply, &TraceState{})
+		assert.NoError(err)
+		assert.False(action.NamedStmtsDropped, tag)
+	}
+
 	for _, test := range tests {
 		traceState := &TraceState{}
 		action, err := DecidePgMessageAction(test.msg, test.expectation, traceState)

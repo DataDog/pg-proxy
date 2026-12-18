@@ -54,6 +54,9 @@ type Link interface {
 	RecordNewNamedPreparedStmt(preparedStatement prepared.PreparedStatement) error
 	RecordExistingNamedPreparedStmtUsed(preparedStatement prepared.PreparedStatement) error
 	HasExistingNamedPreparedStmt(preparedStatement prepared.PreparedStatement) bool
+	// ForgetNamedPreparedStmts records that the connection no longer has any named
+	// prepared statement, after a client's DEALLOCATE ALL or DISCARD ALL dropped them.
+	ForgetNamedPreparedStmts()
 	// MarkSession records what this checkout may have done to session state.
 	// Release uses the marks to decide whether to reset the connection.
 	// Wrappers must forward it, or a dynamic reset can skip a needed reset.
