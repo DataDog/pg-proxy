@@ -735,7 +735,7 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 			s.close(err)
 			return fmt.Errorf("error receiving client message: %w", err)
 		}
-		if s.handleStateRemapping(msg) && !s.discardUntilSync {
+		if s.skipRemappedMessage(msg) {
 			return nil
 		}
 		// Terminate must close the session even while the checkout is held.
@@ -826,7 +826,7 @@ func (s *Session) receiveAndHandleMessage() error {
 	s.recordClientMessageBodyLength(msg)
 
 	// The session may have been reset while waiting for a message.
-	if s.handleStateRemapping(msg) && !s.discardUntilSync {
+	if s.skipRemappedMessage(msg) {
 		return nil
 	}
 
@@ -919,12 +919,18 @@ func (s *Session) drain() error {
 	}
 }
 
+// skipRemappedMessage applies pending remaps at either receive boundary.
+// During recovery the current message still needs dispatch: it may be the
+// Sync that ends the interrupted pipeline, or Terminate.
+func (s *Session) skipRemappedMessage(msg pgproto3.FrontendMessage) bool {
+	return s.handleStateRemapping(msg) && !s.discardUntilSync
+}
+
 // handleStateRemapping applies any pending warden config updates queued via
 // RemapReadStates / RemapBackend before the next client message. The read-cluster
 // remap is link-safe (only affects future acquisitions). A primary-cluster
 // remap with a busy link force-releases the link (aborting any open tx) and
-// returns true. Skip the current message unless recovering through Sync:
-// the message itself may be that Sync (or Terminate).
+// returns true.
 func (s *Session) handleStateRemapping(msg pgproto3.FrontendMessage) bool {
 	if s.pendingBackend.Load() == nil && s.pendingReadStates.Load() == nil {
 		// Nothing to do here, business as usual
