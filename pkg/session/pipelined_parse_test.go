@@ -22,14 +22,14 @@ func TestPipelinedParseAliases(t *testing.T) {
 			aliasRecordedBeforeReply := false
 			c = h.newClient(func(cfg *Config) {
 				cfg.AutoPreparedStmtsEnabled = autoCached
-				cfg.Hooks.BackendMessage = func(msg pgproto3.BackendMessage) {
+				cfg.Observers = []Observer{funcObserver{onBackend: func(msg pgproto3.BackendMessage) {
 					if _, ok := msg.(*pgproto3.ParseComplete); ok {
 						parseReplies++
 						if parseReplies == 2 {
 							aliasRecordedBeforeReply = c.session.pStmtState.FindConfirmedNamedStmtFromClientName("second") != nil
 						}
 					}
-				}
+				}}}
 			})
 			t.Cleanup(func() { c.session.Close(nil) })
 			const sql = "SELECT $1::int AS n"
@@ -111,4 +111,54 @@ func TestPipelinedParseAliasAfterError(t *testing.T) {
 			require.Equal(t, "SELECT 1", c.session.pStmtState.FindConfirmedNamedStmtFromClientName("second").GetSQLQuery())
 		})
 	}
+}
+
+func TestPipelinedParseAliasInterruptedByRemap(t *testing.T) {
+	h := newCycleHarness(t, false)
+	replacement := newCycleHarness(t, false)
+	var c *cycleClient
+	var replies []string
+	c = h.newClient(func(cfg *Config) {
+		cfg.Observers = []Observer{funcObserver{
+			onFrontend: func(msg pgproto3.FrontendMessage) {
+				if p, ok := msg.(*pgproto3.Parse); ok && p.Name == "first" {
+					c.session.RemapBackend(replacement.backend)
+				}
+			},
+			onBackend: func(msg pgproto3.BackendMessage) {
+				switch m := msg.(type) {
+				case *pgproto3.ErrorResponse:
+					replies = append(replies, m.Code)
+				case *pgproto3.ParseComplete:
+					replies = append(replies, "ParseComplete")
+				case *pgproto3.ReadyForQuery:
+					replies = append(replies, string(m.TxStatus))
+				}
+			},
+		}}
+	})
+	defer c.session.Close(nil)
+	// The remap takes effect at Flush, before first has a reply.
+	require.NoError(t, c.run(cycleScript{frontend: encodeMessages[pgproto3.FrontendMessage](t,
+		&pgproto3.Parse{Name: "first", Query: "SELECT 1"}, &pgproto3.Flush{},
+	)}))
+	c.h = replacement
+	c.conn.in = encodeMessages[pgproto3.FrontendMessage](t,
+		&pgproto3.Parse{Name: "second", Query: "SELECT 1"}, &pgproto3.Sync{},
+	)
+	// If the proxy forwards Sync, let it finish so we can inspect the replies.
+	replacement.postgres.in = replacement.script(t, nil, []pgproto3.BackendMessage{cycleReadyForQuery()}).backend
+	for len(c.conn.in) > 0 {
+		require.NoError(t, c.session.ReceiveAndHandleMessage())
+	}
+	require.Equal(t, []string{"40000", "I"}, replies, "unexpected replies to interrupted Parses")
+	require.Zero(t, replacement.backend.acquisitions.Load())
+	for _, name := range []string{"first", "second"} {
+		require.Nil(t, c.session.PreparedStatements().FindKnownNamedStmtFromClientName(name))
+	}
+	require.NoError(t, c.run(replacement.script(t, []pgproto3.FrontendMessage{
+		&pgproto3.Parse{Name: "second", Query: "SELECT 2"}, &pgproto3.Sync{},
+	}, []pgproto3.BackendMessage{&pgproto3.ParseComplete{}, cycleReadyForQuery()})))
+	require.Equal(t, []string{"40000", "I", "ParseComplete", "I"}, replies)
+	require.NotNil(t, c.session.PreparedStatements().FindConfirmedNamedStmtFromClientName("second"))
 }
