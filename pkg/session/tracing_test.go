@@ -15,7 +15,6 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/bindparams"
 	proxyotel "github.com/DataDog/pg-proxy/pkg/otel"
 	"github.com/DataDog/pg-proxy/pkg/query"
-	"github.com/dustin/go-humanize"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -141,7 +140,8 @@ func TestDefaultParametersDoNotReachDebugLogs(t *testing.T) {
 	}
 }
 
-// The rows span reports the encoded size of the DataRows forwarded to the client.
+// The rows span reports the encoded size, in bytes, of the DataRows forwarded
+// to the client.
 func TestRowsSpanReportsEncodedRowSize(t *testing.T) {
 	tracer := startMockTracer(t)
 	_, client, postgres, _, closeSession := newRunningTestSessionWithBackend(t)
@@ -179,7 +179,8 @@ func TestRowsSpanReportsEncodedRowSize(t *testing.T) {
 		if span.OperationName() == query.DataRoundTrips {
 			found = true
 			require.EqualValues(t, len(rows), span.Tag("rowsReturned/Affected"))
-			require.Equal(t, humanize.Bytes(uint64(wantSize)), span.Tag("rowsTotalSize"))
+			require.EqualValues(t, wantSize, span.Tag("rowsTotalSizeBytes"), "the size is a number of bytes, not a formatted string")
+			require.Nil(t, span.Tag("rowsTotalSize"), "the formatted-string tag was replaced, not kept alongside")
 		}
 	}
 	require.True(t, found, "the rows span must be recorded")
