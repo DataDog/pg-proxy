@@ -15,29 +15,40 @@ import (
 // isConclusiveSQLUnroutableError is intentionally an allowlist. New or ambiguous errors fall back
 // to Patroni unless SQL has already determined that same IP's role through another credential.
 func isConclusiveSQLUnroutableError(err error) bool {
-	// pgx joins failures from multiple connection attempts. A matching error anywhere in that
-	// tree is insufficient: an earlier refusal must not hide a later timeout or auth failure.
-	// Walk ordinary wrappers and require every branch of a combined error to be conclusive.
-	switch wrapped := err.(type) { //nolint:errorlint // the manual walk above peels wrappers; leaves are typed directly
+	return allSQLProbeErrorLeavesMatch(err, isConclusiveSQLUnroutableErrorLeaf)
+}
+
+// pgx can join multiple connection attempts. A refusal in one attempt must
+// not hide a timeout or authentication failure in another.
+func allSQLProbeErrorLeavesMatch(err error, match func(error) bool) bool {
+	switch wrapped := err.(type) { //nolint:errorlint // The leaves are classified after unwrapping.
 	case interface{ Unwrap() []error }:
 		causes := wrapped.Unwrap()
 		if len(causes) == 0 {
 			return false
 		}
 		for _, cause := range causes {
-			if !isConclusiveSQLUnroutableError(cause) {
+			if !allSQLProbeErrorLeavesMatch(cause, match) {
 				return false
 			}
 		}
 		return true
 	case interface{ Unwrap() error }:
-		return isConclusiveSQLUnroutableError(wrapped.Unwrap())
+		return allSQLProbeErrorLeavesMatch(wrapped.Unwrap(), match)
+	default:
+		return match(err)
 	}
+}
 
-	if errno, ok := err.(syscall.Errno); ok { //nolint:errorlint // manual walk above already unwrapped; err is a leaf
-		return errno == syscall.ECONNREFUSED
+func isSQLConnectionRefusedLeaf(err error) bool {
+	return err == syscall.ECONNREFUSED //nolint:errorlint // The caller passes an unwrapped leaf.
+}
+
+func isConclusiveSQLUnroutableErrorLeaf(err error) bool {
+	if isSQLConnectionRefusedLeaf(err) {
+		return true
 	}
-	postgresErr, ok := err.(*pgconn.PgError) //nolint:errorlint // manual walk above already unwrapped; err is a leaf
+	postgresErr, ok := err.(*pgconn.PgError) //nolint:errorlint // The caller passes an unwrapped leaf.
 	if !ok || postgresErr == nil {
 		return false
 	}

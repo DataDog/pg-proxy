@@ -123,8 +123,8 @@ at 6s and successfully reports standby, it started after both earlier probes
 finished: those older observations can be removed. Only C remains, so this IP no
 longer has conflicting roles. A timeout from C cannot establish that ordering.
 
-Shutdown-banlist exclusions take precedence over this table for routing; see
-[SQL shutdown banlist](#sql-shutdown-banlist). Raw comparison results are unchanged.
+The [SQL routing banlist](#sql-routing-banlist) excludes banned IPs from routing.
+Raw comparison results still include those IPs.
 
 | Results for the same IP | How routing treats that IP |
 | --- | --- |
@@ -202,7 +202,7 @@ owned routing, the worker restores the saved Patroni snapshot instead.
 To keep previous SQL leader B, B must still be a candidate. A successful standby
 answer for B rules it out. An unusable error also rules it out unless another
 credential successfully reports B as primary. Conflicting successful roles or
-more than one primary IP prevent keeping B. A shutdown ban also rules B out.
+more than one primary IP prevent keeping B. The banlist also excludes B while its ban is active.
 
 For a snapshot that reaches `observeSQLRound`, use the following order:
 
@@ -310,28 +310,29 @@ evidence, freshness, and recovery eligibility.
 [sql_health_banlist_recovery_test.go](sql_health_banlist_recovery_test.go) covers
 independent scheduling, availability updates, and probe-pool retention.
 
-## SQL shutdown banlist
+## SQL routing banlist
 
-The hybrid policy remembers an IP after PostgreSQL `57P01` administrative
-termination, `57P02` crash shutdown, or `57P03` containing
-`the database system is shutting down`. Timeouts, connection refusal,
-authentication failures, and startup responses do not create a ban.
+The hybrid policy bans an IP after PostgreSQL `57P01` administrative
+termination, `57P02` crash shutdown, `57P03` containing
+`the database system is shutting down`, or a TCP connection refusal
+(`ECONNREFUSED`). Every cause in a joined error must be a refusal to
+create a `connection_refused` ban. Any qualifying shutdown cause creates
+a `postgres_shutdown` ban, regardless of other causes or their order.
+
 `57P01` can also mean an individual session was terminated. Treating it as
 shutdown evidence and banning its IP immediately is an intentional policy choice.
 Do not retry it within the poll: a later timeout or success must not hide the
 shutdown observation. Any credential can unban the IP with a successful primary
-or standby probe started after the latest recorded shutdown boundary. Another
-credential's cached shutdown cannot veto that newer success or recreate the ban.
-Wrapped and joined errors are checked cause by cause. Any qualifying shutdown
-cause creates a ban, regardless of other causes or their order.
+or standby probe started after the latest ban evidence was observed. Cached
+failures from another credential cannot veto that newer success or recreate the ban.
 
-Any accepted credential poll can record a shutdown ban for its IP, even if DNS
+Any accepted credential poll can record a ban for its IP, even if DNS
 added another candidate that the poll did not check. With SQL routing enabled,
 the ban also marks that IP unhealthy in the current published route immediately.
 Partial polls can update per-IP eligibility, but cannot select a replacement
 route. Routing ownership and retained addresses stay unchanged.
 
-If older SQL evidence cannot replace a Patroni recovery route, shutdown bans
+If older SQL evidence cannot replace a Patroni recovery route, bans
 still mark those IPs unhealthy in the published route. This does not select a
 replacement leader or change the recovery freshness boundary.
 
@@ -417,7 +418,7 @@ of their original poll.
 Banned results do not force SQL fallback, and cached Patroni fallback cannot
 select them. Recovery can clear a ban as soon as its result finishes, but the
 next routing poll must actually check that newly eligible IP before selecting
-a route. A successful role probe started after the latest recorded shutdown
+a route. A successful role probe started after the latest ban observation
 clears the ban. Primary/standby disagreement across credentials is a routing
 question, not a reason to keep the IP banned. Cached successes and probes in flight
 when the ban was observed cannot clear it. Removing an IP from the retained SQL
