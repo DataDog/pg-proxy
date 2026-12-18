@@ -237,6 +237,9 @@ type Session struct {
 	backendCloseSentSeq uint64
 	backendCloseDoneSeq uint64
 	pendingNamedCloses  []pendingPortalOp
+	pendingSQLCloseName string
+	pendingSQLCloseAll  bool
+	flushingReply       bool
 }
 
 type pendingPortalOp struct {
@@ -639,6 +642,7 @@ func (s *Session) setLink(backendLink link.Link, tap *mirror.Tap) {
 	s.unnamedStmtOnLink = false
 	s.unsyncedTxEnded = false
 	s.clearBackendPortals()
+	s.setPubSubPaused(backendLink != nil || s.flushingReply)
 }
 
 func (s *Session) clearPendingPortalOps() {
@@ -652,6 +656,8 @@ func (s *Session) clearPendingPortalOps() {
 		s.pendingNamedCloses = s.pendingNamedCloses[:0]
 	}
 	s.backendCloseDoneSeq = s.backendCloseSentSeq
+	s.pendingSQLCloseName = ""
+	s.pendingSQLCloseAll = false
 }
 
 func (s *Session) clearBackendPortals() {
@@ -1366,6 +1372,18 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	}
 	s.link.Send(action.ProxyMsgToPg, action.AddReplyExpectation)
 	switch action.AddReplyExpectation {
+	case query.QueryReply:
+		if len(s.backendPortals) > 0 {
+			if q, ok := action.ProxyMsgToPg.(*pgproto3.Query); ok {
+				if name, all, ok := sessionsql.ParseCloseCursor(q.String); ok {
+					s.pendingSQLCloseName = name
+					s.pendingSQLCloseAll = all
+				} else {
+					s.pendingSQLCloseName = ""
+					s.pendingSQLCloseAll = false
+				}
+			}
+		}
 	case query.BindReply:
 		s.backendBindSentSeq++
 		if bind, ok := action.ProxyMsgToPg.(*pgproto3.Bind); ok && bind.DestinationPortal != "" {
@@ -1597,6 +1615,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		pooledBuf = replyBufPool.Get().(*[]byte)
 		replyBuf = append((*pooledBuf)[:0], replyBuf...)
 	}
+	s.flushingReply = true
 	defer func() {
 		// Deliver any messages staged since the last flush before unwinding. When an error
 		// aborts the loop (e.g. rows/notices arrived before a FATAL or a protocol violation),
@@ -1624,6 +1643,10 @@ func (s *Session) flushPostgres() (bool, error) {
 			s.clientReplyBuf = replyBuf[:0]
 		} else {
 			s.clientReplyBuf = nil
+		}
+		s.flushingReply = false
+		if s.pubsubSub != nil {
+			s.setPubSubPaused(s.link.held())
 		}
 	}()
 	flushToClient := func() error {
@@ -1735,10 +1758,22 @@ func (s *Session) flushPostgres() (bool, error) {
 				}
 			case "BEGIN", "START TRANSACTION":
 				s.unsyncedTxEnded = false
-			case "CLOSE CURSOR":
+			case "CLOSE CURSOR ALL":
 				if len(s.backendPortals) > 0 {
 					clear(s.backendPortals)
 				}
+				s.pendingSQLCloseName = ""
+				s.pendingSQLCloseAll = false
+			case "CLOSE CURSOR":
+				if len(s.backendPortals) > 0 {
+					if s.pendingSQLCloseName != "" && !s.pendingSQLCloseAll {
+						delete(s.backendPortals, s.pendingSQLCloseName)
+					} else {
+						clear(s.backendPortals)
+					}
+				}
+				s.pendingSQLCloseName = ""
+				s.pendingSQLCloseAll = false
 			case "DISCARD ALL":
 				// In PostgreSQL, DISCARD ALL cannot run inside a transaction block
 				// and implicitly runs UNLISTEN *.
@@ -1780,6 +1815,8 @@ func (s *Session) flushPostgres() (bool, error) {
 		// PostgreSQL before the client sees ReadyForQuery('I').
 		if action.SetTxStatus != query.NoTxStatus {
 			s.unsyncedTxEnded = false
+			s.pendingSQLCloseName = ""
+			s.pendingSQLCloseAll = false
 			if action.SetTxStatus == query.Idle || action.SetTxStatus == query.InErroredTransaction {
 				s.clearPubSubPortals()
 				s.clearBackendPortals()

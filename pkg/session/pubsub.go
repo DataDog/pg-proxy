@@ -22,7 +22,7 @@ import (
 
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/actions"
-	"github.com/DataDog/pg-proxy/pkg/pubsub"
+	"github.com/DataDog/pg-proxy/pkg/listennotify"
 	"github.com/DataDog/pg-proxy/pkg/query"
 	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
@@ -30,27 +30,166 @@ import (
 const (
 	pubsubWriteTimeout         = 5 * time.Second
 	pubsubEvictionWriteTimeout = 500 * time.Millisecond
-	pubsubMaxBatchSize         = 32
+	queuedEntryOverhead        = 48
+	pubsubMaxBatchCount        = 256
+	pubsubMaxBatchBytes        = 64 << 10 // 64 KiB
 )
 
-// PubSubBackend is an optional interface implemented by backends that support
-// multiplexed LISTEN/UNLISTEN via a per-cluster pubsub.Broker.
-type PubSubBackend interface {
-	PubSubBroker() *pubsub.Broker
+var errSubscriberEvicted = errors.New("listen/notify subscriber evicted")
+
+// ListenNotifyBackend is an optional interface implemented by backends that
+// support multiplexed LISTEN/UNLISTEN via a per-cluster listennotify.Broker.
+type ListenNotifyBackend interface {
+	ListenNotifyBroker() *listennotify.Broker
+	ListenNotifyEnabled() bool
 }
 
-// sessionSubscriber adapts a Session to pubsub.Subscriber with a bounded
-// notification queue and a dedicated async writer goroutine started lazily on
-// the session's first LISTEN.
+type queuedNotification struct {
+	notification listennotify.Notification
+	enqueuedAt   time.Time
+	bytes        int64
+}
+
+// notificationQueue is a mutex-guarded, dynamically-grown FIFO queue bounded by
+// per-subscriber bytes, global QueueBudget bytes, and oldest-entry lag. It
+// holds zero allocated entries when idle and releases its backing slice once
+// drained empty.
+type notificationQueue struct {
+	mu             sync.Mutex
+	items          []queuedNotification
+	head           int
+	bytes          int64
+	highWaterBytes int64
+	maxBytes       int64
+	maxLag         time.Duration
+	budget         *listennotify.QueueBudget
+	closed         bool
+}
+
+func newNotificationQueue(maxBytes int64, maxLag time.Duration, budget *listennotify.QueueBudget) notificationQueue {
+	return notificationQueue{
+		maxBytes: maxBytes,
+		maxLag:   maxLag,
+		budget:   budget,
+	}
+}
+
+func (q *notificationQueue) enqueue(n listennotify.Notification, now time.Time) (reason listennotify.EvictReason, wake bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return listennotify.EvictBrokerClosed, false
+	}
+	if q.maxLag > 0 && q.head < len(q.items) && now.Sub(q.items[q.head].enqueuedAt) > q.maxLag {
+		q.closed = true
+		return listennotify.EvictSlowLag, false
+	}
+	entryBytes := queuedEntryOverhead + int64(len(n.Channel)+len(n.Payload))
+	if entryBytes > q.maxBytes-q.bytes {
+		q.closed = true
+		return listennotify.EvictQueueOverflow, false
+	}
+	if q.budget != nil && !q.budget.Reserve(entryBytes) {
+		q.closed = true
+		return listennotify.EvictGlobalBudget, false
+	}
+	q.bytes += entryBytes
+	if q.bytes > q.highWaterBytes {
+		q.highWaterBytes = q.bytes
+	}
+	wasEmpty := q.head == len(q.items)
+	q.items = append(q.items, queuedNotification{
+		notification: n,
+		enqueuedAt:   now,
+		bytes:        entryBytes,
+	})
+	return 0, wasEmpty
+}
+
+func (q *notificationQueue) dequeueBatch(dst []queuedNotification, maxCount int, maxBytes int64, now time.Time) ([]queuedNotification, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.head == len(q.items) {
+		return dst[:0], false
+	}
+	if q.maxLag > 0 && now.Sub(q.items[q.head].enqueuedAt) > q.maxLag {
+		q.closed = true
+		return dst[:0], true
+	}
+	batch := dst[:0]
+	var freedBytes int64
+	var batchWireBytes int64
+	for q.head < len(q.items) && len(batch) < maxCount {
+		item := q.items[q.head]
+		wireBytes := int64(11 + len(item.notification.Channel) + len(item.notification.Payload))
+		if len(batch) > 0 && batchWireBytes+wireBytes > maxBytes {
+			break
+		}
+		batch = append(batch, item)
+		q.items[q.head] = queuedNotification{}
+		q.head++
+		freedBytes += item.bytes
+		batchWireBytes += wireBytes
+	}
+	q.bytes -= freedBytes
+	if q.bytes < 0 {
+		q.bytes = 0
+	}
+	if q.head == len(q.items) {
+		q.items = nil
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		remaining := copy(q.items, q.items[q.head:])
+		clear(q.items[remaining:])
+		q.items = q.items[:remaining]
+		q.head = 0
+	}
+	if q.budget != nil && freedBytes > 0 {
+		q.budget.Release(freedBytes)
+	}
+	return batch, false
+}
+
+func (q *notificationQueue) oldestEnqueuedAt() (time.Time, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.head == len(q.items) {
+		return time.Time{}, false
+	}
+	return q.items[q.head].enqueuedAt, true
+}
+
+func (q *notificationQueue) closeAndRelease() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	freed := q.bytes
+	q.bytes = 0
+	q.items = nil
+	q.head = 0
+	if q.budget != nil && freed > 0 {
+		q.budget.Release(freed)
+	}
+	return q.highWaterBytes
+}
+
+// sessionSubscriber adapts a Session to listennotify.Subscriber with a
+// byte-capped, lag-bounded notification queue and a dedicated async writer
+// goroutine started lazily on the session's first LISTEN.
 type sessionSubscriber struct {
 	session *Session
-	broker  *pubsub.Broker
-	queue   chan pubsub.Notification
+	broker  *listennotify.Broker
+	queue   notificationQueue
+	wakeCh  chan struct{}
 
-	evictOnce            sync.Once
-	evictCh              chan struct{}
-	evictReason          atomic.Uint32
-	slowEvictionRecorded atomic.Bool
+	paused   atomic.Bool
+	resumeCh chan struct{}
+	inWrite  atomic.Bool
+
+	evictOnce     sync.Once
+	evictCh       chan struct{}
+	evictReason   atomic.Uint32
+	highWaterOnce sync.Once
 
 	stopping atomic.Bool
 	stopOnce sync.Once
@@ -58,53 +197,82 @@ type sessionSubscriber struct {
 	doneCh   chan struct{}
 }
 
-func newSessionSubscriber(s *Session, broker *pubsub.Broker) *sessionSubscriber {
+func newSessionSubscriber(s *Session, broker *listennotify.Broker) *sessionSubscriber {
 	sub := &sessionSubscriber{
-		session: s,
-		broker:  broker,
-		queue:   make(chan pubsub.Notification, broker.SubscriberQueueSize()),
-		evictCh: make(chan struct{}),
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		session:  s,
+		broker:   broker,
+		queue:    newNotificationQueue(broker.SubscriberQueueMaxBytes(), broker.SubscriberMaxLag(), broker.GlobalQueueBudget()),
+		wakeCh:   make(chan struct{}, 1),
+		resumeCh: make(chan struct{}, 1),
+		evictCh:  make(chan struct{}),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+	}
+	if s.link.held() || s.flushingReply {
+		sub.paused.Store(true)
 	}
 	go sub.writeLoop()
 	return sub
 }
 
-// Deliver enqueues n without blocking. Returning false signals queue overflow
-// (or closed subscriber) so the broker evicts this slow subscriber. Once a
-// notification cannot be enqueued, the subscriber is immediately latched as
-// evicted so no later notification can slip through and create a silent gap.
-func (sub *sessionSubscriber) Deliver(n pubsub.Notification) bool {
-	if sub.evictReason.Load() != 0 || sub.stopping.Load() {
-		return false
+// Deliver enqueues n without blocking. Returning 0 means accepted; returning a
+// non-zero EvictReason signals that the notification was rejected (queue byte
+// overflow, global budget exhaustion, or lag exceeded) so the broker evicts
+// this subscriber. Once rejected, the subscriber is latched as evicted so no
+// later notification can slip through and create a silent gap.
+func (sub *sessionSubscriber) Deliver(n listennotify.Notification) listennotify.EvictReason {
+	if r := listennotify.EvictReason(sub.evictReason.Load()); r != 0 {
+		return r
 	}
-	select {
-	case <-sub.stopCh:
-		return false
-	case sub.queue <- n:
-		return true
-	default:
-		sub.evictReason.CompareAndSwap(0, uint32(pubsub.EvictSlowSubscriber))
-		return false
+	if sub.stopping.Load() {
+		return listennotify.EvictBrokerClosed
 	}
+	reason, wake := sub.queue.enqueue(n, time.Now())
+	if reason != 0 {
+		if reason.IsSlowSubscriber() {
+			sub.evictReason.CompareAndSwap(0, uint32(reason))
+			sub.session.pubsubEvicted.CompareAndSwap(0, uint32(reason))
+		}
+		return reason
+	}
+	if wake {
+		select {
+		case sub.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	return 0
 }
 
 // Evict is called by the broker outside broker locks when this subscriber must
-// disconnect (slow-subscriber overflow, broker backend disconnect, or shutdown).
-func (sub *sessionSubscriber) Evict(reason pubsub.EvictReason) {
+// disconnect (queue overflow, global budget, lag exceeded, broker disconnect,
+// or shutdown).
+func (sub *sessionSubscriber) Evict(reason listennotify.EvictReason) {
 	sub.evictOnce.Do(func() {
 		sub.evictReason.Store(uint32(reason))
 		sub.session.pubsubEvicted.Store(uint32(reason))
+		sub.queue.closeAndRelease()
 		close(sub.evictCh)
-		if reason == pubsub.EvictSlowSubscriber {
-			sub.slowEvictionRecorded.Store(true)
-			// Slow/stalled client: mark disconnected and close immediately so
-			// writeLoop and Session.Run's Receive() unblock without waiting.
+		if reason == listennotify.EvictWriteFailed {
+			sub.session.pubsubFatalSent.Store(true)
 			sub.session.clientDisconnected.Store(true)
 			sub.session.forceCloseClientConn()
+		} else if sub.inWrite.Load() && sub.session.clientNetConn != nil {
+			// Bound any already-blocked Write on a dead/stalled peer so
+			// writeLoop finishes cleanly or times out promptly.
+			_ = sub.session.clientNetConn.SetWriteDeadline(time.Now().Add(pubsubEvictionWriteTimeout))
 		}
 	})
+}
+
+func (sub *sessionSubscriber) setPaused(paused bool) {
+	prev := sub.paused.Swap(paused)
+	if prev && !paused {
+		select {
+		case sub.resumeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (sub *sessionSubscriber) stop() {
@@ -112,16 +280,96 @@ func (sub *sessionSubscriber) stop() {
 	sub.stopOnce.Do(func() { close(sub.stopCh) })
 }
 
+func (sub *sessionSubscriber) releaseAndRecordHighWater() {
+	highWater := sub.queue.closeAndRelease()
+	sub.highWaterOnce.Do(func() {
+		sub.broker.RecordSubscriberHighWater(highWater)
+	})
+}
+
+func shouldSendFatalForEviction(reason listennotify.EvictReason) bool {
+	switch reason {
+	case listennotify.EvictQueueOverflow,
+		listennotify.EvictGlobalBudget,
+		listennotify.EvictSlowLag,
+		listennotify.EvictBrokerDisconnect,
+		listennotify.EvictBrokerClosed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (sub *sessionSubscriber) maybeHandleEvictionOnStop() {
-	reason := pubsub.EvictReason(sub.evictReason.Load())
-	if reason == pubsub.EvictBrokerDisconnect || reason == pubsub.EvictBrokerClosed {
+	reason := listennotify.EvictReason(sub.evictReason.Load())
+	if shouldSendFatalForEviction(reason) {
 		sub.handleEviction()
 	}
 }
 
+func (sub *sessionSubscriber) evictSlowLagFromWriteLoop() {
+	if sub.evictReason.CompareAndSwap(0, uint32(listennotify.EvictSlowLag)) {
+		sub.session.pubsubEvicted.CompareAndSwap(0, uint32(listennotify.EvictSlowLag))
+		sub.queue.closeAndRelease()
+		sub.broker.RecordSlowSubscriberEviction(sub, listennotify.EvictSlowLag)
+		sub.handleEviction()
+		sub.broker.UnsubscribeAll(sub)
+		return
+	}
+	sub.handleEviction()
+}
+
+// waitWhilePaused sleeps until the subscriber is unpaused, stopped, evicted,
+// or the oldest buffered notification exceeds SubscriberMaxLag. Returns true
+// when writeLoop should exit.
+func (sub *sessionSubscriber) waitWhilePaused() bool {
+	for sub.paused.Load() {
+		oldestAt, hasItems := sub.queue.oldestEnqueuedAt()
+		if hasItems && sub.queue.maxLag > 0 {
+			remaining := sub.queue.maxLag - time.Since(oldestAt)
+			if remaining <= 0 {
+				sub.evictSlowLagFromWriteLoop()
+				return true
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-sub.stopCh:
+				timer.Stop()
+				sub.maybeHandleEvictionOnStop()
+				return true
+			case <-sub.evictCh:
+				timer.Stop()
+				sub.handleEviction()
+				return true
+			case <-sub.resumeCh:
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
+			continue
+		}
+		select {
+		case <-sub.stopCh:
+			sub.maybeHandleEvictionOnStop()
+			return true
+		case <-sub.evictCh:
+			sub.handleEviction()
+			return true
+		case <-sub.resumeCh:
+			return false
+		case <-sub.wakeCh:
+		}
+	}
+	return false
+}
+
 func (sub *sessionSubscriber) writeLoop() {
-	defer close(sub.doneCh)
+	defer func() {
+		sub.releaseAndRecordHighWater()
+		close(sub.doneCh)
+	}()
 	var buf []byte
+	var batch []queuedNotification
 	for {
 		select {
 		case <-sub.stopCh:
@@ -130,7 +378,26 @@ func (sub *sessionSubscriber) writeLoop() {
 		case <-sub.evictCh:
 			sub.handleEviction()
 			return
-		case n := <-sub.queue:
+		default:
+		}
+
+		if sub.paused.Load() {
+			if sub.waitWhilePaused() {
+				return
+			}
+			continue
+		}
+
+		var lagExceeded bool
+		batch, lagExceeded = sub.queue.dequeueBatch(batch, pubsubMaxBatchCount, pubsubMaxBatchBytes, time.Now())
+		if lagExceeded {
+			sub.evictSlowLagFromWriteLoop()
+			return
+		}
+		if len(batch) == 0 {
+			if sub.paused.Load() {
+				continue
+			}
 			select {
 			case <-sub.stopCh:
 				sub.maybeHandleEvictionOnStop()
@@ -138,61 +405,90 @@ func (sub *sessionSubscriber) writeLoop() {
 			case <-sub.evictCh:
 				sub.handleEviction()
 				return
-			default:
+			case <-sub.wakeCh:
+			case <-sub.resumeCh:
 			}
-			if err := sub.flushNotifications(n, &buf); err != nil {
-				if sub.stopping.Load() {
-					sub.maybeHandleEvictionOnStop()
-					return
-				}
-				// Client write failed or timed out: treat as slow/dead subscriber.
-				sub.evictReason.CompareAndSwap(0, uint32(pubsub.EvictSlowSubscriber))
-				sub.session.pubsubEvicted.CompareAndSwap(0, uint32(pubsub.EvictSlowSubscriber))
-				sub.session.clientDisconnected.Store(true)
-				sub.session.forceCloseClientConn()
-				if sub.slowEvictionRecorded.CompareAndSwap(false, true) {
-					sub.broker.RecordSlowSubscriberEviction(sub)
-				}
-				sub.broker.UnsubscribeAll(sub)
+			continue
+		}
+
+		if err := sub.flushNotifications(batch, &buf); err != nil {
+			if errors.Is(err, errSubscriberEvicted) {
+				sub.handleEviction()
 				return
 			}
+			if sub.stopping.Load() {
+				sub.maybeHandleEvictionOnStop()
+				return
+			}
+			// Client write failed or timed out mid-frame: suppress FATAL on a
+			// potentially torn wire and close silently.
+			sub.session.pubsubFatalSent.Store(true)
+			sub.session.clientDisconnected.Store(true)
+			sub.session.forceCloseClientConn()
+			if sub.evictReason.CompareAndSwap(0, uint32(listennotify.EvictWriteFailed)) {
+				sub.session.pubsubEvicted.CompareAndSwap(0, uint32(listennotify.EvictWriteFailed))
+				sub.broker.RecordSlowSubscriberEviction(sub, listennotify.EvictWriteFailed)
+			}
+			sub.broker.UnsubscribeAll(sub)
+			return
 		}
 	}
 }
 
-func (sub *sessionSubscriber) flushNotifications(first pubsub.Notification, buf *[]byte) error {
+func (sub *sessionSubscriber) flushNotifications(batch []queuedNotification, buf *[]byte) error {
 	s := sub.session
 	if s.clientNetConn == nil {
-		msg := &pgproto3.NotificationResponse{PID: first.PID, Channel: first.Channel, Payload: first.Payload}
+		var sent bool
 		s.clientWriteMu.Lock()
-		s.clientConn.Send(msg)
-		err := s.clientConn.Flush()
+		if sub.evictReason.Load() != 0 {
+			s.clientWriteMu.Unlock()
+			return errSubscriberEvicted
+		}
+		for _, item := range batch {
+			n := item.notification
+			if !sub.broker.IsSubscribed(sub, n.Channel) {
+				continue
+			}
+			s.clientConn.Send(&pgproto3.NotificationResponse{PID: n.PID, Channel: n.Channel, Payload: n.Payload})
+			sent = true
+		}
+		var err error
+		if sent {
+			err = s.clientConn.Flush()
+		}
 		s.clientWriteMu.Unlock()
 		return err
 	}
 
 	b := (*buf)[:0]
 	var err error
-	b, err = (&pgproto3.NotificationResponse{PID: first.PID, Channel: first.Channel, Payload: first.Payload}).Encode(b)
-	if err != nil {
-		return err
-	}
-	// Coalesce any immediately queued notifications into one write.
-batch:
-	for range pubsubMaxBatchSize - 1 {
-		select {
-		case next := <-sub.queue:
-			b, err = (&pgproto3.NotificationResponse{PID: next.PID, Channel: next.Channel, Payload: next.Payload}).Encode(b)
-			if err != nil {
-				return err
-			}
-		default:
-			break batch
+	for _, item := range batch {
+		n := item.notification
+		if !sub.broker.IsSubscribed(sub, n.Channel) {
+			continue
+		}
+		b, err = (&pgproto3.NotificationResponse{PID: n.PID, Channel: n.Channel, Payload: n.Payload}).Encode(b)
+		if err != nil {
+			return err
 		}
 	}
+	if len(b) == 0 {
+		return nil
+	}
+
 	s.clientWriteMu.Lock()
+	sub.inWrite.Store(true)
+	if sub.evictReason.Load() != 0 {
+		sub.inWrite.Store(false)
+		s.clientWriteMu.Unlock()
+		return errSubscriberEvicted
+	}
 	_ = s.clientNetConn.SetWriteDeadline(time.Now().Add(pubsubWriteTimeout))
+	if sub.evictReason.Load() != 0 {
+		_ = s.clientNetConn.SetWriteDeadline(time.Now().Add(pubsubEvictionWriteTimeout))
+	}
 	_, writeErr := s.clientNetConn.Write(b)
+	sub.inWrite.Store(false)
 	if writeErr == nil {
 		_ = s.clientNetConn.SetWriteDeadline(time.Time{})
 	}
@@ -206,21 +502,29 @@ batch:
 	return writeErr
 }
 
-func pubSubEvictionErrorResponse(reason pubsub.EvictReason) *pgproto3.ErrorResponse {
-	errResp := &pgproto3.ErrorResponse{
+func pubSubEvictionErrorResponse(reason listennotify.EvictReason) *pgproto3.ErrorResponse {
+	msg := "terminating connection due to listen/notify broker disconnect"
+	switch reason {
+	case listennotify.EvictQueueOverflow:
+		msg = "listen/notify queue overflow; reconnect and resync"
+	case listennotify.EvictGlobalBudget:
+		msg = "listen/notify global queue budget exceeded; reconnect and resync"
+	case listennotify.EvictSlowLag:
+		msg = "listen/notify subscriber lag exceeded; reconnect and resync"
+	case listennotify.EvictBrokerClosed:
+		msg = drainMessage
+	}
+	return &pgproto3.ErrorResponse{
 		Severity: "FATAL",
 		Code:     pgerrcode.AdminShutdown,
-		Message:  "terminating connection due to listen/notify broker disconnect",
+		Message:  msg,
 	}
-	if reason == pubsub.EvictBrokerClosed {
-		errResp.Message = drainMessage
-	}
-	return errResp
 }
 
 func (sub *sessionSubscriber) handleEviction() {
-	reason := pubsub.EvictReason(sub.evictReason.Load())
-	if reason == pubsub.EvictSlowSubscriber {
+	reason := listennotify.EvictReason(sub.evictReason.Load())
+	if !shouldSendFatalForEviction(reason) {
+		sub.session.forceCloseClientConn()
 		return
 	}
 	sub.session.writeFatalAndCloseForPubSub(pubSubEvictionErrorResponse(reason))
@@ -230,8 +534,8 @@ func (s *Session) finishPubSubEviction() error {
 	// Ensure writeLoop delivers any pending FATAL 57P01 and closes the client
 	// connection before handleOneMessage tears down the session.
 	s.stopPubSubSubscriber()
-	reason := pubsub.EvictReason(s.pubsubEvicted.Load())
-	if reason == pubsub.EvictBrokerDisconnect || reason == pubsub.EvictBrokerClosed {
+	reason := listennotify.EvictReason(s.pubsubEvicted.Load())
+	if shouldSendFatalForEviction(reason) {
 		s.writeFatalAndCloseForPubSub(pubSubEvictionErrorResponse(reason))
 	} else {
 		s.forceCloseClientConn()
@@ -265,14 +569,25 @@ func (s *Session) forceCloseClientConn() {
 	}
 }
 
-func (s *Session) pubsubBroker() *pubsub.Broker {
-	if pb, ok := s.backend.(PubSubBackend); ok {
-		return pb.PubSubBroker()
+func (s *Session) setPubSubPaused(paused bool) {
+	if s.pubsubSub != nil {
+		s.pubsubSub.setPaused(paused)
 	}
-	return nil
 }
 
-func (s *Session) ensurePubSubSubscriber(broker *pubsub.Broker) *sessionSubscriber {
+func (s *Session) listenNotifyState() (*listennotify.Broker, bool) {
+	if lnb, ok := s.backend.(ListenNotifyBackend); ok {
+		return lnb.ListenNotifyBroker(), lnb.ListenNotifyEnabled()
+	}
+	return nil, false
+}
+
+func (s *Session) pubsubBroker() *listennotify.Broker {
+	broker, _ := s.listenNotifyState()
+	return broker
+}
+
+func (s *Session) ensurePubSubSubscriber(broker *listennotify.Broker) *sessionSubscriber {
 	if s.pubsubSub == nil {
 		s.pubsubSub = newSessionSubscriber(s, broker)
 		s.pubsubActive.Store(true)
@@ -329,9 +644,112 @@ func (s *Session) clearPubSubPortals() {
 	clear(s.pubsubPortals)
 }
 
+func unsupportedListenNotifyErrorResponse() *pgproto3.ErrorResponse {
+	return &pgproto3.ErrorResponse{
+		Severity: "ERROR",
+		Code:     pgerrcode.FeatureNotSupported,
+		Message:  "LISTEN/UNLISTEN is enabled but not supported by this backend pool",
+	}
+}
+
+func (s *Session) recordUnsupportedListenNotifyRejected() {
+	s.metrics.Count(
+		listennotify.MetricRejected,
+		1,
+		newMetricTags(appendTags(s.obsVals.metricTags, "reason:unsupported_backend")),
+	)
+}
+
+func (s *Session) handleUnsupportedListenNotifyMessage(msg pgproto3.FrontendMessage) (bool, error) {
+	switch m := msg.(type) {
+	case *pgproto3.Query:
+		if _, ok := sessionsql.ParsePubSub(m.String); !ok {
+			return false, nil
+		}
+		return true, s.rejectUnsupportedListenNotifySimple(m)
+	case *pgproto3.Parse:
+		if _, ok := sessionsql.ParseSinglePubSub(m.Query); !ok {
+			return false, nil
+		}
+		return true, s.rejectUnsupportedListenNotifyExtended(m)
+	case *pgproto3.Execute:
+		if _, ok := s.pubsubPortals[m.Portal]; !ok {
+			return false, nil
+		}
+		return true, s.rejectUnsupportedListenNotifyExtended(m)
+	}
+	return false, nil
+}
+
+func (s *Session) rejectUnsupportedListenNotifySimple(q *pgproto3.Query) error {
+	s.pubsubExtendedActive = false
+	if s.link.held() {
+		if s.link.TxStatus() == query.InErroredTransaction {
+			s.clearPubSubPortals()
+			return s.forwardNormalClientMessage(q)
+		}
+		discarded, err := s.flushPendingPgBeforePubSub()
+		if err != nil {
+			return err
+		}
+		if discarded {
+			return nil
+		}
+		if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
+			s.clearPubSubPortals()
+			return s.forwardNormalClientMessage(q)
+		}
+	}
+	s.observePubSubFrontendMessage(q)
+	s.recordQueryObserved()
+	s.invalidateUnnamedStmt()
+	s.clearPubSubPortals()
+	s.recordUnsupportedListenNotifyRejected()
+
+	txStatus := query.Idle
+	if s.link.held() {
+		if abortErr := s.abortBackendTxOnLocalPubSubError(); abortErr != nil {
+			return abortErr
+		}
+		txStatus = s.link.TxStatus()
+		if s.link.Idle() {
+			s.invalidatePendingStmts(false)
+			s.releaseCurrentLink(false)
+		}
+	}
+	errResp := unsupportedListenNotifyErrorResponse()
+	s.obsVals.traceState.FinishRootTrace(errors.New(errResp.Message))
+	return s.sendLocalPubSubReply(
+		errResp,
+		&pgproto3.ReadyForQuery{TxStatus: txStatusByte(txStatus)},
+	)
+}
+
+func (s *Session) rejectUnsupportedListenNotifyExtended(msg pgproto3.FrontendMessage) error {
+	if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
+		return s.forwardNormalClientMessage(msg)
+	}
+	discarded, err := s.flushPendingPgBeforePubSub()
+	if err != nil {
+		return err
+	}
+	if discarded {
+		return nil
+	}
+	if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
+		return s.forwardNormalClientMessage(msg)
+	}
+	s.observePubSubFrontendMessage(msg)
+	if _, isParse := msg.(*pgproto3.Parse); isParse {
+		s.recordQueryObserved()
+	}
+	s.recordUnsupportedListenNotifyRejected()
+	return s.finishLocalExtendedError(unsupportedListenNotifyErrorResponse())
+}
+
 // handlePubSubMessage intercepts LISTEN / UNLISTEN / UNLISTEN * statements
-// (both simple and extended query protocol) when the session's backend provides
-// a pubsub.Broker. It returns (true, err) if msg was completely handled locally.
+// (both simple and extended query protocol) when the session's backend enables
+// LISTEN/UNLISTEN support. It returns (true, err) if msg was completely handled locally.
 func (s *Session) handlePubSubMessage(msg pgproto3.FrontendMessage) (bool, error) {
 	if s.discardUntilSync {
 		if _, isSync := msg.(*pgproto3.Sync); isSync && !s.link.held() {
@@ -340,8 +758,11 @@ func (s *Session) handlePubSubMessage(msg pgproto3.FrontendMessage) (bool, error
 		}
 		return false, nil
 	}
-	broker := s.pubsubBroker()
+	broker, enabled := s.listenNotifyState()
 	if broker == nil {
+		if enabled {
+			return s.handleUnsupportedListenNotifyMessage(msg)
+		}
 		return false, nil
 	}
 
@@ -644,7 +1065,7 @@ func (s *Session) finishLocalExtendedError(errResp *pgproto3.ErrorResponse) erro
 // forwards it to the client and aborts the simple pubsub query. Otherwise, if
 // the backend is idle after Sync, any staged pubsub ops from the completed
 // implicit transaction are applied and the link is released cleanly.
-func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *pubsub.Broker) (*pgproto3.ErrorResponse, error) {
+func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *listennotify.Broker) (*pgproto3.ErrorResponse, error) {
 	s.link.Send(&pgproto3.Sync{}, query.SyncReply)
 	if err := s.link.Flush(); err != nil {
 		return nil, fmt.Errorf("error syncing backend link before simple pubsub query: %w", err)
@@ -710,7 +1131,7 @@ func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *pubsub.Broker) (*pg
 	}
 }
 
-func (s *Session) handlePubSubSimpleQuery(broker *pubsub.Broker, q *pgproto3.Query, ops []sessionsql.PubSubOp) error {
+func (s *Session) handlePubSubSimpleQuery(broker *listennotify.Broker, q *pgproto3.Query, ops []sessionsql.PubSubOp) error {
 	s.pubsubExtendedActive = false
 	if s.link.held() {
 		if s.link.TxStatus() == query.InErroredTransaction {
@@ -1015,7 +1436,7 @@ func (s *Session) handlePubSubBind(m *pgproto3.Bind, op sessionsql.PubSubOp) err
 	return s.sendLocalPubSubReply(&pgproto3.BindComplete{})
 }
 
-func (s *Session) handlePubSubExecute(broker *pubsub.Broker, m *pgproto3.Execute, op sessionsql.PubSubOp) error {
+func (s *Session) handlePubSubExecute(broker *listennotify.Broker, m *pgproto3.Execute, op sessionsql.PubSubOp) error {
 	discarded, err := s.flushPendingPgBeforePubSub()
 	if err != nil {
 		return err
@@ -1084,7 +1505,7 @@ func (s *Session) stagePubSubOps(ops []sessionsql.PubSubOp) {
 // context (bounded by the broker's command timeout) so cancelling one session
 // context during drain can never tear down the shared broker connection for
 // other clients.
-func (s *Session) applyPubSubOps(broker *pubsub.Broker, ops []sessionsql.PubSubOp) error {
+func (s *Session) applyPubSubOps(broker *listennotify.Broker, ops []sessionsql.PubSubOp) error {
 	if len(ops) == 0 {
 		return nil
 	}
@@ -1131,7 +1552,7 @@ func pubSubErrorResponse(err error) *pgproto3.ErrorResponse {
 		}
 	}
 	code := pgerrcode.ConnectionFailure
-	if errors.Is(err, pubsub.ErrMaxChannelsExceeded) || errors.Is(err, pubsub.ErrMaxSubscriptionsExceeded) {
+	if errors.Is(err, listennotify.ErrMaxChannelsExceeded) || errors.Is(err, listennotify.ErrMaxSubscriptionsExceeded) {
 		code = pgerrcode.ProgramLimitExceeded
 	}
 	return &pgproto3.ErrorResponse{

@@ -23,11 +23,14 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
 
+	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/link"
-	"github.com/DataDog/pg-proxy/pkg/pubsub"
+	"github.com/DataDog/pg-proxy/pkg/listennotify"
+	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/sessionsql"
 )
 
-// fakeBrokerConn is a deterministic in-memory pubsub.Conn for session unit tests.
+// fakeBrokerConn is a deterministic in-memory listennotify.Conn for session unit tests.
 type fakeBrokerConn struct {
 	mu        sync.Mutex
 	queries   []string
@@ -100,7 +103,8 @@ func (c *fakeBrokerConn) Queries() []string {
 }
 
 type pubsubTestBackend struct {
-	broker      *pubsub.Broker
+	broker      *listennotify.Broker
+	enabled     bool
 	acquires    atomic.Int32
 	acquireFn   func(context.Context, LinkRequest) (link.Link, error)
 	loadShedder LoadShedder
@@ -125,7 +129,8 @@ func (b *pubsubTestBackend) LoadShedder() LoadShedder {
 	return &passthroughLoadShedder{}
 }
 
-func (b *pubsubTestBackend) PubSubBroker() *pubsub.Broker { return b.broker }
+func (b *pubsubTestBackend) ListenNotifyBroker() *listennotify.Broker { return b.broker }
+func (b *pubsubTestBackend) ListenNotifyEnabled() bool                { return b.enabled || b.broker != nil }
 
 // startSessionPair wires a real net.Pipe TCP-like pair between a pgproto3.Frontend
 // test client and a running Session goroutine.
@@ -224,8 +229,8 @@ func cloneBackendMsg(t *testing.T, msg pgproto3.BackendMessage) pgproto3.Backend
 
 func TestSessionIdleListenUnlistenSimpleAndExtended(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -290,9 +295,9 @@ func TestSessionIdleListenUnlistenSimpleAndExtended(t *testing.T) {
 // many DataRows never interleave partial wire frames and pass -race cleanly.
 func TestSessionConcurrentNotificationsDuringQueryStream(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		SubscriberQueueSize: 256,
-		Dial:                func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		SubscriberQueueMaxBytes: 1 << 20,
+		Dial:                    func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -374,8 +379,8 @@ func TestSessionConcurrentNotificationsDuringQueryStream(t *testing.T) {
 func TestSessionTransactionalListenCommitAndRollback(t *testing.T) {
 	var mu sync.Mutex
 	var conns []*fakeBrokerConn
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) {
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) {
 			fc := newFakeBrokerConn()
 			mu.Lock()
 			conns = append(conns, fc)
@@ -521,8 +526,8 @@ func TestSessionTransactionalListenCommitAndRollback(t *testing.T) {
 
 func TestSessionDrainIdleListenerSendsFatalAndUnsubscribes(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -557,8 +562,8 @@ func TestSessionDrainIdleListenerSendsFatalAndUnsubscribes(t *testing.T) {
 
 func TestSessionBrokerDisconnectEvictsSubscribedSession(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -585,9 +590,9 @@ func TestSessionBrokerDisconnectEvictsSubscribedSession(t *testing.T) {
 
 func TestSessionSlowSubscriberEvictedWithoutBlockingHealthy(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		SubscriberQueueSize: 4,
-		Dial:                func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		SubscriberQueueMaxBytes: 256,
+		Dial:                    func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -649,14 +654,14 @@ func TestSessionSlowSubscriberEvictedWithoutBlockingHealthy(t *testing.T) {
 
 func TestSessionRemapBackendDisconnectsListeningSession(t *testing.T) {
 	fc1 := newFakeBrokerConn()
-	oldBroker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc1, nil },
+	oldBroker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc1, nil },
 	})
 	defer oldBroker.Close()
 
 	fc2 := newFakeBrokerConn()
-	newBroker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc2, nil },
+	newBroker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc2, nil },
 	})
 	defer newBroker.Close()
 
@@ -688,10 +693,10 @@ func TestSessionRemapBackendDisconnectsListeningSession(t *testing.T) {
 
 func TestSessionPubSubGuardrailsReturnErrorWithoutClosingSession(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		MaxChannels:                1,
 		MaxSubscriptionsPerSession: 1,
-		Dial:                       func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:                       func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -724,8 +729,8 @@ func TestSessionPubSubGuardrailsReturnErrorWithoutClosingSession(t *testing.T) {
 // non-pubsub extended queries, including when AutoPreparedStmtsEnabled is set.
 func TestSessionExtendedPortalAndAutoCacheNotHijackedAfterListen(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -845,8 +850,8 @@ func TestSessionEvictionDuringSecondListenClosesWithFatal(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			fc := newFakeBrokerConn()
-			broker := pubsub.NewBroker(pubsub.Config{
-				Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+			broker := listennotify.NewBroker(listennotify.Config{
+				Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 			})
 			defer broker.Close()
 
@@ -889,8 +894,8 @@ func TestSessionEvictionDuringSecondListenClosesWithFatal(t *testing.T) {
 
 func TestSessionExtendedFlushCommitAndLocalErrorPendingPubSub(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1058,8 +1063,8 @@ func TestSessionExtendedFlushCommitAndLocalErrorPendingPubSub(t *testing.T) {
 
 func TestSessionLocalExtendedPipelineSingleLoadShedderRunAndRootTraceFinished(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1089,8 +1094,8 @@ func TestSessionLocalExtendedPipelineSingleLoadShedderRunAndRootTraceFinished(t 
 
 func TestSessionPubSubCommitAppliedImmediatelyAcrossMultiTxAndExtendedPipeline(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1238,8 +1243,8 @@ func TestSessionPubSubCommitAppliedImmediatelyAcrossMultiTxAndExtendedPipeline(t
 
 func TestSessionLocalExtendedPubSubErrorAbortsUnsyncedTxAndSyncErrorForwarded(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
-		Dial: func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1381,9 +1386,9 @@ func TestSessionLocalExtendedPubSubErrorAbortsUnsyncedTxAndSyncErrorForwarded(t 
 
 func TestSessionSimpleQueryAndPingClearUnsyncedPubSubExtended(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1444,9 +1449,9 @@ func TestSessionSimpleQueryAndPingClearUnsyncedPubSubExtended(t *testing.T) {
 func TestSessionUnsyncedLocalExtendedDrainAndRemap(t *testing.T) {
 	t.Run("drain", func(t *testing.T) {
 		fc := newFakeBrokerConn()
-		broker := pubsub.NewBroker(pubsub.Config{
+		broker := listennotify.NewBroker(listennotify.Config{
 			HeartbeatInterval: -1,
-			Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+			Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 		})
 		defer broker.Close()
 
@@ -1478,12 +1483,12 @@ func TestSessionUnsyncedLocalExtendedDrainAndRemap(t *testing.T) {
 
 	t.Run("remap", func(t *testing.T) {
 		fc1 := newFakeBrokerConn()
-		oldBroker := pubsub.NewBroker(pubsub.Config{
+		oldBroker := listennotify.NewBroker(listennotify.Config{
 			HeartbeatInterval: -1,
-			Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc1, nil },
+			Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc1, nil },
 		})
 		defer oldBroker.Close()
-		newBroker := pubsub.NewBroker(pubsub.Config{HeartbeatInterval: -1})
+		newBroker := listennotify.NewBroker(listennotify.Config{HeartbeatInterval: -1})
 		defer newBroker.Close()
 
 		fe, clientConn, s, done := startSessionPair(t, t.Context(), &pubsubTestBackend{broker: oldBroker}, 0)
@@ -1518,9 +1523,9 @@ func TestSessionUnsyncedLocalExtendedDrainAndRemap(t *testing.T) {
 
 func TestSessionIdleExtendedExecuteStagedUntilSyncAndRolledBackOnError(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1600,9 +1605,9 @@ func TestSessionIdleExtendedExecuteStagedUntilSyncAndRolledBackOnError(t *testin
 
 func TestSessionUnsyncedExtendedCommitFollowedByListen(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1760,16 +1765,16 @@ func TestSessionUnsyncedExtendedCommitFollowedByListen(t *testing.T) {
 
 func TestSessionRemapDuringStagedIdleExtendedListenDisconnects(t *testing.T) {
 	fcOld := newFakeBrokerConn()
-	oldBroker := pubsub.NewBroker(pubsub.Config{
+	oldBroker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fcOld, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fcOld, nil },
 	})
 	defer oldBroker.Close()
 
 	fcNew := newFakeBrokerConn()
-	newBroker := pubsub.NewBroker(pubsub.Config{
+	newBroker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fcNew, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fcNew, nil },
 	})
 	defer newBroker.Close()
 
@@ -1804,9 +1809,9 @@ func TestSessionRemapDuringStagedIdleExtendedListenDisconnects(t *testing.T) {
 
 func TestSessionDiscardAllClearsPubSubSubscriptions(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1857,9 +1862,9 @@ func TestSessionDiscardAllClearsPubSubSubscriptions(t *testing.T) {
 
 func TestSessionLocalListenInvalidatesBackendUnnamedStmt(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -1997,17 +2002,17 @@ func TestSessionLocalListenInvalidatesBackendUnnamedStmt(t *testing.T) {
 func TestSessionSimpleListenFailureAbortsUnsyncedImplicitTx(t *testing.T) {
 	tests := []struct {
 		name     string
-		setup    func(t *testing.T) (*pubsub.Broker, string)
+		setup    func(t *testing.T) (*listennotify.Broker, string)
 		wantCode string
 	}{
 		{
 			name: "max_subscriptions_exceeded",
-			setup: func(t *testing.T) (*pubsub.Broker, string) {
+			setup: func(t *testing.T) (*listennotify.Broker, string) {
 				fc := newFakeBrokerConn()
-				b := pubsub.NewBroker(pubsub.Config{
+				b := listennotify.NewBroker(listennotify.Config{
 					MaxSubscriptionsPerSession: 1,
 					HeartbeatInterval:          -1,
-					Dial:                       func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+					Dial:                       func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 				})
 				t.Cleanup(b.Close)
 				return b, "ch2"
@@ -2016,10 +2021,10 @@ func TestSessionSimpleListenFailureAbortsUnsyncedImplicitTx(t *testing.T) {
 		},
 		{
 			name: "broker_dial_error",
-			setup: func(t *testing.T) (*pubsub.Broker, string) {
-				b := pubsub.NewBroker(pubsub.Config{
+			setup: func(t *testing.T) (*listennotify.Broker, string) {
+				b := listennotify.NewBroker(listennotify.Config{
 					HeartbeatInterval: -1,
-					Dial:              func(ctx context.Context) (pubsub.Conn, error) { return nil, errors.New("dial failed") },
+					Dial:              func(ctx context.Context) (listennotify.Conn, error) { return nil, errors.New("dial failed") },
 				})
 				t.Cleanup(b.Close)
 				return b, "ch1"
@@ -2110,9 +2115,9 @@ func TestSessionSimpleListenFailureAbortsUnsyncedImplicitTx(t *testing.T) {
 
 func TestSessionBindListenRejectsBackendNamedPortalCollision(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -2188,9 +2193,9 @@ func TestSessionBindListenRejectsBackendNamedPortalCollision(t *testing.T) {
 
 func TestSessionBindListenAfterSQLCloseCursor(t *testing.T) {
 	fc := newFakeBrokerConn()
-	broker := pubsub.NewBroker(pubsub.Config{
+	broker := listennotify.NewBroker(listennotify.Config{
 		HeartbeatInterval: -1,
-		Dial:              func(ctx context.Context) (pubsub.Conn, error) { return fc, nil },
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
 	})
 	defer broker.Close()
 
@@ -2276,4 +2281,556 @@ func TestSessionBindListenAfterSQLCloseCursor(t *testing.T) {
 	require.Equal(t, "COMMIT", string(r[0].(*pgproto3.CommandComplete).CommandTag))
 	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
 	require.Equal(t, []string{`LISTEN "ch"`}, fc.Queries())
+}
+
+func TestSessionNotificationDeferredDuringTxAndUnlistenFiltered(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := listennotify.NewBroker(listennotify.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	be := &pubsubTestBackend{
+		broker: broker,
+		acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+			proxyPg, fakePg := net.Pipe()
+			go func() {
+				defer fakePg.Close()
+				pgBe := pgproto3.NewBackend(fakePg, fakePg)
+				txStatus := byte('I')
+				for {
+					msg, err := pgBe.Receive()
+					if err != nil {
+						return
+					}
+					q, ok := msg.(*pgproto3.Query)
+					if !ok {
+						continue
+					}
+					switch strings.ToUpper(strings.TrimSpace(q.String)) {
+					case "BEGIN":
+						txStatus = 'T'
+						pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+					case "SELECT 1":
+						pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+					case "COMMIT":
+						txStatus = 'I'
+						pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+					}
+					pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+					_ = pgBe.Flush()
+					if txStatus == 'I' {
+						return
+					}
+				}
+			}()
+			t.Cleanup(func() { _ = proxyPg.Close() })
+			return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+		},
+	}
+
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+	fe.Send(&pgproto3.Query{String: "LISTEN ch_keep; LISTEN ch_drop;"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Open a transaction: held link pauses async notification delivery.
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// Fan out notifications while inside BEGIN.
+	fc.push(&pgproto3.NotificationResponse{PID: 1, Channel: "ch_keep", Payload: "n1"}, nil)
+	fc.push(&pgproto3.NotificationResponse{PID: 2, Channel: "ch_drop", Payload: "dropped"}, nil)
+	fc.push(&pgproto3.NotificationResponse{PID: 3, Channel: "ch_keep", Payload: "n2"}, nil)
+	require.Eventually(t, func() bool { return broker.QueueBytes() > 0 }, time.Second, 5*time.Millisecond)
+
+	// SELECT 1 inside the transaction must not receive any interleaved notifications.
+	fe.Send(&pgproto3.Query{String: "SELECT 1"})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	require.Equal(t, "SELECT 1", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('T'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	// UNLISTEN ch_drop inside the transaction, then COMMIT.
+	fe.Send(&pgproto3.Query{String: "UNLISTEN ch_drop"})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	require.Equal(t, "UNLISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+
+	fe.Send(&pgproto3.Query{String: "COMMIT"})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	require.Equal(t, "COMMIT", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	// After COMMIT, only ch_keep notifications arrive in FIFO order; ch_drop is skipped.
+	require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for _, wantPayload := range []string{"n1", "n2"} {
+		msg, err := fe.Receive()
+		require.NoError(t, err)
+		notif, ok := msg.(*pgproto3.NotificationResponse)
+		require.True(t, ok, "expected NotificationResponse, got %#v", msg)
+		require.Equal(t, "ch_keep", notif.Channel)
+		require.Equal(t, wantPayload, notif.Payload)
+	}
+	require.Zero(t, broker.QueueBytes())
+}
+
+func TestSessionSlowEvictionSendsFatalForOverflowLagAndGlobalBudget(t *testing.T) {
+	newTxBackend := func(broker *listennotify.Broker) *pubsubTestBackend {
+		return &pubsubTestBackend{
+			broker: broker,
+			acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+				proxyPg, fakePg := net.Pipe()
+				go func() {
+					defer fakePg.Close()
+					pgBe := pgproto3.NewBackend(fakePg, fakePg)
+					for {
+						msg, err := pgBe.Receive()
+						if err != nil {
+							return
+						}
+						if q, ok := msg.(*pgproto3.Query); ok && strings.EqualFold(strings.TrimSpace(q.String), "BEGIN") {
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+							pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: 'T'})
+							_ = pgBe.Flush()
+						}
+					}
+				}()
+				t.Cleanup(func() { _ = proxyPg.Close() })
+				return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+			},
+		}
+	}
+
+	t.Run("overflow", func(t *testing.T) {
+		fc := newFakeBrokerConn()
+		budget := listennotify.NewQueueBudget(1 << 20)
+		broker := listennotify.NewBroker(listennotify.Config{
+			SubscriberQueueMaxBytes: 128,
+			GlobalQueueBudget:       budget,
+			HeartbeatInterval:       -1,
+			Dial:                    func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+		})
+		defer broker.Close()
+
+		fe, clientConn, _, done := startSessionPair(t, t.Context(), newTxBackend(broker), 0)
+		fe.Send(&pgproto3.Query{String: "LISTEN ovf"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		// Pause delivery via BEGIN so notifications accumulate cleanly without blocking Write.
+		fe.Send(&pgproto3.Query{String: "BEGIN"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		for i := range 4 {
+			fc.push(&pgproto3.NotificationResponse{PID: uint32(i + 1), Channel: "ovf", Payload: strings.Repeat("a", 30)}, nil)
+		}
+
+		require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		msg, err := fe.Receive()
+		require.NoError(t, err)
+		errResp, ok := msg.(*pgproto3.ErrorResponse)
+		require.True(t, ok, "expected FATAL ErrorResponse, got %#v", msg)
+		require.Equal(t, "FATAL", errResp.Severity)
+		require.Equal(t, pgerrcode.AdminShutdown, errResp.Code)
+		require.Equal(t, "listen/notify queue overflow; reconnect and resync", errResp.Message)
+		require.ErrorIs(t, done(), io.EOF)
+		require.Zero(t, budget.Bytes())
+	})
+
+	t.Run("lag", func(t *testing.T) {
+		fc := newFakeBrokerConn()
+		budget := listennotify.NewQueueBudget(1 << 20)
+		broker := listennotify.NewBroker(listennotify.Config{
+			SubscriberMaxLag:  40 * time.Millisecond,
+			GlobalQueueBudget: budget,
+			HeartbeatInterval: -1,
+			Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+		})
+		defer broker.Close()
+
+		fe, clientConn, _, done := startSessionPair(t, t.Context(), newTxBackend(broker), 0)
+		fe.Send(&pgproto3.Query{String: "LISTEN lag_ch"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		fe.Send(&pgproto3.Query{String: "BEGIN"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		fc.push(&pgproto3.NotificationResponse{PID: 1, Channel: "lag_ch", Payload: "old"}, nil)
+
+		require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		msg, err := fe.Receive()
+		require.NoError(t, err)
+		errResp, ok := msg.(*pgproto3.ErrorResponse)
+		require.True(t, ok, "expected FATAL ErrorResponse, got %#v", msg)
+		require.Equal(t, "FATAL", errResp.Severity)
+		require.Equal(t, pgerrcode.AdminShutdown, errResp.Code)
+		require.Equal(t, "listen/notify subscriber lag exceeded; reconnect and resync", errResp.Message)
+		require.ErrorIs(t, done(), io.EOF)
+		require.Zero(t, budget.Bytes())
+	})
+
+	t.Run("global_budget", func(t *testing.T) {
+		fc := newFakeBrokerConn()
+		budget := listennotify.NewQueueBudget(128)
+		broker := listennotify.NewBroker(listennotify.Config{
+			SubscriberQueueMaxBytes: 1 << 20,
+			GlobalQueueBudget:       budget,
+			HeartbeatInterval:       -1,
+			Dial:                    func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+		})
+		defer broker.Close()
+
+		fe, clientConn, _, done := startSessionPair(t, t.Context(), newTxBackend(broker), 0)
+		fe.Send(&pgproto3.Query{String: "LISTEN gb_ch"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		fe.Send(&pgproto3.Query{String: "BEGIN"})
+		require.NoError(t, fe.Flush())
+		_ = readUntilReady(t, fe, clientConn)
+
+		for i := range 4 {
+			fc.push(&pgproto3.NotificationResponse{PID: uint32(i + 1), Channel: "gb_ch", Payload: strings.Repeat("b", 30)}, nil)
+		}
+
+		require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+		msg, err := fe.Receive()
+		require.NoError(t, err)
+		errResp, ok := msg.(*pgproto3.ErrorResponse)
+		require.True(t, ok, "expected FATAL ErrorResponse, got %#v", msg)
+		require.Equal(t, "FATAL", errResp.Severity)
+		require.Equal(t, pgerrcode.AdminShutdown, errResp.Code)
+		require.Equal(t, "listen/notify global queue budget exceeded; reconnect and resync", errResp.Message)
+		require.ErrorIs(t, done(), io.EOF)
+		require.Zero(t, budget.Bytes())
+	})
+}
+
+type metricCountCall struct {
+	name  string
+	value int64
+	tags  []string
+}
+
+type pubsubMetricRecorder struct {
+	pgproxy.NoopMetrics
+	mu     sync.Mutex
+	counts []metricCountCall
+}
+
+func (r *pubsubMetricRecorder) Count(name string, value int64, tags []string, _ float64) error {
+	r.mu.Lock()
+	r.counts = append(r.counts, metricCountCall{name: name, value: value, tags: slices.Clone(tags)})
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *pubsubMetricRecorder) countWithTag(name, tag string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var total int64
+	for _, c := range r.counts {
+		if c.name == name && slices.Contains(c.tags, tag) {
+			total += c.value
+		}
+	}
+	return total
+}
+
+func TestSessionUnsupportedBackendRejectsListenNotify(t *testing.T) {
+	rec := &pubsubMetricRecorder{}
+	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
+
+	be := &pubsubTestBackend{enabled: true, broker: nil}
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+	// 1. Simple LISTEN returns ERROR 0A000 without touching the pool.
+	fe.Send(&pgproto3.Query{String: "LISTEN events"})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	errResp := r[0].(*pgproto3.ErrorResponse)
+	require.Equal(t, "ERROR", errResp.Severity)
+	require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
+	require.Equal(t, "LISTEN/UNLISTEN is enabled but not supported by this backend pool", errResp.Message)
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	// 2. Extended Parse("UNLISTEN *") + Bind + Execute + Sync returns ERROR 0A000.
+	fe.Send(&pgproto3.Parse{Query: "UNLISTEN *"})
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Execute{})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Len(t, r, 2)
+	errResp = r[0].(*pgproto3.ErrorResponse)
+	require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	// 3. Direct Execute on an existing local pubsub portal also returns ERROR 0A000.
+	sc := &scriptedTestClient{recv: []pgproto3.FrontendMessage{&pgproto3.Sync{}}}
+	s := New(Config{Context: t.Context(), Client: sc, Backend: be})
+	s.pubsubPortals = map[string]sessionsql.PubSubOp{"p1": {Kind: sessionsql.PubSubListen, Channel: "ch"}}
+	handled, err := s.handlePubSubMessage(&pgproto3.Execute{Portal: "p1"})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, pgerrcode.FeatureNotSupported, sc.sent[0].(*pgproto3.ErrorResponse).Code)
+
+	require.Zero(t, be.acquires.Load(), "unsupported backend must never forward LISTEN/UNLISTEN to pool")
+	require.Equal(t, int64(3), rec.countWithTag(pgproxy.MetricName(listennotify.MetricRejected), "reason:unsupported_backend"))
+}
+
+type scriptedTestClient struct {
+	recv []pgproto3.FrontendMessage
+	sent []pgproto3.BackendMessage
+}
+
+func (c *scriptedTestClient) Receive() (pgproto3.FrontendMessage, error) {
+	if len(c.recv) == 0 {
+		return nil, io.EOF
+	}
+	msg := c.recv[0]
+	c.recv = c.recv[1:]
+	return msg, nil
+}
+
+func (c *scriptedTestClient) Send(msg pgproto3.BackendMessage) { c.sent = append(c.sent, msg) }
+func (c *scriptedTestClient) Flush() error                     { return nil }
+
+func TestSessionSQLCloseCursorSelectiveAndAll(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := listennotify.NewBroker(listennotify.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	be := &pubsubTestBackend{
+		broker: broker,
+		acquireFn: func(ctx context.Context, req LinkRequest) (link.Link, error) {
+			proxyPg, fakePg := net.Pipe()
+			go func() {
+				defer fakePg.Close()
+				pgBe := pgproto3.NewBackend(fakePg, fakePg)
+				txStatus := byte('I')
+				for {
+					msg, err := pgBe.Receive()
+					if err != nil {
+						return
+					}
+					switch m := msg.(type) {
+					case *pgproto3.Query:
+						switch strings.TrimSpace(m.String) {
+						case "BEGIN":
+							txStatus = 'T'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("BEGIN")})
+						case "CLOSE p1":
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("CLOSE CURSOR")})
+						case "CLOSE ALL":
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("CLOSE CURSOR ALL")})
+						case ";SELECT":
+							txStatus = 'E'
+							pgBe.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.SyntaxError, Message: "syntax error"})
+						case "ROLLBACK":
+							txStatus = 'I'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("ROLLBACK")})
+						case "COMMIT":
+							txStatus = 'I'
+							pgBe.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+						}
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+						if txStatus == 'I' {
+							return
+						}
+					case *pgproto3.Parse:
+						pgBe.Send(&pgproto3.ParseComplete{})
+					case *pgproto3.Bind:
+						pgBe.Send(&pgproto3.BindComplete{})
+					case *pgproto3.Sync:
+						pgBe.Send(&pgproto3.ReadyForQuery{TxStatus: txStatus})
+						_ = pgBe.Flush()
+					}
+				}
+			}()
+			t.Cleanup(func() { _ = proxyPg.Close() })
+			return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg)), nil
+		},
+	}
+
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+	// 1. CLOSE p1 removes ONLY p1; p2 stays tracked and rejects a LISTEN bind with 42P03.
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Query: "SELECT 1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p2"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Query{String: "CLOSE p1"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Name: "l1", Query: "LISTEN ch1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+	require.IsType(t, &pgproto3.BindComplete{}, r[1])
+
+	// p2 is still tracked -> binding LISTEN to p2 fails with 42P03.
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p2", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Equal(t, pgerrcode.DuplicateCursor, r[0].(*pgproto3.ErrorResponse).Code)
+	require.Equal(t, byte('E'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	fe.Send(&pgproto3.Query{String: "ROLLBACK"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	// 2. CLOSE ALL (CLOSE CURSOR ALL) clears every tracked portal.
+	fe.Send(&pgproto3.Query{String: "BEGIN"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Parse{Query: "SELECT 1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p2"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Query{String: "CLOSE ALL"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p2", PreparedStatement: "l1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.IsType(t, &pgproto3.BindComplete{}, r[0])
+	require.IsType(t, &pgproto3.BindComplete{}, r[1])
+	require.Equal(t, byte('T'), r[2].(*pgproto3.ReadyForQuery).TxStatus)
+
+	fe.Send(&pgproto3.Query{String: "COMMIT"})
+	require.NoError(t, fe.Flush())
+	_ = readUntilReady(t, fe, clientConn)
+}
+
+func TestSessionDrainCommittedLinkOnPubSubApplyErr(t *testing.T) {
+	newLinkWithReplies := func(t *testing.T, replies ...pgproto3.BackendMessage) link.Link {
+		t.Helper()
+		proxyPg, fakePg := net.Pipe()
+		go func() {
+			defer fakePg.Close()
+			pgBe := pgproto3.NewBackend(fakePg, fakePg)
+			for _, m := range replies {
+				pgBe.Send(m)
+			}
+			_ = pgBe.Flush()
+		}()
+		t.Cleanup(func() { _ = proxyPg.Close() })
+		return link.NewFrontendLink(pgproto3.NewFrontend(proxyPg, proxyPg))
+	}
+
+	t.Run("idle_link_released", func(t *testing.T) {
+		l := newLinkWithReplies(t, &pgproto3.ReadyForQuery{TxStatus: 'I'})
+		l.Send(&pgproto3.Query{String: "COMMIT"}, query.QueryReply)
+		s := New(Config{Context: t.Context(), Client: &testClient{}, InitialLink: l})
+		s.drainCommittedLinkOnPubSubApplyErr(query.PgMessageAction{})
+		require.Nil(t, s.CurrentLink())
+	})
+
+	t.Run("no_reply_expectation_noop", func(t *testing.T) {
+		l := newLinkWithReplies(t)
+		s := New(Config{Context: t.Context(), Client: &testClient{}, InitialLink: l})
+		s.drainCommittedLinkOnPubSubApplyErr(query.PgMessageAction{})
+		require.NotNil(t, s.CurrentLink())
+	})
+
+	t.Run("fatal_error_stops_draining", func(t *testing.T) {
+		l := newLinkWithReplies(t, &pgproto3.ErrorResponse{
+			Severity:            "FATAL",
+			SeverityUnlocalized: "FATAL",
+			Code:                pgerrcode.AdminShutdown,
+			Message:             "terminating",
+		})
+		l.Send(&pgproto3.Query{String: "COMMIT"}, query.QueryReply)
+		s := New(Config{Context: t.Context(), Client: &testClient{}, InitialLink: l})
+		s.drainCommittedLinkOnPubSubApplyErr(query.PgMessageAction{})
+		require.NotNil(t, s.CurrentLink())
+	})
+
+	t.Run("non_idle_tx_keeps_link", func(t *testing.T) {
+		l := newLinkWithReplies(t, &pgproto3.ReadyForQuery{TxStatus: 'T'})
+		l.Send(&pgproto3.Query{String: "COMMIT AND CHAIN"}, query.QueryReply)
+		s := New(Config{Context: t.Context(), Client: &testClient{}, InitialLink: l})
+		s.drainCommittedLinkOnPubSubApplyErr(query.PgMessageAction{})
+		require.NotNil(t, s.CurrentLink())
+	})
+}
+
+func TestSessionPubSubDuplicateStmtPortalAndClosePortal(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := listennotify.NewBroker(listennotify.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	be := &pubsubTestBackend{broker: broker}
+	fe, clientConn, s, _ := startSessionPair(t, t.Context(), be, 0)
+
+	// Parse named LISTEN statement s1.
+	fe.Send(&pgproto3.Parse{Name: "s1", Query: "LISTEN ch1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r := readUntilReady(t, fe, clientConn)
+	require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+
+	// Non-pubsub Parse with duplicate name s1 triggers handlePubSubDuplicateStmt (42P05).
+	fe.Send(&pgproto3.Parse{Name: "s1", Query: "SELECT 1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.Equal(t, pgerrcode.DuplicatePreparedStatement, r[0].(*pgproto3.ErrorResponse).Code)
+
+	// Bind s1 to named portal p1, then collide with non-pubsub Bind to p1 (42P03).
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "s1"})
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: ""})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.IsType(t, &pgproto3.BindComplete{}, r[0])
+	require.Equal(t, pgerrcode.DuplicateCursor, r[1].(*pgproto3.ErrorResponse).Code)
+
+	// Bind s1 to p1, then close p1 via Close('P', "p1") -> handlePubSubClosePortal.
+	fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "s1"})
+	fe.Send(&pgproto3.Close{ObjectType: 'P', Name: "p1"})
+	fe.Send(&pgproto3.Sync{})
+	require.NoError(t, fe.Flush())
+	r = readUntilReady(t, fe, clientConn)
+	require.IsType(t, &pgproto3.BindComplete{}, r[0])
+	require.IsType(t, &pgproto3.CloseComplete{}, r[1])
+	require.Empty(t, s.pubsubPortals)
 }
