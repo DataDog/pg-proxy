@@ -53,7 +53,7 @@ type SessionLink struct {
 	foreignUnnamed bool
 
 	namedPreparedStmtThreshold int
-	createdTime                int
+	createdTime                time.Time
 	sessionLinkTags            []string
 	token                      string // opaque token from RoleSession.Set when role management is enabled
 	role                       RoleSession
@@ -591,7 +591,7 @@ func (link *SessionLink) recordPreparedStatement(preparedStatement prepared.Prep
 	if existingOnConn {
 		metaData := connPreparedStmts[stmtName]
 		metaData.UsageCount++
-		metaData.TimeLastUsed = time.Now().Nanosecond()
+		metaData.TimeLastUsed = time.Now()
 		connPreparedStmts[stmtName] = metaData
 		if metaData.UsageCount > stats.preparedStmtsMaxUsage {
 			stats.preparedStmtsMaxUsage = metaData.UsageCount
@@ -601,7 +601,7 @@ func (link *SessionLink) recordPreparedStatement(preparedStatement prepared.Prep
 	}
 
 	stats.preparedStmtsCreatedCount++
-	connPreparedStmts[stmtName] = ConnPreparedStmt{Name: stmtName, TimeLastUsed: time.Now().Nanosecond()}
+	connPreparedStmts[stmtName] = ConnPreparedStmt{Name: stmtName, TimeLastUsed: time.Now()}
 	link.exportStats()
 
 	return nil

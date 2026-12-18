@@ -6,7 +6,6 @@
 package session
 
 import (
-	"context"
 	"fmt"
 	"runtime/debug"
 
@@ -40,15 +39,6 @@ type CheckoutMeta struct {
 type AcquiredLink struct {
 	Link link.Link
 	Meta CheckoutMeta
-}
-
-// CheckoutBackend is implemented by backends that return CheckoutMeta alongside
-// each checked-out link. A Backend that doesn't implement it, such as an
-// embedder's wrapper around backend.Runtime, checks out through Acquire, and
-// observers then get an empty CheckoutMeta.
-type CheckoutBackend interface {
-	Backend
-	Checkout(context.Context, LinkRequest) (AcquiredLink, error)
 }
 
 // Observer receives read-only session lifecycle and protocol notifications.

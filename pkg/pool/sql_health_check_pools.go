@@ -199,11 +199,18 @@ func (p *SQLHealthCheckPools) RetainIPs(ips []string) {
 
 // Close closes all pools and empties the registry. The registry can be reused afterward.
 func (p *SQLHealthCheckPools) Close() {
+	closeSQLHealthCheckPools(p.detach())
+}
+
+func (p *SQLHealthCheckPools) detach() map[string]sqlHealthCheckPoolEntry {
 	p.mu.Lock()
 	pools := p.pools
 	p.pools = make(map[string]sqlHealthCheckPoolEntry)
 	p.mu.Unlock()
+	return pools
+}
 
+func closeSQLHealthCheckPools(pools map[string]sqlHealthCheckPoolEntry) {
 	for _, entry := range pools {
 		entry.pool.Close()
 	}

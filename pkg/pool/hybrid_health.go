@@ -53,6 +53,7 @@ type LeaderRoutingComparison struct {
 }
 
 type hybridRoutingDecision struct {
+	routingGeneration uint64
 	// Capture the mode with the decision; hooks run after the policy lock is released.
 	routingEnabled bool
 	routingResult  string
@@ -60,6 +61,7 @@ type hybridRoutingDecision struct {
 	publish        bool
 
 	fallbackReason string
+	fallbackErrors []SQLHealthCheckResult
 	timeoutType    string
 	cachedAge      time.Duration
 	hasCachedAge   bool
@@ -109,9 +111,10 @@ type hybridHealthPolicy struct {
 	// Bound this history to current candidates; delayed Patroni B must not replace C.
 	supersededSQLLeaders map[string]struct{}
 
-	routingTiming            leaderTiming[routingTimingData]
-	routingDowntimeStartedAt time.Time
-	routingBannedIPs         sqlRoutingBanlist
+	routingTiming              leaderTiming[routingTimingData]
+	routingDowntimeStartedAt   time.Time
+	routingTimingNeedsBaseline bool
+	routingBannedIPs           sqlRoutingBanlist
 	// The source of the last worker publication, including empty/ambiguous routes.
 	publishedRoutingResult string
 }
@@ -136,14 +139,20 @@ func (p *hybridHealthPolicy) isRoutingEnabled() bool {
 	return p.routingEnabled
 }
 
-func (p *hybridHealthPolicy) setRoutingEnabled(enabled bool) {
+func (p *hybridHealthPolicy) setRoutingEnabled(enabled bool) []SQLRoutingBanChange {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var changes []SQLRoutingBanChange
 	if p.routingEnabled != enabled {
+		for _, ip := range slices.Sorted(maps.Keys(p.routingBannedIPs.bannedSnapshot())) {
+			changes = append(changes, SQLRoutingBanChange{IP: ip, Reason: SQLRoutingUnbanReasonRoutingModeChanged})
+		}
+		clear(p.routingBannedIPs)
 		// Comparisons cannot span periods where SQL routing evaluation was disabled. Reset both
 		// baselines so the next observations establish a fresh pair under the new flag state.
 		p.routingTiming = leaderTiming[routingTimingData]{}
 		p.routingDowntimeStartedAt = time.Time{}
+		p.routingTimingNeedsBaseline = enabled
 		p.publishedRoutingResult = ""
 		// Leadership history belongs to one uninterrupted routing mode. Keep the
 		// latest Patroni snapshot for fallback, but do not carry retention,
@@ -159,6 +168,7 @@ func (p *hybridHealthPolicy) setRoutingEnabled(enabled bool) {
 		p.patroniLeaderChangedAt = time.Time{}
 	}
 	p.routingEnabled = enabled
+	return changes
 }
 
 // observePatroni refreshes the fallback snapshot. Patroni remains authoritative in shadow mode;
@@ -221,7 +231,7 @@ func (p *hybridHealthPolicy) reconcilePatroniRoutingLocked(
 	observedAt time.Time,
 ) {
 	leader, unique := singleHealthyIP(decision.health)
-	_, bannedLeader := p.routingBannedIPs[leader]
+	bannedLeader := p.routingBannedIPs.isBanned(leader)
 	if unique && !bannedLeader && leader == p.awaitingPatroniLeader && observedAt.After(p.sqlLeaderSelectedAt) {
 		p.awaitingPatroniLeader = ""
 		p.supersededPatroniLeader = ""
@@ -266,43 +276,15 @@ func (p *hybridHealthPolicy) clearRoutingBansForEmptyDiscovery() hybridRoutingDe
 	return hybridRoutingDecision{
 		routingEnabled: p.routingEnabled,
 		routingBanChanges: p.routingBannedIPs.update(
-			nil, SQLHealthCheckOutcome{}, SQLHealthResultsSnapshot{},
+			nil, SQLHealthResultsSnapshot{},
 		),
 	}
 }
 
-// observeSQLShutdowns records shutdown evidence even when discovery has added an IP
-// this poll did not check. Partial evidence cannot select a route or clear a ban
-// with a successful role result.
-func (p *hybridHealthPolicy) observeSQLShutdowns(candidateIPs []string, fresh SQLHealthResultsSnapshot) hybridRoutingDecision {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	decision := hybridRoutingDecision{routingEnabled: p.routingEnabled, routingResult: p.publishedRoutingResult}
-	if decision.routingResult == "" {
-		decision.routingResult = SQLRoutingResultCachedFallback
-	}
-	var shutdowns []SQLHealthCheckResult
-	for _, result := range fresh.Results {
-		if isPostgresShutdownError(result.Err) {
-			shutdowns = append(shutdowns, result)
-		}
-	}
-	if len(shutdowns) != 0 {
-		fresh.Results = shutdowns
-		decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, SQLHealthCheckOutcome{Results: shutdowns}, fresh)
-	}
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
-	return decision
-}
-
-// observeSQLRound separates probe completion (raw detection and bans), evaluation
-// (routing history and cache age), and worker publication (hybrid timing). Only a
-// successful poll scheduled after a ban may clear it.
+// observeSQLRound evaluates routing roles after applying fresh per-IP ban changes.
 func (p *hybridHealthPolicy) observeSQLRound(
-	candidateIPs []string,
-	outcome SQLHealthCheckOutcome,
-	fresh SQLHealthResultsSnapshot,
-	evaluatedAt time.Time,
+	candidateIPs []string, outcome SQLHealthCheckOutcome,
+	fresh SQLHealthResultsSnapshot, evaluatedAt time.Time,
 ) hybridRoutingDecision {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -311,10 +293,10 @@ func (p *hybridHealthPolicy) observeSQLRound(
 		routingEnabled: p.routingEnabled,
 		routingResult:  SQLRoutingResultShadow,
 	}
-	decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, outcome, fresh)
-	decision.routingBannedIPs = maps.Clone(p.routingBannedIPs)
+	decision.routingBanChanges = p.routingBannedIPs.update(candidateIPs, fresh)
+	decision.routingBannedIPs = p.routingBannedIPs.bannedSnapshot()
 	routingOutcome := p.routingEligibleOutcomeLocked(outcome)
-	fallbackReason, timeoutType := sqlHealthFallback(routingOutcome)
+	fallbackReason, timeoutType, fallbackErrors := sqlHealthFallback(routingOutcome)
 	if !p.routingEnabled {
 		return decision
 	}
@@ -323,7 +305,7 @@ func (p *hybridHealthPolicy) observeSQLRound(
 	// old topology before Patroni restored routing. Unknown start times also cannot
 	// supersede that recovery. Keep the barrier after accepting a fresh snapshot so
 	// another late completion cannot subsequently roll routing back.
-	if !p.patroniRecoveryAt.IsZero() && !outcome.StartedAt.After(p.patroniRecoveryAt) {
+	if !p.patroniRecoveryAt.IsZero() && !routingOutcome.StartedAt.After(p.patroniRecoveryAt) {
 		decision.routingResult = SQLRoutingResultPatroniRecovery
 		return decision
 	}
@@ -333,6 +315,7 @@ func (p *hybridHealthPolicy) observeSQLRound(
 		fallbackReason, timeoutType = SQLHealthFallbackStaleEvidence, SQLHealthTimeoutNone
 	}
 	p.patroniRecoveryActive = false
+	p.establishRoutingTimingBaselineLocked(routingOutcome, fallbackReason, evaluatedAt)
 	for ip := range p.supersededSQLLeaders {
 		if !slices.Contains(candidateIPs, ip) {
 			delete(p.supersededSQLLeaders, ip)
@@ -360,6 +343,7 @@ func (p *hybridHealthPolicy) observeSQLRound(
 		}
 		p.awaitingPatroniLeader = ""
 		decision.routingResult = SQLRoutingResultCachedFallback
+		decision.fallbackErrors = fallbackErrors
 		decision.health = maps.Clone(p.patroniHealth)
 		p.applyRoutingBanlistLocked(decision.health)
 		p.excludeSupersededLeadersLocked(decision.health)
@@ -400,7 +384,7 @@ func (p *hybridHealthPolicy) sqlPredatesPatroniLeaderLocked(outcome SQLHealthChe
 	}
 	leader, unique := singleHealthyIP(p.patroniHealth)
 	_, superseded := p.supersededSQLLeaders[leader]
-	_, banned := p.routingBannedIPs[leader]
+	banned := p.routingBannedIPs.isBanned(leader)
 	return unique && !banned && leader != p.supersededPatroniLeader && !superseded &&
 		(len(outcome.PrimaryIPs) != 1 || outcome.PrimaryIPs[0] != leader)
 }
@@ -449,7 +433,7 @@ func (p *hybridHealthPolicy) updateSQLLeaderHistoryLocked(
 // result still takes precedence over an allowlisted error for that same IP.
 func (p *hybridHealthPolicy) canRetainSQLLeaderLocked(candidateIPs []string, outcome SQLHealthCheckOutcome, fallbackReason string) bool {
 	leader := p.awaitingPatroniLeader
-	_, banned := p.routingBannedIPs[leader]
+	banned := p.routingBannedIPs.isBanned(leader)
 	if banned || leader == "" || !slices.Contains(candidateIPs, leader) ||
 		fallbackReason == SQLHealthFallbackConflictingRoles || fallbackReason == SQLHealthFallbackMultiplePrimaries ||
 		fallbackReason == SQLHealthFallbackStaleEvidence {
@@ -500,12 +484,12 @@ func (p *hybridHealthPolicy) routingEligibleOutcomeLocked(outcome SQLHealthCheck
 		PrimaryIPs: make([]string, 0, len(outcome.PrimaryIPs)),
 	}
 	for _, result := range outcome.Results {
-		if _, banned := p.routingBannedIPs[result.IP]; !banned {
+		if !p.routingBannedIPs.isBanned(result.IP) {
 			routingOutcome.Results = append(routingOutcome.Results, result)
 		}
 	}
 	for _, ip := range outcome.PrimaryIPs {
-		if _, banned := p.routingBannedIPs[ip]; !banned {
+		if !p.routingBannedIPs.isBanned(ip) {
 			routingOutcome.PrimaryIPs = append(routingOutcome.PrimaryIPs, ip)
 		}
 	}
@@ -513,14 +497,14 @@ func (p *hybridHealthPolicy) routingEligibleOutcomeLocked(outcome SQLHealthCheck
 }
 
 func (p *hybridHealthPolicy) applyRoutingBanlistLocked(health map[string]bool) {
-	for ip := range p.routingBannedIPs {
-		if _, present := health[ip]; present {
+	for ip, entry := range p.routingBannedIPs {
+		if _, present := health[ip]; present && !entry.bannedAt.IsZero() {
 			health[ip] = false
 		}
 	}
 }
 
-func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
+func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string, []SQLHealthCheckResult) {
 	type ipEvidence struct {
 		deterministicRole    bool
 		primary              bool
@@ -564,10 +548,10 @@ func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
 		}
 	}
 	if conflictingRoles {
-		return SQLHealthFallbackConflictingRoles, SQLHealthTimeoutNone
+		return SQLHealthFallbackConflictingRoles, SQLHealthTimeoutNone, nil
 	}
 	if len(outcome.PrimaryIPs) > 1 {
-		return SQLHealthFallbackMultiplePrimaries, SQLHealthTimeoutNone
+		return SQLHealthFallbackMultiplePrimaries, SQLHealthTimeoutNone, nil
 	}
 
 	timeoutType := SQLHealthTimeoutNone
@@ -595,13 +579,22 @@ func sqlHealthFallback(outcome SQLHealthCheckOutcome) (string, string) {
 			timeoutType = SQLHealthTimeoutMixed
 		}
 	}
+	var failures []SQLHealthCheckResult
+	if timeoutType != SQLHealthTimeoutNone || hasIndeterminateError {
+		for _, result := range outcome.Results {
+			evidence := evidenceByIP[result.IP]
+			if result.Err != nil && !evidence.deterministicRole && !evidence.conclusiveUnroutable {
+				failures = append(failures, result)
+			}
+		}
+	}
 	if timeoutType != SQLHealthTimeoutNone {
-		return SQLHealthFallbackTimeout, timeoutType
+		return SQLHealthFallbackTimeout, timeoutType, failures
 	}
 	if hasIndeterminateError {
-		return SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone
+		return SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone, failures
 	}
-	return "", ""
+	return "", "", nil
 }
 
 func sqlHealthTimeoutType(err error) string {
@@ -650,6 +643,22 @@ func singleHealthyIP(health map[string]bool) (string, bool) {
 	return leader, leader != ""
 }
 
+// The first SQL/Patroni agreement after enabling is a baseline, not a failover.
+// Routing may recover before this agreement, but its warm-up is not timed.
+func (p *hybridHealthPolicy) establishRoutingTimingBaselineLocked(outcome SQLHealthCheckOutcome, fallbackReason string, observedAt time.Time) {
+	if !p.routingTimingNeedsBaseline || outcome.StartedAt.IsZero() || fallbackReason != "" || len(outcome.PrimaryIPs) != 1 {
+		return
+	}
+	leader, unique := singleHealthyIP(p.patroniHealth)
+	if !unique || outcome.PrimaryIPs[0] != leader {
+		return
+	}
+	p.routingTiming = leaderTiming[routingTimingData]{}
+	p.routingTiming.observe(referenceLeaderSource, p.patroniHealth, observedAt, routingTimingData{}, oneHealthyLeader)
+	p.routingTiming.observe(candidateLeaderSource, p.patroniHealth, observedAt, routingTimingData{}, oneHealthyLeader)
+	p.routingTimingNeedsBaseline = false
+}
+
 func (p *hybridHealthPolicy) recordRoutingLeaderLocked(source string, health map[string]bool, observedAt time.Time, hybridSource string) *LeaderRoutingComparison {
 	side := referenceLeaderSource
 	switch source {
@@ -660,6 +669,11 @@ func (p *hybridHealthPolicy) recordRoutingLeaderLocked(source string, health map
 		return nil
 	}
 	data := routingTimingData{source: hybridSource}
+	if p.routingTimingNeedsBaseline {
+		p.routingTiming.observe(side, health, observedAt, data, oneHealthyLeader)
+		clear(p.routingTiming.pending)
+		return nil
+	}
 	if side == candidateLeaderSource {
 		data.downtimeStartedAt = p.recordRoutingDowntimeLocked(health, observedAt)
 	}

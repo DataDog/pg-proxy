@@ -10,6 +10,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/DataDog/pg-proxy/pkg/pool/peak"
 )
 
 // PGXHooks adapt single-pool events to host telemetry.
@@ -19,13 +21,32 @@ type PGXHooks struct {
 
 // PGXPool adapts pgxpool.Pool to the portable Pool contract.
 type PGXPool struct {
-	pool  ConnectionPool
-	hooks PGXHooks
+	pool    ConnectionPool
+	tracker *peak.Tracker
+	hooks   PGXHooks
 }
 
 // NewPGXPool wraps an initialized pgx pool.
 func NewPGXPool(pool ConnectionPool, hooks PGXHooks) *PGXPool {
-	return &PGXPool{pool: pool, hooks: hooks}
+	return &PGXPool{
+		pool:    pool,
+		tracker: peakTrackerFromPool(pool),
+		hooks:   hooks,
+	}
+}
+
+// peakTrackerFromPool reads the pool's peak tracker once at construction time,
+// tolerating uninitialized zero-value *pgxpool.Pool instances used in tests.
+func peakTrackerFromPool(pool ConnectionPool) (tracker *peak.Tracker) {
+	if pool == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			tracker = nil
+		}
+	}()
+	return peak.FromPool(pool)
 }
 
 // Acquire checks out a connection.
@@ -49,8 +70,12 @@ func (p *PGXPool) Acquire(ctx context.Context) (conn *pgxpool.Conn, err error) {
 
 // ExportStats exports the current pgx statistics.
 func (p *PGXPool) ExportStats(tags []string) {
-	ExportPoolStats(p.pool.Stat(), tags, false)
+	ExportStats(PoolStats{Stat: p.pool.Stat(), Peak: p.tracker}, tags, false)
 }
+
+// PeakTracker returns the cached peak tracker installed on the underlying pool,
+// or nil if none was installed.
+func (p *PGXPool) PeakTracker() *peak.Tracker { return p.tracker }
 
 // Close closes the pgx pool.
 func (p *PGXPool) Close() {

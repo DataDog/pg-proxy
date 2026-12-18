@@ -11,9 +11,28 @@ This guide takes the `pg-proxy` binary from the [local development](local-develo
 
 If you need features the binary does not configure, such as discovered replicas with health checks, traffic mirroring, or your own authentication, embed the library instead. See [Go library configuration](../reference/configuration/library.md).
 
-## 1. Build the binary
+## 1. Get the binary
 
-There are no releases yet. Build from a known `main` commit, and record it, with Go 1.26 or newer and CGO enabled:
+On Linux, download a release binary. On other systems, or to run an unreleased commit, build from source.
+
+**Download a release.** Releases after v0.1.0 attach a statically linked binary for Linux on x86-64 (`amd64`) and arm64, so it needs no particular glibc version. Each release has a `SHA256SUMS` file and a build provenance attestation. Checking the attestation needs the [GitHub CLI](https://cli.github.com/) 2.102.0 or newer, because older versions do not require an exact match for the workflow and tag. Set `VERSION` to the release without its leading `v`, and `ARCH` to your architecture:
+
+```sh
+VERSION=X.Y.Z ARCH=amd64
+archive="pg-proxy_${VERSION}_linux_${ARCH}.tar.gz"
+base="https://github.com/DataDog/pg-proxy/releases/download/v${VERSION}"
+curl -fsSL -O "$base/$archive" -O "$base/SHA256SUMS" &&
+  sum=$(grep " $archive\$" SHA256SUMS) &&
+  echo "$sum" | sha256sum -c - &&
+  gh attestation verify "$archive" --repo DataDog/pg-proxy \
+    --signer-workflow DataDog/pg-proxy/.github/workflows/release.yml \
+    --source-ref "refs/tags/v${VERSION}" &&
+  mkdir -p bin && tar xzf "$archive" -C bin pg-proxy
+```
+
+The commands stop at the first failure, so `tar` extracts the binary only after both checks pass. `grep` picks the archive's line from `SHA256SUMS`, so the check also works with BusyBox and older coreutils. `gh attestation verify` checks that this repository's release workflow built the archive from the `v${VERSION}` tag. The checksum alone only shows that the download is complete.
+
+**Build from source.** Use Go 1.26 or newer with CGO enabled, at a release tag or a known `main` commit:
 
 ```sh
 git clone https://github.com/DataDog/pg-proxy.git
@@ -21,7 +40,7 @@ cd pg-proxy
 go build -o bin/pg-proxy ./cmd/pg-proxy
 ```
 
-Record the commit you built (`git rev-parse HEAD`) so you can report it with any issue.
+`./bin/pg-proxy -version` prints the version and commit of the binary. Include its output with any issue.
 
 ## 2. Get a TLS certificate
 
@@ -155,12 +174,12 @@ To restart without downtime, run at least two instances behind a TCP load balanc
 
 1. Remove the instance from the load balancer.
 2. Send `SIGTERM` and wait for the process to exit.
-3. Start it with the new configuration and wait for the health check to pass.
+3. Check the new configuration with `./bin/pg-proxy -config /etc/pg-proxy/proxy.yaml -validate-config`, then start the proxy with it and wait for the health check to pass.
 4. Add it back, then move on to the next instance.
 
 Clients must reconnect when a connection closes. Most driver pools do this automatically. A closed connection does not tell the client whether an in-flight write committed, so retry writes only when they are safe to repeat. See [Graceful shutdown](../explanation/graceful-shutdown.md).
 
-**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example `pg_cancel_backend` or a driver's query timeout.
+**Query cancellation and load balancers.** A cancel request only works if it reaches the proxy instance that holds the session. Behind a load balancer, a cancel request opens a new connection and can land on a different instance, where it fails. Use client-IP session affinity if your clients rely on cancellation, for example a driver's cancel call or query timeout. SQL functions such as `pg_cancel_backend` are a different mechanism: they signal a PostgreSQL backend by its PID, and the PID a client receives from the proxy identifies its proxy session, not a backend.
 
 ## 8. Check compatibility before go-live
 

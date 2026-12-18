@@ -14,7 +14,7 @@ description: "What you need to build and run pg-proxy, and which PostgreSQL vers
 | Go | 1.26 or newer. CI builds with the minimum version in `go.mod` and the latest stable release. |
 | C compiler, CGO enabled | Any compiler Go supports, such as GCC or Clang. The SQL parser uses `libpg_query` through cgo, so `CGO_ENABLED=0` builds fail. |
 
-There are no prebuilt binaries, container images, or releases yet. Build from a known commit:
+Release binaries for Linux need neither: releases after v0.1.0 attach statically linked binaries for x86-64 and arm64. See [Get the binary](../how-to/run-in-production.md#1-get-the-binary). There are no container images yet. To build from source:
 
 ```sh
 go build -o bin/pg-proxy ./cmd/pg-proxy
@@ -22,7 +22,7 @@ go build -o bin/pg-proxy ./cmd/pg-proxy
 
 ## Operating system
 
-CI builds and tests on Linux (Ubuntu 24.04, x86-64). The binary also builds and runs on macOS and other Unix systems. One feature is Linux-only: detecting a client that disconnects while it waits for a backend connection. On other systems, the proxy notices the disconnect only when it next writes to the client.
+CI builds and tests on Linux (Ubuntu 24.04, x86-64). Each release's binaries are smoke-tested on Linux x86-64 and arm64. The binary also builds and runs on macOS and other Unix systems. One feature is Linux-only: detecting a client that disconnects while it waits for a backend connection. On other systems, the proxy notices the disconnect only when it next writes to the client.
 
 ## PostgreSQL
 
@@ -53,8 +53,9 @@ Any PostgreSQL driver that uses protocol version 3.0 can connect, including libp
 | Client feature | Support |
 | --- | --- |
 | TLS (`sslmode`) | Supported. See [Client TLS](configuration/client-tls.md). |
-| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`. |
+| SCRAM-SHA-256 password authentication | Supported with `proxy.password_auth_enabled`, which also requires client TLS. See [Client authentication](configuration/client-authentication.md). |
 | SCRAM-SHA-256-PLUS (channel binding) | Not supported. Clients that require it (`channel_binding=require`) cannot connect. |
 | MD5, GSSAPI, SSPI, client certificates | Not supported. |
-| Named and unnamed prepared statements | Supported across backend connections. See [Prepared statements](../explanation/prepared-statements.md). |
-| Query cancellation | Supported. |
+| Protocol-level prepared statements, named and unnamed | Supported across backend connections. See [Prepared statements](../explanation/prepared-statements.md). |
+| SQL `PREPARE` and `EXECUTE` | Not kept across transactions. See [Transaction-pooling compatibility](compatibility.md). |
+| Query cancellation | Supported when the cancel request reaches the proxy instance that holds the session. See [Run in production](../how-to/run-in-production.md#7-restart-and-roll-out-changes). |

@@ -40,7 +40,8 @@ Start a disposable PostgreSQL:
 docker run -d --name pg -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:18
 ```
 
-Build the proxy:
+Build the proxy. On Linux, you can instead download a release binary into `bin/`,
+as described in [Get the binary](docs/site/src/content/docs/how-to/run-in-production.md#1-get-the-binary).
 
 ```sh
 git clone https://github.com/DataDog/pg-proxy.git
@@ -115,6 +116,8 @@ before starting non-trivial work. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 development setup and the checks to run before a pull request.
 
 To report a security issue, email security@datadoghq.com. Do not open a public issue.
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md) for the people who have contributed to PG Proxy.
 
 ## License
 
