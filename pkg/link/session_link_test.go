@@ -7,6 +7,7 @@ package link
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -348,6 +349,128 @@ func TestReleaseResetFailureClosesConnection(t *testing.T) {
 	counts, emitted := metrics.getCount("datadog.pg_proxy.sessions.connections.guc_reset_failure", tags)
 	assert.True(t, emitted)
 	assert.Equal(t, []int64{1}, counts)
+}
+
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+	clearErr  error
+}
+
+func (c *deadlineRecordingConn) SetDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, deadline)
+	clearErr := c.clearErr
+	c.mu.Unlock()
+	if deadline.IsZero() && clearErr != nil {
+		return clearErr
+	}
+	return c.Conn.SetDeadline(deadline)
+}
+
+func (c *deadlineRecordingConn) recordedDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.deadlines...)
+}
+
+// TestReleaseResetSetsAndClearsDeadline verifies that runReset enforces the
+// reset timeout via the underlying socket deadline and clears it before
+// returning the connection to the pool, closing the connection if clearing fails.
+func TestReleaseResetSetsAndClearsDeadline(t *testing.T) {
+	for _, failClear := range []bool{false, true} {
+		name := "clears_deadline"
+		if failClear {
+			name = "clear_error_closes_conn"
+		}
+		t.Run(name, func(t *testing.T) {
+			metrics := newRecordingMetrics()
+			restore := pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics})
+			t.Cleanup(restore)
+
+			clientPipe, serverPipe := net.Pipe()
+			t.Cleanup(func() {
+				_ = clientPipe.Close()
+				_ = serverPipe.Close()
+			})
+			rec := &deadlineRecordingConn{Conn: clientPipe}
+			if failClear {
+				rec.clearErr = errors.New("clear deadline failed")
+			}
+
+			handshake := make(chan error, 1)
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				backend := pgproto3.NewBackend(serverPipe, serverPipe)
+				if _, err := backend.ReceiveStartupMessage(); err != nil {
+					handshake <- err
+					return
+				}
+				backend.Send(&pgproto3.AuthenticationOk{})
+				backend.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: testServerVersion})
+				backend.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 2}})
+				backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				if err := backend.Flush(); err != nil {
+					handshake <- err
+					return
+				}
+				handshake <- nil
+				if _, err := backend.Receive(); err != nil {
+					return
+				}
+				backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("RESET")})
+				backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				_ = backend.Flush()
+				_, _ = backend.Receive()
+			}()
+
+			cfg, err := pgxpool.ParseConfig("postgres://user:pass@localhost:5432/app_db?sslmode=disable")
+			require.NoError(t, err)
+			cfg.MaxConns = 1
+			cfg.HealthCheckPeriod = time.Hour
+			cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+				return rec, nil
+			}
+			pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				pool.Close()
+				<-served
+			})
+
+			conn, err := pool.Acquire(context.Background())
+			require.NoError(t, err)
+			require.NoError(t, <-handshake)
+
+			pgxConn := conn.Conn()
+			tags := []string{"database_cluster:test-cluster"}
+			link, err := New(conn, Options{MetricTags: tags})
+			require.NoError(t, err)
+
+			before := time.Now()
+			releaseErr := link.Release()
+			deadlines := rec.recordedDeadlines()
+			require.GreaterOrEqual(t, len(deadlines), 2)
+			// The reset sets a ~resetTimeout deadline and then clears it with zero time.
+			setAt := deadlines[len(deadlines)-2]
+			clearedAt := deadlines[len(deadlines)-1]
+			assert.WithinDuration(t, before.Add(resetTimeout), setAt, time.Second)
+			assert.True(t, clearedAt.IsZero(), "reset must clear the socket deadline")
+
+			if failClear {
+				require.Error(t, releaseErr)
+				assert.True(t, pgxConn.IsClosed(), "connection must close when clearing deadline fails")
+				counts, emitted := metrics.getCount("datadog.pg_proxy.sessions.connections.guc_reset_failure", tags)
+				assert.True(t, emitted)
+				assert.Equal(t, []int64{1}, counts)
+			} else {
+				require.NoError(t, releaseErr)
+				assert.False(t, pgxConn.IsClosed())
+			}
+		})
+	}
 }
 
 func newSessionLinkTestPoolConn(t *testing.T) *pgxpool.Conn {
