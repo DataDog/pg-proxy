@@ -896,7 +896,8 @@ const drainMessage = "Pg-proxy session has been terminated. Reconnect to continu
 // and closes the client connection.
 func (s *Session) drain() error {
 	for {
-		if s.Idle() {
+		// A remap can release the link before the interrupted call reaches Sync.
+		if s.Idle() && !s.discardUntilSync {
 			s.clientConn.Send(&pgproto3.ErrorResponse{
 				Severity: "FATAL",
 				Code:     pgerrcode.AdminShutdown,
