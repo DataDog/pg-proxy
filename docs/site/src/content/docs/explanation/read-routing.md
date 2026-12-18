@@ -72,6 +72,7 @@ The SQL classifier identifies work eligible for read routing. These examples des
 | `SHOW statement_timeout` | Yes |
 | `BEGIN READ ONLY` | Yes |
 | `BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY` | Yes (known issue: a hot-standby replica rejects it with SQLSTATE `0A000`, "cannot use serializable mode in a hot standby"; use `REPEATABLE READ` for read-only transactions that may go to a replica) |
+| `BEGIN READ ONLY; NOTIFY ...` (or `SELECT pg_notify(...)` in a read-only transaction) | Yes (known issue: when routed to a hot-standby replica, PostgreSQL rejects `NOTIFY` with "cannot execute NOTIFY during recovery"; run `NOTIFY` and `pg_notify()` in a read-write transaction or on a primary destination) |
 | `SELECT count(*) FROM items` | Yes |
 | `SELECT * FROM items FOR UPDATE` | No |
 | `SELECT * INTO copy_of_items FROM items` | No |

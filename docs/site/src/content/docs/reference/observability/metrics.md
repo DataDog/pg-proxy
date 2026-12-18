@@ -122,18 +122,22 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 
 These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../explanation/traffic-mirroring.md).
 
-## Multiplexed `LISTEN` / `NOTIFY`
+## Multiplexed `LISTEN` and `NOTIFY`
 
-These metrics use the prefix `datadog.pg_proxy.pubsub.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>`. The gauges are updated on subscription/connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
+These metrics use the prefix `datadog.pg_proxy.listen_notify.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>` (except `rejected` with `reason:unsupported_backend`, which is emitted through the session metric client with the session's tags). The gauges are updated on subscription and connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
 
-| Name after prefix | Type | Measurement |
-| --- | --- | --- |
-| `broker_connections` | Gauge | Active dedicated broker connections for the cluster (`0` or `1`). |
-| `subscribed_channels` | Gauge | Distinct channels currently listened to by the cluster's broker. |
-| `subscriber_sessions` | Gauge | Client sessions with at least one active subscription on the cluster's broker. |
-| `notifications_fanned_out` | Count | Notification deliveries enqueued to subscribed client sessions. |
-| `slow_subscriber_evictions` | Count | Subscribed sessions evicted because their notification queue overflowed or their client write failed or timed out. |
-| `broker_disconnects` | Count | Unexpected broker primary connection drops that evicted subscribed sessions. |
+| Name after prefix | Type | Tags | Measurement |
+| --- | --- | --- | --- |
+| `broker_connections` | Gauge | `database`, `database_cluster` | Active dedicated broker connections for the cluster (`0` or `1`). |
+| `subscribed_channels` | Gauge | `database`, `database_cluster` | Distinct channels currently listened to by the cluster's broker. |
+| `subscriber_sessions` | Gauge | `database`, `database_cluster` | Client sessions with at least one active subscription on the cluster's broker. |
+| `queue_bytes` | Gauge | `database`, `database_cluster` | Global bytes currently buffered across all subscriber queues sharing the broker's `QueueBudget`. |
+| `subscriber_queue_high_water_bytes` | Distribution | `database`, `database_cluster` | Peak buffered notification bytes reached by a listening session, recorded when the subscriber closes. |
+| `notifications_fanned_out` | Count | `database`, `database_cluster` | Notification deliveries enqueued to subscribed client sessions. |
+| `slow_subscriber_evictions` | Count | `database`, `database_cluster`, `reason:overflow\|global_budget\|lag\|write_error` | Subscribed sessions evicted for exceeding per-subscriber bytes, global queue budget, max lag, or failing a client socket write. |
+| `rejected` | Count | `database`, `database_cluster` (or session tags), `reason:max_channels\|max_subscriptions\|unsupported_backend\|broker_closed` | `LISTEN`/`UNLISTEN` operations rejected by channel/subscription caps, an unsupported backend pool, or a closed broker. |
+| `broker_disconnects` | Count | `database`, `database_cluster`, `reason:socket_error\|demoted_primary\|heartbeat_timeout\|fatal_error` | Unexpected broker primary connection drops that evicted subscribed sessions. |
+| `broker_connect_attempts` | Count | `database`, `database_cluster`, `outcome:success\|error` | Dedicated broker connection dial attempts. |
 
 ## Trace operations
 
