@@ -17,9 +17,6 @@ import (
 // Known bugs: session state that the proxy leaves on a backend it releases,
 // for protocolCase.proxySkip and hygieneSkip.
 const (
-	leakedListen = "TODO: proxy does not UNLISTEN when it releases a backend, and it closes the session " +
-		"with FATAL 08006 when that backend sends a NotificationResponse: client 1's COMMIT commits, " +
-		"but client 1 gets the error"
 	leakedAdvisoryLock = "TODO: proxy does not release session advisory locks when it releases a backend, " +
 		"so the next client's backend still holds the lock"
 	leakedTempTable = "TODO: proxy does not drop temporary tables when it releases a backend, " +
@@ -42,9 +39,8 @@ func TestSessionStateLeaks(t *testing.T) {
 	runProtocolCases(t, startProxy(t), []protocolCase{{
 		// A NOTIFY from another session reaches a backend that LISTENs, once
 		// its transaction ends: PostgreSQL sends it before ReadyForQuery.
-		name:      "notification after a leaked LISTEN",
-		setup:     []string{"DROP TABLE IF EXISTS listen_users", "CREATE TABLE listen_users (id int)"},
-		proxySkip: leakedListen,
+		name:  "notification after a leaked LISTEN",
+		setup: []string{"DROP TABLE IF EXISTS listen_users", "CREATE TABLE listen_users (id int)"},
 		steps: []step{
 			simpleQuery("LISTEN users_changed"),
 			onClient(1, simpleQuery("BEGIN")),

@@ -67,7 +67,7 @@ func verifyLiveRemaps(t *testing.T, adminURL string, admin *pgx.Conn) {
 		require.NoError(t, conn.Close(ctx))
 		cfg.databases[dbname] = database
 		cfg.clusters[node] = pgconfig.Cluster{Primary: dbname}
-		opened, err := openBackend(ctx, cfg, node)
+		opened, err := openBackend(ctx, cfg, node, nil)
 		require.NoError(t, err)
 		managed := &clusterBackend{opened}
 		t.Cleanup(managed.Close)

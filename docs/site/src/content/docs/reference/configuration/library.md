@@ -91,6 +91,24 @@ Embedders that need to observe protocol traffic or attach per-checkout metadata 
 
 `backend.Config.PrimaryReset` and `ReplicaResets`, in `Replicas` order, select how links from each pool reset their connection when it returns to the pool. Build one `link.ResetPolicy` per pool with `link.NewResetPolicy(database.DatabaseSettings)`, which validates the `reset_mode`, `reset_audit_settings`, and `reset_audit_rate` fields, and share it across that pool's links. The zero `ResetPolicy`, and a missing `ReplicaResets` entry, reset on every release, like `always`. On a link that has a role implementation from `RoleSessionFactory`, that implementation resets the role and the reset runs only `RESET ALL`. See [Session reset modes](../../explanation/pooling.md#session-reset-modes).
 
+## Multiplexed `LISTEN` and `NOTIFY`
+
+Set `backend.Config.ListenNotify` to a non-nil `*listennotify.Config` to enable multiplexed `LISTEN`/`UNLISTEN` on a cluster backend. Leaving `ListenNotify` nil disables it.
+
+| `listennotify.Config` field | Default | Purpose |
+| --- | --- | --- |
+| `MaxChannels` | `1000` | Maximum distinct `LISTEN` channels on this cluster's broker. |
+| `MaxSubscriptionsPerSession` | `100` | Maximum active `LISTEN` channels per client session. |
+| `SubscriberQueueMaxBytes` | `4 MiB` | Maximum buffered notification bytes per subscriber before eviction with `FATAL 57P01`. |
+| `SubscriberMaxLag` | `30s` | Maximum age of the oldest unread notification before eviction with `FATAL 57P01`. |
+| `GlobalQueueBudget` | Per-broker `256 MiB` budget | Shared `*listennotify.QueueBudget` capping total buffered notification bytes across brokers. |
+| `HeartbeatInterval` | `5s` | How often the broker probes its primary connection with `SELECT pg_is_in_recovery()`. Negative disables periodic heartbeats. |
+| `HeartbeatTimeout` | `3s` | Timeout for each heartbeat probe before treating the broker connection as dead. |
+| `Dial` | Derived from `cfg.Primary` | Optional `listennotify.DialFunc` opening the dedicated primary connection outside the transaction pool. When omitted, `backend.New` builds `listennotify.NewDynamicPGDialer` from `pool.DialConfigResolver(cfg.Primary)`. |
+| `MetricTags` | `database:<PrimaryDatabaseName>`, `database_cluster:<ClusterName>` | Tags attached to the broker's metrics. |
+
+Call `listennotify.NewQueueBudget(maxBytes)` once at startup and pass the resulting `*listennotify.QueueBudget` into `GlobalQueueBudget` on every cluster's `listennotify.Config` to enforce a single proxy-wide buffered-byte cap across all clusters (non-positive values use `listennotify.DefaultGlobalQueueMaxBytes`, 256 MiB). If `ListenNotify` is non-nil but neither `Dial` nor a `pool.DialConfigResolver`-capable primary pool is provided, the broker is not created and `LISTEN`/`UNLISTEN` statements return SQLSTATE `0A000`. See [Multiplexed `LISTEN` and `NOTIFY`](../../explanation/pooling.md#multiplexed-listen-and-notify).
+
 ## Telemetry settings
 
 Install telemetry dependencies with `pgproxy.Bootstrap` before creating proxy components. Omitted integrations are disabled. Your application keeps providers and clients alive until sessions stop, then flushes and shuts them down.

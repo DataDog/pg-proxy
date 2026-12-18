@@ -112,9 +112,23 @@ A map from the name clients connect to, to its routing.
 | `postgres_msg_buffer_size` | `postgresMsgBufferSize` | `10240` | Bytes of PostgreSQL replies the proxy buffers before it flushes them to the client. |
 | `client_disconnect_timer` | `clientDisconnectTimer` | `false` | How each session checks for a client that disconnects during a backend checkout. `false` starts a goroutine and a ticker for each checkout. `true` keeps one timer for the session and arms it for each checkout. Both check every 100 ms and act the same way on a disconnect. |
 | `reply_buffer_pool` | `replyBufferPool` | `false` | `true` lets a reply of 512 bytes or more continue in a buffer from a pool that all sessions share, so that replies of many rows do not allocate a new buffer each time. `false` keeps one buffer of at most 1 KiB for each session, and a larger reply grows its own buffer. |
+| `listen_notify_enabled` | `listenNotifyEnabled` | `true` | Enable multiplexed `LISTEN`/`UNLISTEN` support using at most one dedicated primary connection per cluster. Set to `false` to disable. |
+| `max_channels_per_db` | `maxChannelsPerDB` | `1000` | Maximum distinct `LISTEN` channels per cluster and per proxy replica, shared by every logical database mapped to that cluster. Zero uses the default. |
+| `max_subscriptions_per_session` | `maxSubscriptionsPerSession` | `100` | Maximum active `LISTEN` channels per client session. Zero uses the default. |
+| `subscriber_queue_max_bytes` | `subscriberQueueMaxBytes` | `4194304` (4 MiB) | Maximum buffered notification bytes per subscribed session before the slow subscriber is evicted with `FATAL 57P01`. Zero uses the default. |
+| `subscriber_max_lag` | `subscriberMaxLag` | `30s` | Maximum age of the oldest unread notification in a subscriber's queue (including time while delivery is paused during a long statement or open transaction) before the subscriber is evicted with `FATAL 57P01`. A positive Go duration string in both YAML and JSON. Empty uses the default. |
+| `listen_notify_max_queue_bytes` | `listenNotifyMaxQueueBytes` | `268435456` (256 MiB) | Proxy-wide maximum buffered notification bytes across all subscribed sessions and clusters before subscriber eviction with `FATAL 57P01`. Zero uses the default. |
 | `jwt_auth_enabled` | `jwtAuthEnabled` | `false` | Not supported by the binary; `true` fails startup. |
 
-Negative session limits fail startup. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../how-to/set-pool-limits.md).
+Negative session or numeric `LISTEN`/`NOTIFY` limits fail startup, as do zero, negative, or invalid durations for `shutdown_grace_period` or `subscriber_max_lag`. Session limits are separate from backend pool sizes; see [Set connection and session limits](../../how-to/set-pool-limits.md).
+
+**`LISTEN` / `NOTIFY` scope and burst sizing.** `max_channels_per_db` and the dedicated broker connection are **per cluster and per proxy replica**, shared by every logical database mapped to that cluster (the broker connection sits outside `databases[].max_conns`). Subscriber queues grow dynamically and allocate zero entries while idle, accounting for 48 bytes of overhead plus the channel and payload lengths per queued notification:
+
+- Size `subscriber_queue_max_bytes` above the largest single-session notification burst you expect—including notifications queued during a large transaction commit or while a listener holds an explicit transaction open.
+- Size `subscriber_max_lag` above the longest normal interval before a listening session returns to idle and drains its queue. Lag includes time while delivery is paused during a long statement or open transaction, so even a single notification arriving during one evicts the session with `FATAL 57P01` (and fails the running statement) once its age exceeds `subscriber_max_lag`. Keep it low enough to evict stalled readers, or keep `LISTEN` on dedicated connections.
+- Size `listen_notify_max_queue_bytes` within your proxy memory budget to cover concurrent fan-out bursts across all listening sessions and clusters (roughly expected burst bytes per session multiplied by concurrent listeners). Watch `datadog.pg_proxy.listen_notify.subscriber_queue_high_water_bytes` and `queue_bytes` in [Metrics](../observability/metrics.md#multiplexed-listen-and-notify) to tune these limits.
+
+Because `listen_notify_max_queue_bytes` is a shared proxy-wide counter, reaching it evicts whichever subscriber receives the next notification that fails to reserve space. This can disconnect a fast, healthy listener if a few paused or slow sessions are holding most of the budget (for example, 64 sessions at the default 4 MiB `subscriber_queue_max_bytes` cap fill the 256 MiB global cap). Size `listen_notify_max_queue_bytes` above `expected slow/paused listeners * subscriber_queue_max_bytes`, or keep `LISTEN` on dedicated connections.
 
 ## `users`
 

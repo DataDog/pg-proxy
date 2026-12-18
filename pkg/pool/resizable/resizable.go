@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	pgproxy "github.com/DataDog/pg-proxy"
@@ -26,8 +27,9 @@ const (
 // Resizable wraps one pgxpool.Pool and enforces a dynamic virtual limit on its
 // total physical connections without changing the configured MaxConns ceiling.
 type Resizable struct {
-	pgx  *pgxpool.Pool
-	gate *resizableGate
+	pgx               *pgxpool.Pool
+	gate              *resizableGate
+	baseBeforeConnect func(context.Context, *pgx.ConnConfig) error
 
 	// resizeMu serializes limit changes and recovery resets.
 	resizeMu      sync.Mutex
@@ -55,6 +57,7 @@ func New(ctx context.Context, config *pgxpool.Config, limit int32) (*Resizable, 
 	if err != nil {
 		return nil, err
 	}
+	baseBeforeConnect := config.BeforeConnect
 	pgxConfig := config.Copy()
 	installHooks(pgxConfig, gate)
 	pgx, err := pgxpool.NewWithConfig(ctx, pgxConfig)
@@ -62,11 +65,12 @@ func New(ctx context.Context, config *pgxpool.Config, limit int32) (*Resizable, 
 		return nil, err
 	}
 	r := &Resizable{
-		pgx:           pgx,
-		gate:          gate,
-		reconcileWake: make(chan struct{}, 1),
-		reconcileStop: make(chan struct{}),
-		reconcileDone: make(chan struct{}),
+		pgx:               pgx,
+		gate:              gate,
+		baseBeforeConnect: baseBeforeConnect,
+		reconcileWake:     make(chan struct{}, 1),
+		reconcileStop:     make(chan struct{}),
+		reconcileDone:     make(chan struct{}),
 	}
 	go r.reconcileConnections(r.releaseIdleConnections)
 	return r, nil
@@ -162,6 +166,19 @@ func (r *Resizable) GetPhysicalCeiling() int32 { return r.pgx.Config().MaxConns 
 func (r *Resizable) TotalConnectionsOpen() int32 { return r.gate.getTotalOpenConns() }
 
 func (r *Resizable) Config() *pgxpool.Config { return r.pgx.Config() }
+
+// DialConfig returns a copy of the pool configuration for opening a dedicated
+// connection outside this pool's virtual-limit accounting (such as a
+// LISTEN/NOTIFY broker connection). Any caller-supplied BeforeConnect hook is
+// preserved while Resizable's pool-accounting hooks are stripped.
+func (r *Resizable) DialConfig() *pgxpool.Config {
+	cfg := r.pgx.Config().Copy()
+	cfg.BeforeConnect = r.baseBeforeConnect
+	cfg.AfterConnect = nil
+	cfg.AfterRelease = nil
+	cfg.BeforeClose = nil
+	return cfg
+}
 
 func (r *Resizable) Stat() *pgxpool.Stat { return r.pgx.Stat() }
 
