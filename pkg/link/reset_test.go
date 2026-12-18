@@ -8,6 +8,7 @@ package link
 import (
 	"bytes"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,7 +175,8 @@ func TestChangedColumns(t *testing.T) {
 }
 
 // serveReset answers the first Query with one result per statement, using rows for
-// SELECT statements in order, then reads the Terminate sent at pool close.
+// the audit's SELECT statements in order, then reads the Terminate sent at pool
+// close. The cleanup's SELECT gets only a CommandComplete: the audit ignores it.
 func serveReset(received chan<- pgproto3.FrontendMessage, rows ...[][]byte) func(*pgproto3.Backend) {
 	return func(backend *pgproto3.Backend) {
 		msg, err := backend.Receive()
@@ -184,7 +186,7 @@ func serveReset(received chan<- pgproto3.FrontendMessage, rows ...[][]byte) func
 		received <- msg
 		if q, ok := msg.(*pgproto3.Query); ok {
 			for _, statement := range strings.Split(q.String, "; ") {
-				if strings.HasPrefix(statement, "SELECT ") && len(rows) > 0 {
+				if strings.HasPrefix(statement, "SELECT ") && !slices.Contains(sessionCleanupSQL, statement) && len(rows) > 0 {
 					row := rows[0]
 					rows = rows[1:]
 					fields := make([]pgproto3.FieldDescription, len(row))
@@ -378,7 +380,24 @@ func auditRows(policy ResetPolicy, changed map[string][]byte) (before, baseline 
 	return before, baseline
 }
 
-const testReset = "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL"
+const testReset = "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; " + testCleanup
+
+// testCleanup is the session-object cleanup that ends every reset query.
+const testCleanup = "CLOSE ALL; UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP"
+
+// TestResetStatementsClearSessionObjects checks that both reset queries clear
+// the session objects, and only after RESET ALL, so that a client's settings,
+// such as search_path or statement_timeout, cannot affect the cleanup.
+func TestResetStatementsClearSessionObjects(t *testing.T) {
+	for _, roleManaged := range []bool{false, true} {
+		statements, sql := resetStatements(roleManaged)
+		resetAll := slices.Index(statements, "RESET ALL")
+		require.GreaterOrEqual(t, resetAll, 0, "roleManaged=%v", roleManaged)
+		assert.Equal(t, sessionCleanupSQL, statements[resetAll+1:], "roleManaged=%v", roleManaged)
+		assert.Equal(t, strings.Join(statements, "; "), sql, "roleManaged=%v", roleManaged)
+		assert.NotContains(t, statements, "DISCARD ALL", "DISCARD ALL would drop the proxy's prepared statements")
+	}
+}
 
 func wouldLeak(metrics *recordingMetrics, setting, check string) []int64 {
 	counts, _ := metrics.getCount("datadog.pg_proxy.sessions.connections.reset.would_leak",

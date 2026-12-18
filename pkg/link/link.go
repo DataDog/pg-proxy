@@ -71,8 +71,9 @@ type RoleSession interface {
 	Set(ctx context.Context, conn *pgxpool.Conn, tags []string) (token string, err error)
 	// Reset restores the role before the conn returns to the pool. It must undo
 	// everything Set changed, and a client's SET ROLE or SET SESSION AUTHORIZATION:
-	// after it, Release sends at most RESET ALL, which leaves both in place, and
-	// under config.ResetDynamic or config.ResetOff it may send nothing.
+	// after it, Release sends at most RESET ALL and the session-object cleanup,
+	// which leave both in place, and under config.ResetDynamic or
+	// config.ResetOff it may send nothing.
 	//
 	// Set may not leave the unnamed prepared statement holding its query, as pgx's
 	// exec and describe-exec modes do: on a connection whose last release reset,

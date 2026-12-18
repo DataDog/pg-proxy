@@ -207,11 +207,12 @@ func TestResetModeServerSideGap(t *testing.T) {
 	}
 }
 
-// TestResetModesLeaveCursorsAndSequencesAsAlways checks that audit and dynamic
-// treat held cursors and sequence state exactly as always does: none of them
-// closes or discards them yet. Fixing that (OSQQUERY-823, -826) changes every mode
-// at once, and this test with it.
-func TestResetModesLeaveCursorsAndSequencesAsAlways(t *testing.T) {
+// TestResetModesCloseCursorsAndKeepSequencesAsAlways checks that audit and
+// dynamic treat held cursors and sequence state exactly as always does: each
+// closes a held cursor, which marks a dynamic checkout through its DECLARE, and
+// none discards sequence state yet. Fixing that (OSQQUERY-826) changes every
+// mode at once, and this test with it.
+func TestResetModesCloseCursorsAndKeepSequencesAsAlways(t *testing.T) {
 	require.NoError(t, backend.Exec(t.Context(), "CREATE SEQUENCE IF NOT EXISTS itest_reset_seq"))
 	t.Cleanup(func() { _ = backend.Exec(context.Background(), "DROP SEQUENCE IF EXISTS itest_reset_seq") })
 	for _, mode := range resettingModes {
@@ -225,11 +226,9 @@ func TestResetModesLeaveCursorsAndSequencesAsAlways(t *testing.T) {
 				require.NoError(t, err)
 			})
 			asClient(t, ctx, proxy, func(conn *pgx.Conn) {
-				var row string
-				require.NoError(t, conn.QueryRow(ctx, "FETCH NEXT FROM itest_held").Scan(&row))
-				require.Equal(t, "row of client 1", row)
-				_, err := conn.Exec(ctx, "CLOSE itest_held")
-				require.NoError(t, err)
+				var open int
+				require.NoError(t, conn.QueryRow(ctx, "SELECT count(*) FROM pg_cursors WHERE name = 'itest_held'").Scan(&open))
+				require.Zero(t, open, "the release reset must close client 1's held cursor")
 			})
 
 			var issued int64
