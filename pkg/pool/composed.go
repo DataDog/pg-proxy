@@ -160,23 +160,32 @@ func (p *DirectOnlyPool) Reset() { p.Direct.Reset() }
 // ConnectionPool returns the underlying physical pool.
 func (p *PGXPool) ConnectionPool() ConnectionPool { return p.pool }
 
-// PGXPoolConfig extracts the underlying pgxpool.Config from p when p wraps a
-// PGXPool (directly or via FallbackPool.Primary), or returns nil.
-// Zero-value *pgxpool.Pool stubs used in tests panic inside Config(), so this
-// mirrors Acquire's panic guard until PGXPool drops direct zero-value stubs.
-func PGXPoolConfig(p Pool) (cfg *pgxpool.Config) {
+// connectionPoolDialConfig extracts the underlying pgxpool.Config from connPool,
+// preferring DialConfig() on resizable pools so pool-accounting hooks are not
+// attached. Zero-value *pgxpool.Pool stubs used in tests panic inside Config(),
+// so this mirrors Acquire's panic guard until PGXPool drops direct zero-value stubs.
+func connectionPoolDialConfig(connPool ConnectionPool) (cfg *pgxpool.Config) {
+	if connPool == nil {
+		return nil
+	}
 	defer func() {
 		if recover() != nil {
 			cfg = nil
 		}
 	}()
+	if dc, ok := connPool.(interface{ DialConfig() *pgxpool.Config }); ok {
+		return dc.DialConfig()
+	}
+	return connPool.Config()
+}
+
+// PGXPoolConfig extracts the underlying pgxpool.Config from p when p wraps a
+// PGXPool (directly or via FallbackPool.Primary), or returns nil.
+func PGXPoolConfig(p Pool) *pgxpool.Config {
 	switch p := p.(type) {
 	case *PGXPool:
-		if p != nil && p.pool != nil {
-			if dc, ok := p.pool.(interface{ DialConfig() *pgxpool.Config }); ok {
-				return dc.DialConfig()
-			}
-			return p.pool.Config()
+		if p != nil {
+			return connectionPoolDialConfig(p.pool)
 		}
 	case *FallbackPool:
 		if p != nil {
@@ -184,4 +193,65 @@ func PGXPoolConfig(p Pool) (cfg *pgxpool.Config) {
 		}
 	}
 	return nil
+}
+
+type dialConfigProvider interface {
+	DialConfig() (*pgxpool.Config, error)
+}
+
+// DialConfigResolver returns a function that resolves the current primary's
+// pgxpool.Config on each dial attempt, or nil when p does not expose a dialable
+// configuration. It supports *PGXPool, *FallbackPool (preferring Direct when
+// healthy and falling back to Primary), *DirectOnlyPool, and any Pool
+// implementing DialConfig() (*pgxpool.Config, error).
+func DialConfigResolver(p Pool) func() (*pgxpool.Config, error) {
+	if p == nil {
+		return nil
+	}
+	switch p := p.(type) {
+	case *PGXPool:
+		cfg := PGXPoolConfig(p)
+		if cfg == nil {
+			return nil
+		}
+		return func() (*pgxpool.Config, error) {
+			return cfg, nil
+		}
+	case *DirectOnlyPool:
+		if p == nil || p.Direct == nil {
+			return nil
+		}
+		if dc, ok := p.Direct.(dialConfigProvider); ok {
+			return dc.DialConfig
+		}
+		return nil
+	case *FallbackPool:
+		if p == nil {
+			return nil
+		}
+		var directFn func() (*pgxpool.Config, error)
+		if p.Direct != nil {
+			if dc, ok := p.Direct.(dialConfigProvider); ok {
+				directFn = dc.DialConfig
+			}
+		}
+		primaryFn := DialConfigResolver(p.Primary)
+		if directFn == nil {
+			return primaryFn
+		}
+		if primaryFn == nil {
+			return directFn
+		}
+		return func() (*pgxpool.Config, error) {
+			if cfg, err := directFn(); err == nil && cfg != nil {
+				return cfg, nil
+			}
+			return primaryFn()
+		}
+	default:
+		if dc, ok := p.(dialConfigProvider); ok {
+			return dc.DialConfig
+		}
+		return nil
+	}
 }

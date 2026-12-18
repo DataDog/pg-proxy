@@ -84,3 +84,144 @@ func TestPGXPoolConfigPrefersDialConfig(t *testing.T) {
 	assert.Equal(t, 1, called)
 	assert.Zero(t, res.TotalConnectionsOpen())
 }
+
+type stubDialPool struct {
+	stubPool
+	cfg *pgxpool.Config
+	err error
+}
+
+func (p *stubDialPool) DialConfig() (*pgxpool.Config, error) {
+	return p.cfg, p.err
+}
+
+type dialConfigTestInstance struct {
+	*Instance
+}
+
+func (i *dialConfigTestInstance) HealthCheck() {}
+
+func newTestDirectInstance(t *testing.T, addr, dsn string, healthy bool) *dialConfigTestInstance {
+	t.Helper()
+	rawCfg, err := pgxpool.ParseConfig(dsn)
+	require.NoError(t, err)
+	rawCfg.MaxConns = 4
+	res, err := resizable.New(t.Context(), rawCfg, 1)
+	require.NoError(t, err)
+	t.Cleanup(res.Close)
+
+	inst := NewInstance(InstanceConfig{
+		Address:          addr,
+		Database:         "test",
+		ConnectionString: dsn,
+		PoolFactory: func(context.Context, string) (ConnectionPool, error) {
+			return res, nil
+		},
+	})
+	require.True(t, inst.EnsurePool(t.Context()))
+	inst.SetHealthy(healthy)
+	return &dialConfigTestInstance{Instance: inst}
+}
+
+func TestDialConfigResolver(t *testing.T) {
+	t.Run("nil and uninitialized pools return nil", func(t *testing.T) {
+		assert.Nil(t, DialConfigResolver(nil))
+		assert.Nil(t, DialConfigResolver(&stubPool{}))
+		assert.Nil(t, DialConfigResolver(NewPGXPool(&pgxpool.Pool{}, PGXHooks{})))
+		assert.Nil(t, DialConfigResolver(&DirectOnlyPool{Direct: &stubDirectPool{}}))
+	})
+
+	t.Run("PGXPool returns static dial config", func(t *testing.T) {
+		rawCfg, err := pgxpool.ParseConfig("postgres://pgx-host:5432/app")
+		require.NoError(t, err)
+		res, err := resizable.New(t.Context(), rawCfg, 1)
+		require.NoError(t, err)
+		t.Cleanup(res.Close)
+
+		resolve := DialConfigResolver(NewPGXPool(res, PGXHooks{}))
+		require.NotNil(t, resolve)
+		cfg, err := resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "pgx-host", cfg.ConnConfig.Host)
+	})
+
+	t.Run("DirectOnlyPool with CloudPool resolves current healthy leader", func(t *testing.T) {
+		inst1 := newTestDirectInstance(t, "10.0.0.1:5432", "postgres://leader1:5432/app", true)
+		inst2 := newTestDirectInstance(t, "10.0.0.2:5432", "postgres://leader2:5432/app", false)
+
+		cp := NewCloudPool(CloudPoolConfig{
+			Direct: NewDirectRuntime(DirectRuntimeConfig{DatabaseHost: "cluster"}),
+			Instances: map[string]PostgresInstance{
+				"10.0.0.1:5432": inst1,
+				"10.0.0.2:5432": inst2,
+			},
+		})
+		t.Cleanup(cp.ClosePools)
+
+		resolve := DialConfigResolver(&DirectOnlyPool{Direct: cp})
+		require.NotNil(t, resolve)
+
+		cfg, err := resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "leader1", cfg.ConnConfig.Host)
+
+		// Failover to inst2 updates subsequent dial resolution.
+		inst1.SetHealthy(false)
+		inst2.SetHealthy(true)
+		cp.RefreshHealthy()
+
+		cfg, err = resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "leader2", cfg.ConnConfig.Host)
+
+		// No healthy instances returns ErrNoHealthyInstances.
+		inst2.SetHealthy(false)
+		cp.RefreshHealthy()
+
+		_, err = resolve()
+		require.ErrorIs(t, err, ErrNoHealthyInstances)
+	})
+
+	t.Run("FallbackPool prefers Direct when healthy and falls back to Primary", func(t *testing.T) {
+		primaryCfg, err := pgxpool.ParseConfig("postgres://primary-vip:5432/app")
+		require.NoError(t, err)
+		primaryRes, err := resizable.New(t.Context(), primaryCfg, 1)
+		require.NoError(t, err)
+		t.Cleanup(primaryRes.Close)
+
+		inst := newTestDirectInstance(t, "10.0.0.1:5432", "postgres://direct-leader:5432/app", true)
+		dr := NewDirectRuntime(DirectRuntimeConfig{DatabaseHost: "cluster"})
+		dr.State().Store("10.0.0.1:5432", inst)
+		dr.RefreshHealthy()
+		t.Cleanup(dr.ClosePools)
+
+		fb := &FallbackPool{
+			Primary: NewPGXPool(primaryRes, PGXHooks{}),
+			Direct:  dr,
+		}
+		resolve := DialConfigResolver(fb)
+		require.NotNil(t, resolve)
+
+		cfg, err := resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "direct-leader", cfg.ConnConfig.Host)
+
+		// When direct has no healthy instances, fall back to Primary.
+		inst.SetHealthy(false)
+		dr.RefreshHealthy()
+
+		cfg, err = resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "primary-vip", cfg.ConnConfig.Host)
+	})
+
+	t.Run("custom Pool implementing DialConfig", func(t *testing.T) {
+		wantCfg, err := pgxpool.ParseConfig("postgres://custom:5432/app")
+		require.NoError(t, err)
+		resolve := DialConfigResolver(&stubDialPool{cfg: wantCfg})
+		require.NotNil(t, resolve)
+		cfg, err := resolve()
+		require.NoError(t, err)
+		assert.Equal(t, "custom", cfg.ConnConfig.Host)
+	})
+}

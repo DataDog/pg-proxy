@@ -7,6 +7,7 @@ package pool
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -96,6 +97,37 @@ func (r *DirectRuntime) AcquireOnce(ctx context.Context) (*pgxpool.Conn, int, er
 	}
 	conn, err := instance.AcquireConnection(ctx)
 	return conn, index, err
+}
+
+// DialConfig returns a pgxpool.Config suitable for dialing a dedicated
+// connection to a currently healthy instance managed by this runtime.
+// When the instance wraps a resizable pool, DialConfig() is preferred over
+// Config() so pool-accounting hooks are not attached.
+func (r *DirectRuntime) DialConfig() (*pgxpool.Config, error) {
+	if r == nil || r.state == nil {
+		return nil, ErrNoHealthyInstances
+	}
+	address, _, err := r.state.NextHealthyAddress(r.databaseHost)
+	if err != nil {
+		return nil, err
+	}
+	instance, ok := r.state.Load(address)
+	if !ok {
+		return nil, &InstanceNotFoundError{Address: address, DatabaseHost: r.databaseHost}
+	}
+	provider, ok := instance.(interface{ Pool() ConnectionPool })
+	if !ok {
+		return nil, fmt.Errorf("direct pool instance %s does not expose a connection pool", address)
+	}
+	connPool := provider.Pool()
+	if connPool == nil {
+		return nil, fmt.Errorf("pool not initialized for instance %s", address)
+	}
+	cfg := connectionPoolDialConfig(connPool)
+	if cfg == nil {
+		return nil, fmt.Errorf("dial config unavailable for instance %s", address)
+	}
+	return cfg, nil
 }
 
 // CheckHealth updates all instance health in parallel.
