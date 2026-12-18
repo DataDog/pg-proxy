@@ -67,10 +67,12 @@ for recovery. Each credential waits for all eligible IPs before evaluating its
 routing result, but neither that decision nor the next routing tick waits for
 the banned IPs. At most one recovery poll runs per credential.
 
-Disabling a credential publishes its disabled observation immediately. Once its
-checker is idle, the worker detaches its old probe pools and closes them in the
-background, so cleanup cannot delay enabled credentials. Re-enabling creates new
-pools that are separate from any old pools still closing.
+Applying a valid checks disable publishes the credential's disabled observation
+immediately and rejects availability results from earlier rounds. After
+re-enable, availability waits for the credential's first complete SQL round.
+Once the disabled checker is idle, the worker detaches its probe pools and
+closes them in the background, so cleanup cannot delay enabled credentials.
+Re-enabling creates new pools that are separate from any old pools still closing.
 
 For raw comparisons, a completed poll replaces the credential's previous complete
 snapshot, including old successes becoming errors. Each completed routing poll
@@ -84,8 +86,8 @@ separate routing, availability, and raw-comparison behavior.
 
 These results feed SQL/Patroni comparison metrics and, when SQL routing is enabled,
 routing decisions. Availability subscribers can hear about a successful primary
-earlier, as soon as that probe finishes. Routing still requires complete coverage
-of the eligible IPs and the decision rules below.
+earlier, as soon as that probe finishes during steady operation. Routing
+requires complete coverage of the eligible IPs and the decision rules below.
 
 ### Combining results
 
@@ -250,19 +252,24 @@ window. Clearing a ban emits an unban with reason `routing_mode_changed`. Shadow
 checks can record new diagnostic bans while routing is off, but these cannot
 filter Patroni and are cleared again on enable.
 
-Routing-flag evaluations are ordered by when they start. An older evaluation cannot
-overwrite a newer completed evaluation; an invalid evaluation keeps the last
-accepted routing mode. Each mode change also advances a routing generation.
-Per-credential checks evaluations use their own ordering boundary, so an older
-checks disable cannot invalidate a newer enable. If a checks evaluation fails,
-its cached value controls whether to probe, while the last valid value controls
-routing. A probe started with checks disabled for routing can update DNS
-retention and report availability and comparisons, even if a valid enable
-arrives before it completes.
-Polls capture that generation before discovery/probing. Old completions remain
-available to raw SQL comparisons, but cannot select routes or mutate bans, even
-after an off/on cycle. Routing aggregates exclude other credentials' snapshots
-from older generations too.
+A background loop reads the routing flag for each host and the checks flag for
+each credential on the SQL check cadence. Each host allows one routing flag
+read in flight across credential replacement. Each credential allows one checks
+flag read in flight. Patroni and SQL polls use the latest applied flag results
+while reads are in progress. A new credential with a checks flag waits for its
+first evaluation before scheduling probes or publishing availability. Invalid
+routing reads preserve the last valid result. If a checks read fails, its cached
+value controls whether to probe and the last valid value determines routing
+authority. A diagnostic probe can update DNS retention and report comparisons
+even if a valid enable arrives before it completes. Availability after re-enable
+requires a fresh, complete round.
+
+Routing decisions and bans use only SQL polls scheduled at or after the current
+routing mode took effect. The same cutoff applies to in-flight polls and cached
+snapshots from other credentials. Older completions can still update DNS
+retention and raw comparisons. The cutoff applies even when Patroni has kept
+the same leader across the transition. Patroni's observed leader-change time
+also survives flag changes.
 
 Re-enabling preserves unfiltered Patroni routing until a fresh complete SQL
 decision can take over. Partial and recovery polls can update bans during the
@@ -274,8 +281,8 @@ routing again; neither can reuse pre-transition evidence.
 After enable, routing timing waits for fresh SQL evidence agreeing with a unique
 Patroni leader. That agreement establishes a baseline and emits no comparison.
 Subsequent failovers are timed normally, so off-mode time and the enable handoff
-cannot become a downtime or speedup sample. A queued routing comparison from an
-older generation is discarded before hook delivery.
+cannot become a downtime or speedup sample. Queued routing comparisons expire
+when the mode changes.
 
 ### Examples and limits
 
@@ -362,10 +369,11 @@ on this tick still reports writable immediately. This availability update does
 not create a complete raw comparison or count as a missed scheduling tick.
 Availability waits for the probe results it needs, but not for routing flag
 evaluation or routing/comparison callbacks. The complete poll publishes no
-second availability observation after an early writable result. Disabled checks
-publish their disabled observation without reserving a routing poll or waiting
-for recovery. Probe pools are released when the checker is idle; a busy checker
-is retried on the next disabled tick so cleanup cannot block new routing probes.
+second availability observation after an early writable result. The first round
+after re-enable waits for both halves when probes are split. Applying a valid
+disable publishes an observation without waiting for recovery. Probe pools are
+released when the checker is idle. A busy checker is retried on the next
+disabled tick so cleanup cannot block new routing probes.
 
 Each credential's routing snapshot captures the banned IPs it skipped. Another
 credential unbanning an IP does not fill that gap: a new normal routing poll
@@ -461,9 +469,8 @@ at 5s instead, their durations are 1s and 4s: a 75% reduction. A slower hybrid
 selection keeps its negative percentage.
 
 Hybrid timestamps are captured when the worker replaces the client routing
-snapshot, before notifying subscribers. Time spent waiting for flag evaluation
-or the publication lock is not counted as an outage while the old route remains
-healthy. Patroni timestamps remain probe observations, and the independent SQL
+snapshot, before notifying subscribers. The old route remains healthy while
+waiting for the publication lock, so this wait does not count as an outage. Patroni timestamps remain probe observations, and the independent SQL
 comparison keeps its probe-completion timestamps. Small negative speedups are
 possible when hybrid publishes just after Patroni reports the same leader.
 

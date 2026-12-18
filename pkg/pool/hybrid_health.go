@@ -53,7 +53,7 @@ type LeaderRoutingComparison struct {
 }
 
 type hybridRoutingDecision struct {
-	routingGeneration uint64
+	timingModeChangedAt time.Time
 	// Capture the mode with the decision; hooks run after the policy lock is released.
 	routingEnabled bool
 	routingResult  string
@@ -164,8 +164,6 @@ func (p *hybridHealthPolicy) setRoutingEnabled(enabled bool) []SQLRoutingBanChan
 		p.sqlNoPrimaryAt = time.Time{}
 		p.patroniRecoveryActive = false
 		p.patroniRecoveryAt = time.Time{}
-		p.lastPatroniLeader, _ = singleHealthyIP(p.patroniHealth)
-		p.patroniLeaderChangedAt = time.Time{}
 	}
 	p.routingEnabled = enabled
 	return changes

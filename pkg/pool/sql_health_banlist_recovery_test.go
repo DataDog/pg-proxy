@@ -495,7 +495,7 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	target := health.sqlTargetValues()[0]
 	var enabled atomic.Bool
 	enabled.Store(true)
-	target.checksEnabled = func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(enabled.Load()) }
+	target.checksFlag = newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation { return validSQLHealthFeatureFlag(enabled.Load()) })
 	subscriber, err := health.SubscribeSQLHealth(updates)
 	require.NoError(t, err)
 	t.Cleanup(subscriber.Close)
@@ -518,6 +518,7 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	probe.startOnce = map[string]*sync.Once{formerLeader: {}}
 	probe.mu.Unlock()
 	group := w.sqlHealthGroups()[0]
+	w.refreshSQLFlags(group, false)
 	w.runSQLHealthGroup(group, time.Now(), false)
 	select {
 	case <-started:
@@ -527,6 +528,7 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	require.True(t, receiveSQLHealthObservation(t, subscriber).Writable)
 	require.Eventually(t, func() bool { return !target.sqlRoundRunning() }, time.Second, time.Millisecond)
 	enabled.Store(false)
+	w.refreshSQLFlags(group, false)
 	w.runSQLHealthGroup(group, time.Now(), false)
 	require.True(t, receiveSQLHealthObservation(t, subscriber).Disabled, "disable notification must not wait for recovery")
 	require.False(t, target.sqlRoundRunning(), "disabled cleanup must not reserve routing")
@@ -534,6 +536,7 @@ func TestDisableDoesNotWaitForRecoveryOrReserveRouting(t *testing.T) {
 	target.sqlCheckMu.RUnlock()
 	before := probe.callCount(replacement)
 	enabled.Store(true)
+	w.refreshSQLFlags(group, false)
 	w.runSQLHealthGroup(group, time.Now(), false)
 	require.Eventually(t, func() bool { return probe.callCount(replacement) > before }, time.Second, time.Millisecond)
 }
@@ -577,10 +580,11 @@ func TestDisabledPoolCleanupDoesNotDelayEnabledProbes(t *testing.T) {
 		checker: NewSQLHealthChecker(context.Background(), SQLHealthCheckPoolsConfig{}, SQLHealthCheckerConfig{
 			Pools: pools, Prober: &poolCreatingSQLHealthProber{pools: pools},
 		}),
-		connStringForIP: func(string) string { return testSQLHealthCheckConnString },
-		checksEnabled: func(context.Context) SQLHealthFeatureFlagEvaluation {
+		connStringForIP:     func(string) string { return testSQLHealthCheckConnString },
+		checksFlagEvaluated: true,
+		checksFlag: newSQLFlagReader(func(context.Context) SQLHealthFeatureFlagEvaluation {
 			return validSQLHealthFeatureFlag(checksEnabled.Load())
-		},
+		}),
 	}
 	before := probe.callCount(ip)
 	group := sqlHealthGroup{poolHealth: health, targets: []*sqlHealthTarget{enabled, disabled}}
@@ -612,7 +616,7 @@ func TestDisabledPoolCleanupDoesNotDelayEnabledProbes(t *testing.T) {
 }
 
 func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
-	for _, stage := range []string{"routing_flag", "routing_callback", "comparison_callback"} {
+	for _, stage := range []string{"routing_callback", "comparison_callback"} {
 		t.Run(stage, func(t *testing.T) {
 			const formerLeader, standby = "192.0.2.1", "192.0.2.2"
 			w, health, probe, updates := newSQLRecoveryWorker(t, formerLeader, standby)
@@ -636,11 +640,6 @@ func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			switch stage {
-			case "routing_flag":
-				health.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
-					block()
-					return validSQLHealthFeatureFlag(true)
-				}
 			case "routing_callback":
 				w.sqlHooks.Iteration = func(SQLIteration, []string) { block() }
 			case "comparison_callback":
@@ -663,7 +662,7 @@ func TestSplitAvailabilityDoesNotWaitForCallbacks(t *testing.T) {
 			require.True(t, target.tryStartSQLRound(now))
 			go func() {
 				defer close(done)
-				w.checkSQLHealthWithRecovery(target, 0, 0, now, []string{formerLeader, standby}, map[string]struct{}{formerLeader: {}, standby: {}}, false)
+				w.checkSQLHealthWithRecovery(target, 0, now, []string{formerLeader, standby}, map[string]struct{}{formerLeader: {}, standby: {}}, false)
 			}()
 			select {
 			case <-entered:

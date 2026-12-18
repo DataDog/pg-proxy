@@ -15,8 +15,8 @@ import (
 // checkSQLHealthWithRecovery lets routing wait only for eligible candidates. Each credential
 // has at most one independent recovery poll. Raw comparisons still wait for both halves of
 // their original poll, and a late raw completion never publishes an older routing decision.
-func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, generation, routingGeneration uint64, scheduledAt time.Time, ips []string, resolvedSet map[string]struct{}, waitForRecovery bool) bool {
-	policy, _ := target.poolHealth.routingPolicy()
+func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, generation uint64, scheduledAt time.Time, ips []string, resolvedSet map[string]struct{}, waitForRecovery bool) bool {
+	policy := target.poolHealth.routingPolicy()
 	if policy == nil {
 		return false
 	}
@@ -51,15 +51,8 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 
 	var writable atomic.Bool
 	onResult := func(result SQLHealthCheckResult) {
-		if !result.HealthyPrimary() || !writable.CompareAndSwap(false, true) {
-			return
-		}
-		target.poolHealth.sqlComparisonMu.Lock()
-		valid := target.acceptsSQLRoundLocked(generation)
-		target.poolHealth.sqlComparisonMu.Unlock()
-		if valid {
-			target.markSQLRoundWritable(scheduledAt)
-			target.publishSQLHealth(SQLHealthObservation{ScheduledAt: scheduledAt, ObservedAt: time.Now(), Writable: true})
+		if result.HealthyPrimary() {
+			target.publishSQLRoundWritable(generation, scheduledAt, &writable)
 		}
 	}
 	check := func(candidates []string) (SQLHealthCheckOutcome, time.Time, bool) {
@@ -70,7 +63,6 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 		}
 		target.checker.RetainIPs(ips)
 		outcome := target.checker.Check(context.Background(), candidates, target.connStringForIP, target.poolHealth.patroniHealthState.Snapshot().Health, target.tags, onResult)
-		outcome.routingGeneration = routingGeneration
 		return outcome, time.Now(), true
 	}
 	type completedPoll struct {
@@ -98,12 +90,7 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 	// This tick has no full-poll completion when an older recovery is still busy.
 	// Report its incomplete availability rather than retaining an earlier writable result.
 	if !startRecovery && ok && !writable.Load() {
-		target.poolHealth.sqlComparisonMu.Lock()
-		valid := target.acceptsSQLRoundLocked(generation)
-		target.poolHealth.sqlComparisonMu.Unlock()
-		if valid {
-			publishMissedSQLAvailability(target, scheduledAt)
-		}
+		publishMissedSQLAvailability(target, generation, scheduledAt)
 	}
 	if startRecovery {
 		finish := func() {
@@ -111,15 +98,8 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 			defer func() { target.recoveryMu.Lock(); target.recoveryRunning = false; target.recoveryMu.Unlock() }()
 			recovered := <-recoveryResults
 			combined := aggregateSQLHealthCheckOutcomes([]SQLHealthCheckOutcome{routingOutcome, recovered.outcome}).Outcome
-			combined.routingGeneration = routingGeneration
 			if ok && recovered.ok && !writable.Load() {
-				target.poolHealth.sqlComparisonMu.Lock()
-				valid := target.acceptsSQLRoundLocked(generation) &&
-					!target.poolHealth.sqlComparisonLatest[target].ScheduledAt.After(scheduledAt)
-				target.poolHealth.sqlComparisonMu.Unlock()
-				if valid {
-					target.publishSQLHealth(newSQLHealthObservation(scheduledAt, time.Now(), combined))
-				}
+				target.publishSQLAvailability(generation, newSQLHealthObservation(scheduledAt, time.Now(), combined), true)
 			}
 			// Comparison reporting and the next recovery still wait for both halves to be applied.
 			<-recoveryProcessed

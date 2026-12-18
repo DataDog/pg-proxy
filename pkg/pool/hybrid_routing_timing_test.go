@@ -6,8 +6,6 @@
 package pool
 
 import (
-	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -139,15 +137,9 @@ func TestHybridTimingUsesWorkerPublication(t *testing.T) {
 				completeSQL("")
 			}
 			outageStartedAt := s.hybridPolicy.routingDowntimeStartedAt
-			flagEntered, releaseFlag, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(releaseFlag) }) }
-			t.Cleanup(release)
-			s.routingEnabledFn = func(context.Context) SQLHealthFeatureFlagEvaluation {
-				close(flagEntered)
-				<-releaseFlag
-				return validSQLHealthFeatureFlag(true)
-			}
+			assert.Equal(t, transition == "SQL removes leader", s.IsHealthy(oldIP))
+			s.state.mu.Lock()
+			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				switch transition {
@@ -159,20 +151,27 @@ func TestHybridTimingUsesWorkerPublication(t *testing.T) {
 					w.applyPatroniHealth(s, map[string]bool{oldIP: false, newIP: true}, nil, ips, time.Now())
 				}
 			}()
-			select {
-			case <-flagEntered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("routing flag evaluation did not start")
-			}
-			assert.Equal(t, transition == "SQL removes leader", s.IsHealthy(oldIP))
+			reachedPublication := assert.Eventually(t, func() bool {
+				p := s.hybridPolicy
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				switch transition {
+				case "SQL removes leader":
+					return !p.sqlNoPrimaryAt.IsZero()
+				case "SQL selects replacement":
+					return p.awaitingPatroniLeader == newIP
+				default:
+					return p.patroniRecoveryActive
+				}
+			}, time.Second, time.Millisecond)
 			boundary := time.Now()
-			release()
+			s.state.mu.Unlock()
+			require.True(t, reachedPublication)
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Second):
 				t.Fatal("routing publication did not finish")
 			}
-			s.routingEnabledFn = nil
 			if transition == "SQL removes leader" {
 				assert.False(t, s.hybridPolicy.routingDowntimeStartedAt.Before(boundary), "downtime cannot start while the old route is still healthy")
 				assert.True(t, s.sqlComparisonLatest[target].ObservedAt.Before(boundary), "raw SQL must retain probe completion time")
