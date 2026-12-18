@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -49,7 +50,7 @@ func countBrokerConns(t *testing.T, ctx context.Context, appName string) int {
 	var count int
 	err = conn.QueryRow(ctx,
 		"SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
-		appName+"-pubsub",
+		appName+"-listen-notify",
 	).Scan(&count)
 	require.NoError(t, err)
 	return count
@@ -420,7 +421,7 @@ func TestListenNotifyBrokerDisconnectEvictsAndRedials(t *testing.T) {
 	defer admin.Close(context.Background())
 	_, err = admin.Exec(ctx,
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
-		appName+"-pubsub",
+		appName+"-listen-notify",
 	)
 	require.NoError(t, err)
 
@@ -526,4 +527,129 @@ func TestListenNotifyGuardrails(t *testing.T) {
 	var n int
 	require.NoError(t, c1.QueryRow(ctx, "SELECT 1").Scan(&n))
 	require.Equal(t, 1, n)
+}
+
+// TestListenNotifyBurst10kInSingleTx verifies that default dynamic byte-capped
+// subscriber queues deliver a 10,000-notification burst from a single
+// transaction in order with zero disconnects, both to 1 listener and fanned out
+// to 50 concurrent listeners over a single broker connection.
+func TestListenNotifyBurst10kInSingleTx(t *testing.T) {
+	const (
+		appName    = "itest-listen-burst"
+		burstCount = 10000
+	)
+	proxy := itest.MustStartProxy(t, proxyConfigWithAppName(appName))
+
+	t.Run("1_listener", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		listener, err := proxy.Connect(ctx, dbDefault, itest.PostgresUser)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = listener.Close(context.Background()) })
+
+		_, err = listener.Exec(ctx, "LISTEN burst_ch")
+		require.NoError(t, err)
+		require.Equal(t, 1, countBrokerConns(t, ctx, appName))
+
+		recvErrCh := make(chan error, 1)
+		go func() {
+			for i := 1; i <= burstCount; i++ {
+				n, err := listener.WaitForNotification(ctx)
+				if err != nil {
+					recvErrCh <- fmt.Errorf("notification %d/%d: %w", i, burstCount, err)
+					return
+				}
+				if n.Channel != "burst_ch" {
+					recvErrCh <- fmt.Errorf("notification %d: unexpected channel %q", i, n.Channel)
+					return
+				}
+				want := strconv.Itoa(i)
+				if n.Payload != want {
+					recvErrCh <- fmt.Errorf("notification %d: got payload %q, want %q", i, n.Payload, want)
+					return
+				}
+			}
+			recvErrCh <- nil
+		}()
+
+		notifier, err := proxy.Connect(ctx, dbDefault, itest.PostgresUser)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = notifier.Close(context.Background()) })
+
+		tx, err := notifier.Begin(ctx)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "SELECT pg_notify('burst_ch', g::text) FROM generate_series(1, 10000) g")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit(ctx))
+
+		require.NoError(t, <-recvErrCh)
+		require.Equal(t, 1, countBrokerConns(t, ctx, appName))
+	})
+
+	t.Run("50_listeners", func(t *testing.T) {
+		const numListeners = 50
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		listeners := make([]*pgx.Conn, numListeners)
+		for i := range numListeners {
+			conn, err := proxy.Connect(ctx, dbDefault, itest.PostgresUser)
+			require.NoError(t, err)
+			listeners[i] = conn
+			t.Cleanup(func() { _ = conn.Close(context.Background()) })
+		}
+
+		var subWG sync.WaitGroup
+		subErrs := make([]error, numListeners)
+		for i, conn := range listeners {
+			subWG.Go(func() {
+				_, subErrs[i] = conn.Exec(ctx, "LISTEN burst_ch_multi")
+			})
+		}
+		subWG.Wait()
+		for i, err := range subErrs {
+			require.NoError(t, err, "listener %d failed LISTEN", i)
+		}
+		require.Equal(t, 1, countBrokerConns(t, ctx, appName))
+
+		var recvWG sync.WaitGroup
+		recvErrs := make([]error, numListeners)
+		for i, conn := range listeners {
+			recvWG.Go(func() {
+				for j := 1; j <= burstCount; j++ {
+					n, err := conn.WaitForNotification(ctx)
+					if err != nil {
+						recvErrs[i] = fmt.Errorf("listener %d notification %d/%d: %w", i, j, burstCount, err)
+						return
+					}
+					if n.Channel != "burst_ch_multi" {
+						recvErrs[i] = fmt.Errorf("listener %d notification %d: unexpected channel %q", i, j, n.Channel)
+						return
+					}
+					want := strconv.Itoa(j)
+					if n.Payload != want {
+						recvErrs[i] = fmt.Errorf("listener %d notification %d: got payload %q, want %q", i, j, n.Payload, want)
+						return
+					}
+				}
+			})
+		}
+
+		notifier, err := proxy.Connect(ctx, dbDefault, itest.PostgresUser)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = notifier.Close(context.Background()) })
+
+		tx, err := notifier.Begin(ctx)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "SELECT pg_notify('burst_ch_multi', g::text) FROM generate_series(1, 10000) g")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit(ctx))
+
+		recvWG.Wait()
+		for i, err := range recvErrs {
+			require.NoError(t, err, "listener %d failed receiving burst", i)
+		}
+		require.Equal(t, 1, countBrokerConns(t, ctx, appName))
+	})
 }
