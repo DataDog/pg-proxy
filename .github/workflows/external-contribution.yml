@@ -3,7 +3,7 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/)
 # Copyright 2026-Present Datadog, Inc.
 
-name: Label external contributions
+name: Label pull requests
 
 on:
   schedule:
@@ -15,10 +15,11 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: external-contribution-labeler
+  group: pull-request-labeler
 
 jobs:
-  label:
+  external:
+    name: Label external contributions
     # Install a GitHub App with organization Members: read and access to this
     # repository. Set its client ID as a variable and its private key as a secret.
     if: >-
@@ -51,3 +52,25 @@ jobs:
               apiURL: process.env.GITHUB_API_URL,
               membershipToken: process.env.MEMBERSHIP_TOKEN,
             })
+
+  waiting-on:
+    name: Label who acts next
+    if: >-
+      github.event_name == 'schedule' ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reconcile waiting-on labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const labelWaitingOn = require('./.github/contribution-labeler/waiting-on.cjs')
+            await labelWaitingOn({ github, repo: context.repo })

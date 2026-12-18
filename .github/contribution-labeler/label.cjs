@@ -3,7 +3,13 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/)
 // Copyright 2026-Present Datadog, Inc.
 
-const label = 'external';
+const { ensureLabel, removeLabel } = require('./labels.cjs');
+
+const label = {
+  name: 'external',
+  color: '1d76db',
+  description: 'Opened by a contributor outside the organization',
+};
 
 async function isMember(fetchMembership, apiURL, org, username, token) {
   const url = `${apiURL}/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(username)}`;
@@ -24,33 +30,6 @@ async function isMember(fetchMembership, apiURL, org, username, token) {
     return false;
   }
   throw new Error(`Organization membership check returned HTTP ${response.status}`);
-}
-
-async function ensureLabel(issues, repo) {
-  try {
-    await issues.getLabel({ ...repo, name: label });
-    return;
-  } catch (error) {
-    if (error.status !== 404) {
-      throw error;
-    }
-  }
-
-  try {
-    await issues.createLabel({
-      ...repo,
-      name: label,
-      color: '1d76db',
-      description: 'Opened by a contributor outside the organization',
-    });
-  } catch (error) {
-    const alreadyExists = error.status === 422 && error.response?.data?.errors?.some(
-      (detail) => detail.code === 'already_exists',
-    );
-    if (!alreadyExists) {
-      throw error;
-    }
-  }
 }
 
 module.exports = async function labelExternalContributions({
@@ -75,25 +54,21 @@ module.exports = async function labelExternalContributions({
       membership.set(username, await isMember(fetchMembership, apiURL, repo.owner, username, membershipToken));
     }
     const external = !membership.get(username);
-    const hasLabel = pull.labels.some(({ name }) => name.toLowerCase() === label);
+    const hasLabel = pull.labels.some(({ name }) => name.toLowerCase() === label.name);
     if (external !== hasLabel) {
       changes.push({ number: pull.number, external });
     }
   }
 
   if (changes.some(({ external }) => external)) {
-    await ensureLabel(issues, repo);
+    await ensureLabel(issues, repo, label);
   }
   for (const { number, external } of changes) {
     const pull = { ...repo, issue_number: number };
     if (external) {
-      await issues.addLabels({ ...pull, labels: [label] });
+      await issues.addLabels({ ...pull, labels: [label.name] });
     } else {
-      await issues.removeLabel({ ...pull, name: label }).catch((error) => {
-        if (error.status !== 404) {
-          throw error;
-        }
-      });
+      await removeLabel(issues, pull, label.name);
     }
   }
 };
