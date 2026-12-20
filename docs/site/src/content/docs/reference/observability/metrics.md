@@ -124,7 +124,7 @@ These are selected measurements, not an exhaustive count of all lost replay work
 
 ## Multiplexed `LISTEN` and `NOTIFY`
 
-These metrics use the prefix `datadog.pg_proxy.listen_notify.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>` (except `rejected` with `reason:unsupported_backend`, which is emitted through the session metric client with the session's tags). The gauges are updated on subscription and connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
+These metrics use the prefix `datadog.pg_proxy.listen_notify.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>` (except `rejected` with `reason:unsupported_backend` or `reason:disabled`, which is emitted through the session metric client with the session's tags). The gauges are updated on subscription and connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
 
 | Name after prefix | Type | Tags | Measurement |
 | --- | --- | --- | --- |
@@ -135,7 +135,7 @@ These metrics use the prefix `datadog.pg_proxy.listen_notify.` and the process-w
 | `subscriber_queue_high_water_bytes` | Distribution | `database`, `database_cluster` | Peak buffered notification bytes reached by a listening session, recorded when the subscriber closes. |
 | `notifications_fanned_out` | Count | `database`, `database_cluster` | Notification deliveries enqueued to subscribed client sessions. |
 | `slow_subscriber_evictions` | Count | `database`, `database_cluster`, `reason:overflow\|global_budget\|lag\|write_error` | Subscribed sessions evicted for exceeding per-subscriber bytes, global queue budget, max lag, or failing a client socket write. |
-| `rejected` | Count | `database`, `database_cluster` (or session tags), `reason:max_channels\|max_subscriptions\|unsupported_backend\|broker_closed` | `LISTEN`/`UNLISTEN` operations rejected by channel/subscription caps, an unsupported backend pool, or a closed broker. |
+| `rejected` | Count | `database`, `database_cluster` (or session tags), `reason:max_channels\|max_subscriptions\|unsupported_backend\|disabled\|broker_closed` | `LISTEN`/`UNLISTEN` operations rejected by channel/subscription caps, an unsupported backend pool, a disabled proxy, or a closed broker. |
 | `broker_disconnects` | Count | `database`, `database_cluster`, `reason:socket_error\|demoted_primary\|heartbeat_timeout\|fatal_error` | Unexpected broker primary connection drops that evicted subscribed sessions. |
 | `broker_connect_attempts` | Count | `database`, `database_cluster`, `outcome:success\|error` | Dedicated broker connection dial attempts. |
 

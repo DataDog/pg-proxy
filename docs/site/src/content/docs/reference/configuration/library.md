@@ -107,7 +107,24 @@ Set `backend.Config.ListenNotify` to a non-nil `*listennotify.Config` to enable 
 | `Dial` | Derived from `cfg.Primary` | Optional `listennotify.DialFunc` opening the dedicated primary connection outside the transaction pool. When omitted, `backend.New` builds `listennotify.NewDynamicPGDialer` from `pool.DialConfigResolver(cfg.Primary)`. |
 | `MetricTags` | `database:<PrimaryDatabaseName>`, `database_cluster:<ClusterName>` | Tags attached to the broker's metrics. |
 
-Call `listennotify.NewQueueBudget(maxBytes)` once at startup and pass the resulting `*listennotify.QueueBudget` into `GlobalQueueBudget` on every cluster's `listennotify.Config` to enforce a single proxy-wide buffered-byte cap across all clusters (non-positive values use `listennotify.DefaultGlobalQueueMaxBytes`, 256 MiB). If `ListenNotify` is non-nil but neither `Dial` nor a `pool.DialConfigResolver`-capable primary pool is provided, the broker is not created and `LISTEN`/`UNLISTEN` statements return SQLSTATE `0A000`. See [Multiplexed `LISTEN` and `NOTIFY`](../../explanation/pooling.md#multiplexed-listen-and-notify).
+Call `listennotify.NewQueueBudget(maxBytes)` once at startup and pass the resulting `*listennotify.QueueBudget` into `GlobalQueueBudget` on every cluster's `listennotify.Config` to enforce a single proxy-wide buffered-byte cap across all clusters (non-positive values use `listennotify.DefaultGlobalQueueMaxBytes`, 256 MiB):
+
+```go
+budget := listennotify.NewQueueBudget(256 << 20) // 256 MiB across all clusters
+
+clusterA := backend.New(backend.Config{
+	ClusterName:         "cluster-a",
+	PrimaryDatabaseName: "app_db",
+	Primary:             primaryPoolA,
+	ListenNotify: &listennotify.Config{
+		GlobalQueueBudget: budget,
+	},
+})
+```
+
+Embedding applications that wrap `*backend.Runtime` in a custom `session.Backend` wrapper must implement `Unwrap() session.Backend` returning the wrapped backend (or implement `session.ListenNotifyBackend` directly) so `Session` can follow the wrapper chain and discover the broker.
+
+When no broker is configured (because `backend.Config.ListenNotify` is `nil`, `listen_notify_enabled` is `false`, or neither `Dial` nor a `pool.DialConfigResolver`-capable primary pool is provided), `LISTEN` returns PostgreSQL error `0A000` (`feature_not_supported`) instead of passing through to a pooled backend, while `UNLISTEN` and `UNLISTEN *` succeed locally as no-ops so driver connection-reset hooks continue working. See [Multiplexed `LISTEN` and `NOTIFY`](../../explanation/pooling.md#multiplexed-listen-and-notify).
 
 ## Telemetry settings
 
