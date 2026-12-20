@@ -2548,47 +2548,179 @@ func (r *pubsubMetricRecorder) countWithTag(name, tag string) int64 {
 	return total
 }
 
-func TestSessionUnsupportedBackendRejectsListenNotify(t *testing.T) {
-	rec := &pubsubMetricRecorder{}
-	t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
+func TestSessionNoBrokerRejectsListenAndHandlesUnlistenLocally(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled bool
+		wantMsg string
+		wantTag string
+	}{
+		{
+			name:    "disabled",
+			enabled: false,
+			wantMsg: "LISTEN is not enabled on this proxy",
+			wantTag: "reason:disabled",
+		},
+		{
+			name:    "unsupported_backend",
+			enabled: true,
+			wantMsg: "LISTEN is enabled but not supported by this backend pool",
+			wantTag: "reason:unsupported_backend",
+		},
+	}
 
-	be := &pubsubTestBackend{enabled: true, broker: nil}
-	fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &pubsubMetricRecorder{}
+			t.Cleanup(pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: rec}))
 
-	// 1. Simple LISTEN returns ERROR 0A000 without touching the pool.
-	fe.Send(&pgproto3.Query{String: "LISTEN events"})
+			be := &pubsubTestBackend{enabled: tc.enabled, broker: nil}
+			fe, clientConn, _, _ := startSessionPair(t, t.Context(), be, 0)
+
+			// 1. Simple LISTEN returns ERROR 0A000 without touching the pool.
+			fe.Send(&pgproto3.Query{String: "LISTEN events"})
+			require.NoError(t, fe.Flush())
+			r := readUntilReady(t, fe, clientConn)
+			require.Len(t, r, 2)
+			errResp := r[0].(*pgproto3.ErrorResponse)
+			require.Equal(t, "ERROR", errResp.Severity)
+			require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
+			require.Equal(t, tc.wantMsg, errResp.Message)
+			require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+			// 2. Mixed UNLISTEN + LISTEN in a single simple query also returns ERROR 0A000.
+			fe.Send(&pgproto3.Query{String: "UNLISTEN events; LISTEN other;"})
+			require.NoError(t, fe.Flush())
+			r = readUntilReady(t, fe, clientConn)
+			require.Len(t, r, 2)
+			errResp = r[0].(*pgproto3.ErrorResponse)
+			require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
+			require.Equal(t, tc.wantMsg, errResp.Message)
+			require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+			// 3. Extended Parse("LISTEN events") + Bind + Execute + Sync returns ERROR 0A000.
+			fe.Send(&pgproto3.Parse{Query: "LISTEN events"})
+			fe.Send(&pgproto3.Bind{})
+			fe.Send(&pgproto3.Execute{})
+			fe.Send(&pgproto3.Sync{})
+			require.NoError(t, fe.Flush())
+			r = readUntilReady(t, fe, clientConn)
+			require.Len(t, r, 2)
+			errResp = r[0].(*pgproto3.ErrorResponse)
+			require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
+			require.Equal(t, tc.wantMsg, errResp.Message)
+			require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+			// 4. Direct Execute on an existing local LISTEN portal returns ERROR 0A000.
+			sc := &scriptedTestClient{recv: []pgproto3.FrontendMessage{&pgproto3.Sync{}}}
+			s := New(Config{Context: t.Context(), Client: sc, Backend: be})
+			s.pubsubPortals = map[string]sessionsql.PubSubOp{"p1": {Kind: sessionsql.PubSubListen, Channel: "ch"}}
+			handled, err := s.handlePubSubMessage(&pgproto3.Execute{Portal: "p1"})
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, pgerrcode.FeatureNotSupported, sc.sent[0].(*pgproto3.ErrorResponse).Code)
+			require.Equal(t, tc.wantMsg, sc.sent[0].(*pgproto3.ErrorResponse).Message)
+
+			// 5. Simple UNLISTEN ch and UNLISTEN * succeed locally with zero checkouts.
+			fe.Send(&pgproto3.Query{String: "UNLISTEN events; UNLISTEN *;"})
+			require.NoError(t, fe.Flush())
+			r = readUntilReady(t, fe, clientConn)
+			require.Len(t, r, 3)
+			require.Equal(t, "UNLISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+			require.Equal(t, "UNLISTEN", string(r[1].(*pgproto3.CommandComplete).CommandTag))
+			require.Equal(t, byte('I'), r[2].(*pgproto3.ReadyForQuery).TxStatus)
+
+			// 6. Extended UNLISTEN ch and UNLISTEN * succeed locally with zero checkouts.
+			for _, sql := range []string{"UNLISTEN events", "UNLISTEN *"} {
+				fe.Send(&pgproto3.Parse{Name: "u1", Query: sql})
+				fe.Send(&pgproto3.Describe{ObjectType: 'S', Name: "u1"})
+				fe.Send(&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "u1"})
+				fe.Send(&pgproto3.Describe{ObjectType: 'P', Name: "p1"})
+				fe.Send(&pgproto3.Execute{Portal: "p1"})
+				fe.Send(&pgproto3.Close{ObjectType: 'S', Name: "u1"})
+				fe.Send(&pgproto3.Sync{})
+				require.NoError(t, fe.Flush())
+				r = readUntilReady(t, fe, clientConn)
+				require.Len(t, r, 8)
+				require.IsType(t, &pgproto3.ParseComplete{}, r[0])
+				require.IsType(t, &pgproto3.ParameterDescription{}, r[1])
+				require.IsType(t, &pgproto3.NoData{}, r[2])
+				require.IsType(t, &pgproto3.BindComplete{}, r[3])
+				require.IsType(t, &pgproto3.NoData{}, r[4])
+				require.Equal(t, "UNLISTEN", string(r[5].(*pgproto3.CommandComplete).CommandTag))
+				require.IsType(t, &pgproto3.CloseComplete{}, r[6])
+				require.Equal(t, byte('I'), r[7].(*pgproto3.ReadyForQuery).TxStatus)
+			}
+
+			require.Zero(t, be.acquires.Load(), "no-broker backend must never forward LISTEN/UNLISTEN to pool")
+			require.Equal(t, int64(4), rec.countWithTag(pgproxy.MetricName(listennotify.MetricRejected), tc.wantTag))
+		})
+	}
+}
+
+type unwrapTestBackend struct {
+	inner Backend
+	tags  []string // intentionally non-comparable to verify cycle guard never panics
+}
+
+func (w unwrapTestBackend) Checkout(ctx context.Context, req LinkRequest) (AcquiredLink, error) {
+	return w.inner.Checkout(ctx, req)
+}
+func (w unwrapTestBackend) LoadShedder() LoadShedder { return w.inner.LoadShedder() }
+func (w unwrapTestBackend) Unwrap() Backend          { return w.inner }
+
+type selfRefTestBackend struct{}
+
+func (b *selfRefTestBackend) Checkout(context.Context, LinkRequest) (AcquiredLink, error) {
+	return AcquiredLink{}, errors.New("unexpected backend checkout")
+}
+func (b *selfRefTestBackend) LoadShedder() LoadShedder { return &passthroughLoadShedder{} }
+func (b *selfRefTestBackend) Unwrap() Backend          { return b }
+
+func TestSessionListenNotifyStateUnwrapsBackendChain(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := listennotify.NewBroker(listennotify.Config{
+		HeartbeatInterval: -1,
+		Dial:              func(ctx context.Context) (listennotify.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	base := &pubsubTestBackend{broker: broker}
+	wrapped := unwrapTestBackend{inner: unwrapTestBackend{inner: base}}
+
+	fe, clientConn, _, _ := startSessionPair(t, t.Context(), wrapped, 0)
+	fe.Send(&pgproto3.Query{String: "LISTEN wrapped_ch"})
 	require.NoError(t, fe.Flush())
 	r := readUntilReady(t, fe, clientConn)
-	require.Len(t, r, 2)
-	errResp := r[0].(*pgproto3.ErrorResponse)
-	require.Equal(t, "ERROR", errResp.Severity)
-	require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
-	require.Equal(t, "LISTEN/UNLISTEN is enabled but not supported by this backend pool", errResp.Message)
-	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+	require.Equal(t, "LISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Zero(t, base.acquires.Load())
 
-	// 2. Extended Parse("UNLISTEN *") + Bind + Execute + Sync returns ERROR 0A000.
-	fe.Send(&pgproto3.Parse{Query: "UNLISTEN *"})
-	fe.Send(&pgproto3.Bind{})
-	fe.Send(&pgproto3.Execute{})
-	fe.Send(&pgproto3.Sync{})
+	fc.push(&pgproto3.NotificationResponse{PID: 7, Channel: "wrapped_ch", Payload: "hello"}, nil)
+	require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	msg, err := fe.Receive()
+	require.NoError(t, err)
+	notif := msg.(*pgproto3.NotificationResponse)
+	require.Equal(t, "wrapped_ch", notif.Channel)
+	require.Equal(t, "hello", notif.Payload)
+
+	fe.Send(&pgproto3.Query{String: "UNLISTEN wrapped_ch"})
 	require.NoError(t, fe.Flush())
 	r = readUntilReady(t, fe, clientConn)
-	require.Len(t, r, 2)
-	errResp = r[0].(*pgproto3.ErrorResponse)
-	require.Equal(t, pgerrcode.FeatureNotSupported, errResp.Code)
-	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+	require.Equal(t, "UNLISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.True(t, fc.closed.Load())
 
-	// 3. Direct Execute on an existing local pubsub portal also returns ERROR 0A000.
-	sc := &scriptedTestClient{recv: []pgproto3.FrontendMessage{&pgproto3.Sync{}}}
-	s := New(Config{Context: t.Context(), Client: sc, Backend: be})
-	s.pubsubPortals = map[string]sessionsql.PubSubOp{"p1": {Kind: sessionsql.PubSubListen, Channel: "ch"}}
-	handled, err := s.handlePubSubMessage(&pgproto3.Execute{Portal: "p1"})
-	require.NoError(t, err)
+	// Self-referential Unwrap() fails loudly with a depth-limit error instead
+	// of looping, panicking, or silently treating LISTEN/NOTIFY as disabled.
+	selfRef := &selfRefTestBackend{}
+	s := New(Config{Context: t.Context(), Client: &testClient{}, Backend: selfRef})
+	gotBroker, gotEnabled, err := s.listenNotifyState()
+	require.ErrorContains(t, err, "backend unwrap chain exceeded maximum depth")
+	require.Nil(t, gotBroker)
+	require.False(t, gotEnabled)
+
+	handled, err := s.handlePubSubMessage(&pgproto3.Query{String: "LISTEN ch"})
 	require.True(t, handled)
-	require.Equal(t, pgerrcode.FeatureNotSupported, sc.sent[0].(*pgproto3.ErrorResponse).Code)
-
-	require.Zero(t, be.acquires.Load(), "unsupported backend must never forward LISTEN/UNLISTEN to pool")
-	require.Equal(t, int64(3), rec.countWithTag(pgproxy.MetricName(listennotify.MetricRejected), "reason:unsupported_backend"))
+	require.ErrorContains(t, err, "backend unwrap chain exceeded maximum depth")
 }
 
 type scriptedTestClient struct {

@@ -33,6 +33,7 @@ const (
 	queuedEntryOverhead        = 48
 	pubsubMaxBatchCount        = 256
 	pubsubMaxBatchBytes        = 64 << 10 // 64 KiB
+	maxBackendUnwrapDepth      = 256
 )
 
 var errSubscriberEvicted = errors.New("listen/notify subscriber evicted")
@@ -575,16 +576,27 @@ func (s *Session) setPubSubPaused(paused bool) {
 	}
 }
 
-func (s *Session) listenNotifyState() (*listennotify.Broker, bool) {
-	if lnb, ok := s.backend.(ListenNotifyBackend); ok {
-		return lnb.ListenNotifyBroker(), lnb.ListenNotifyEnabled()
+func (s *Session) listenNotifyState() (*listennotify.Broker, bool, error) {
+	b := s.backend
+	for range maxBackendUnwrapDepth {
+		if b == nil {
+			return nil, false, nil
+		}
+		if lnb, ok := b.(ListenNotifyBackend); ok {
+			return lnb.ListenNotifyBroker(), lnb.ListenNotifyEnabled(), nil
+		}
+		u, ok := b.(interface{ Unwrap() Backend })
+		if !ok {
+			return nil, false, nil
+		}
+		b = u.Unwrap()
 	}
-	return nil, false
+	return nil, false, fmt.Errorf("backend unwrap chain exceeded maximum depth of %d", maxBackendUnwrapDepth)
 }
 
-func (s *Session) pubsubBroker() *listennotify.Broker {
-	broker, _ := s.listenNotifyState()
-	return broker
+func (s *Session) pubsubBroker() (*listennotify.Broker, error) {
+	broker, _, err := s.listenNotifyState()
+	return broker, err
 }
 
 func (s *Session) ensurePubSubSubscriber(broker *listennotify.Broker) *sessionSubscriber {
@@ -644,44 +656,128 @@ func (s *Session) clearPubSubPortals() {
 	clear(s.pubsubPortals)
 }
 
-func unsupportedListenNotifyErrorResponse() *pgproto3.ErrorResponse {
+func noBrokerListenErrorResponse(enabled bool) *pgproto3.ErrorResponse {
+	msg := "LISTEN is not enabled on this proxy"
+	if enabled {
+		msg = "LISTEN is enabled but not supported by this backend pool"
+	}
 	return &pgproto3.ErrorResponse{
 		Severity: "ERROR",
 		Code:     pgerrcode.FeatureNotSupported,
-		Message:  "LISTEN/UNLISTEN is enabled but not supported by this backend pool",
+		Message:  msg,
 	}
 }
 
-func (s *Session) recordUnsupportedListenNotifyRejected() {
+func (s *Session) recordNoBrokerListenRejected(enabled bool) {
+	tag := "reason:disabled"
+	if enabled {
+		tag = "reason:unsupported_backend"
+	}
 	s.metrics.Count(
 		listennotify.MetricRejected,
 		1,
-		newMetricTags(appendTags(s.obsVals.metricTags, "reason:unsupported_backend")),
+		newMetricTags(appendTags(s.obsVals.metricTags, tag)),
 	)
 }
 
-func (s *Session) handleUnsupportedListenNotifyMessage(msg pgproto3.FrontendMessage) (bool, error) {
+func (s *Session) handleNoBrokerListenNotifyMessage(msg pgproto3.FrontendMessage, enabled bool) (bool, error) {
 	switch m := msg.(type) {
 	case *pgproto3.Query:
-		if _, ok := sessionsql.ParsePubSub(m.String); !ok {
+		ops, ok := sessionsql.ParsePubSub(m.String)
+		if !ok {
+			if !s.link.held() {
+				s.pubsubExtendedActive = false
+				s.clearPubSubPortals()
+			} else {
+				// A simple Query destroys the unnamed portal in PostgreSQL.
+				delete(s.pubsubPortals, "")
+			}
 			return false, nil
 		}
-		return true, s.rejectUnsupportedListenNotifySimple(m)
+		return true, s.handleNoBrokerSimpleQuery(m, ops, enabled)
+
 	case *pgproto3.Parse:
-		if _, ok := sessionsql.ParseSinglePubSub(m.Query); !ok {
+		op, ok := sessionsql.ParseSinglePubSub(m.Query)
+		if !ok {
+			if m.Name == "" {
+				delete(s.pubsubStmts, "")
+			} else if _, exists := s.pubsubStmts[m.Name]; exists {
+				return true, s.handlePubSubDuplicateStmt(m)
+			}
 			return false, nil
 		}
-		return true, s.rejectUnsupportedListenNotifyExtended(m)
+		if op.Kind == sessionsql.PubSubListen {
+			return true, s.rejectNoBrokerListenExtended(m, enabled)
+		}
+		return true, s.handlePubSubParse(m, op)
+
+	case *pgproto3.Describe:
+		if m.ObjectType == 'S' {
+			if _, ok := s.pubsubStmts[m.Name]; ok {
+				return true, s.handlePubSubDescribeStmt(m)
+			}
+		}
+		if m.ObjectType == 'P' {
+			if _, ok := s.pubsubPortals[m.Name]; ok {
+				return true, s.handlePubSubDescribePortal(m)
+			}
+		}
+		return false, nil
+
+	case *pgproto3.Bind:
+		if op, ok := s.pubsubStmts[m.PreparedStatement]; ok {
+			return true, s.handlePubSubBind(m, op)
+		}
+		if m.DestinationPortal == "" {
+			delete(s.pubsubPortals, "")
+		} else if _, exists := s.pubsubPortals[m.DestinationPortal]; exists {
+			return true, s.handlePubSubDuplicatePortal(m)
+		}
+		return false, nil
+
 	case *pgproto3.Execute:
-		if _, ok := s.pubsubPortals[m.Portal]; !ok {
-			return false, nil
+		if op, ok := s.pubsubPortals[m.Portal]; ok {
+			if op.Kind == sessionsql.PubSubListen {
+				return true, s.rejectNoBrokerListenExtended(m, enabled)
+			}
+			return true, s.handleNoBrokerUnlistenExecute(m, op)
 		}
-		return true, s.rejectUnsupportedListenNotifyExtended(m)
+		return false, nil
+
+	case *pgproto3.Close:
+		if m.ObjectType == 'S' {
+			if _, ok := s.pubsubStmts[m.Name]; ok {
+				return true, s.handlePubSubCloseStmt(m)
+			}
+		}
+		if m.ObjectType == 'P' {
+			if _, ok := s.pubsubPortals[m.Name]; ok {
+				return true, s.handlePubSubClosePortal(m)
+			}
+		}
+		return false, nil
+
+	case *pgproto3.Flush:
+		if !s.link.held() && s.pubsubExtendedActive {
+			s.observePubSubFrontendMessage(m)
+			return true, nil
+		}
+		return false, nil
+
+	case *pgproto3.Sync:
+		if !s.link.held() && s.pubsubExtendedActive {
+			s.observePubSubFrontendMessage(m)
+			s.pubsubExtendedActive = false
+			s.clearPubSubPortals()
+			s.obsVals.traceState.FinishRootTrace()
+			return true, s.sendLocalPubSubReply(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		}
+		return false, nil
 	}
 	return false, nil
 }
 
-func (s *Session) rejectUnsupportedListenNotifySimple(q *pgproto3.Query) error {
+func (s *Session) handleNoBrokerSimpleQuery(q *pgproto3.Query, ops []sessionsql.PubSubOp, enabled bool) error {
 	s.pubsubExtendedActive = false
 	if s.link.held() {
 		if s.link.TxStatus() == query.InErroredTransaction {
@@ -700,32 +796,81 @@ func (s *Session) rejectUnsupportedListenNotifySimple(q *pgproto3.Query) error {
 			return s.forwardNormalClientMessage(q)
 		}
 	}
+
+	if hasPubSubListen(ops) {
+		s.observePubSubFrontendMessage(q)
+		s.recordQueryObserved()
+		s.invalidateUnnamedStmt()
+		s.clearPubSubPortals()
+		s.recordNoBrokerListenRejected(enabled)
+
+		txStatus := query.Idle
+		if s.link.held() {
+			if abortErr := s.abortBackendTxOnLocalPubSubError(); abortErr != nil {
+				return abortErr
+			}
+			txStatus = s.link.TxStatus()
+			if s.link.Idle() {
+				s.invalidatePendingStmts(false)
+				s.releaseCurrentLink(false)
+			}
+		}
+		errResp := noBrokerListenErrorResponse(enabled)
+		s.obsVals.traceState.FinishRootTrace(errors.New(errResp.Message))
+		return s.sendLocalPubSubReply(
+			errResp,
+			&pgproto3.ReadyForQuery{TxStatus: txStatusByte(txStatus)},
+		)
+	}
+
+	if s.link.held() && (s.link.TxStatus() == query.Idle || s.unsyncedTxEnded) {
+		syncErrResp, err := s.syncHeldIdleLinkBeforeSimplePubSub(nil)
+		if err != nil {
+			return err
+		}
+		if syncErrResp != nil {
+			status := query.Idle
+			if s.link.held() {
+				status = s.link.TxStatus()
+			} else {
+				s.clearPubSubPortals()
+			}
+			s.obsVals.traceState.FinishRootTrace(pgconn.ErrorResponseToPgError(syncErrResp))
+			return s.sendLocalPubSubReply(
+				syncErrResp,
+				&pgproto3.ReadyForQuery{TxStatus: txStatusByte(status)},
+			)
+		}
+	}
+
+	if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
+		s.clearPubSubPortals()
+		return s.forwardNormalClientMessage(q)
+	}
+
 	s.observePubSubFrontendMessage(q)
 	s.recordQueryObserved()
-	s.invalidateUnnamedStmt()
+	if s.link.held() {
+		s.invalidateUnnamedStmtOnHeldLink()
+	} else {
+		s.invalidateUnnamedStmt()
+	}
 	s.clearPubSubPortals()
-	s.recordUnsupportedListenNotifyRejected()
 
 	txStatus := query.Idle
 	if s.link.held() {
-		if abortErr := s.abortBackendTxOnLocalPubSubError(); abortErr != nil {
-			return abortErr
-		}
 		txStatus = s.link.TxStatus()
-		if s.link.Idle() {
-			s.invalidatePendingStmts(false)
-			s.releaseCurrentLink(false)
-		}
 	}
-	errResp := unsupportedListenNotifyErrorResponse()
-	s.obsVals.traceState.FinishRootTrace(errors.New(errResp.Message))
-	return s.sendLocalPubSubReply(
-		errResp,
-		&pgproto3.ReadyForQuery{TxStatus: txStatusByte(txStatus)},
-	)
+	replies := make([]pgproto3.BackendMessage, 0, len(ops)+1)
+	for _, op := range ops {
+		replies = append(replies, pubSubCommandComplete(op))
+	}
+	replies = append(replies, &pgproto3.ReadyForQuery{TxStatus: txStatusByte(txStatus)})
+	s.obsVals.traceState.FinishRootTrace()
+	return s.sendLocalPubSubReply(replies...)
 }
 
-func (s *Session) rejectUnsupportedListenNotifyExtended(msg pgproto3.FrontendMessage) error {
+func (s *Session) rejectNoBrokerListenExtended(msg pgproto3.FrontendMessage, enabled bool) error {
 	if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
 		return s.forwardNormalClientMessage(msg)
 	}
@@ -743,13 +888,33 @@ func (s *Session) rejectUnsupportedListenNotifyExtended(msg pgproto3.FrontendMes
 	if _, isParse := msg.(*pgproto3.Parse); isParse {
 		s.recordQueryObserved()
 	}
-	s.recordUnsupportedListenNotifyRejected()
-	return s.finishLocalExtendedError(unsupportedListenNotifyErrorResponse())
+	s.recordNoBrokerListenRejected(enabled)
+	return s.finishLocalExtendedError(noBrokerListenErrorResponse(enabled))
+}
+
+func (s *Session) handleNoBrokerUnlistenExecute(m *pgproto3.Execute, op sessionsql.PubSubOp) error {
+	discarded, err := s.flushPendingPgBeforePubSub()
+	if err != nil {
+		return err
+	}
+	if discarded {
+		return nil
+	}
+	s.observePubSubFrontendMessage(m)
+	if s.link.held() && s.link.TxStatus() == query.InErroredTransaction {
+		return s.finishLocalExtendedError(inFailedSQLTransactionErrorResponse())
+	}
+	if !s.link.held() {
+		s.pubsubExtendedActive = true
+	}
+	return s.sendLocalPubSubReply(pubSubCommandComplete(op))
 }
 
 // handlePubSubMessage intercepts LISTEN / UNLISTEN / UNLISTEN * statements
-// (both simple and extended query protocol) when the session's backend enables
-// LISTEN/UNLISTEN support. It returns (true, err) if msg was completely handled locally.
+// (both simple and extended query protocol). When no broker is configured,
+// LISTEN is rejected with SQLSTATE 0A000 instead of passing through to a pooled
+// backend while UNLISTEN / UNLISTEN * succeed locally as no-ops. It returns
+// (true, err) if msg was completely handled locally.
 func (s *Session) handlePubSubMessage(msg pgproto3.FrontendMessage) (bool, error) {
 	if s.discardUntilSync {
 		if _, isSync := msg.(*pgproto3.Sync); isSync && !s.link.held() {
@@ -758,12 +923,12 @@ func (s *Session) handlePubSubMessage(msg pgproto3.FrontendMessage) (bool, error
 		}
 		return false, nil
 	}
-	broker, enabled := s.listenNotifyState()
+	broker, enabled, err := s.listenNotifyState()
+	if err != nil {
+		return true, err
+	}
 	if broker == nil {
-		if enabled {
-			return s.handleUnsupportedListenNotifyMessage(msg)
-		}
-		return false, nil
+		return s.handleNoBrokerListenNotifyMessage(msg, enabled)
 	}
 
 	switch m := msg.(type) {
@@ -1111,7 +1276,7 @@ func (s *Session) syncHeldIdleLinkBeforeSimplePubSub(broker *listennotify.Broker
 				if syncErrResp != nil {
 					return syncErrResp, nil
 				}
-				if len(ops) > 0 && !inExplicit && !errored {
+				if broker != nil && len(ops) > 0 && !inExplicit && !errored {
 					if err := s.applyPubSubOps(broker, ops); err != nil {
 						return nil, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
 					}

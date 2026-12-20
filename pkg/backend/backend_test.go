@@ -9,7 +9,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,7 @@ import (
 	pgproxy "github.com/DataDog/pg-proxy"
 	"github.com/DataDog/pg-proxy/pkg/config"
 	"github.com/DataDog/pg-proxy/pkg/link"
+	"github.com/DataDog/pg-proxy/pkg/listennotify"
 	"github.com/DataDog/pg-proxy/pkg/pool"
 	"github.com/DataDog/pg-proxy/pkg/session"
 )
@@ -696,4 +699,160 @@ func TestCheckoutUsesSelectedPoolsResetPolicy(t *testing.T) {
 			assert.Equal(t, test.want, got.Reset.Mode())
 		})
 	}
+}
+
+type backendUnwrapLayer struct {
+	inner session.Backend
+}
+
+func (w *backendUnwrapLayer) Checkout(ctx context.Context, req session.LinkRequest) (session.AcquiredLink, error) {
+	return w.inner.Checkout(ctx, req)
+}
+func (w *backendUnwrapLayer) LoadShedder() session.LoadShedder { return w.inner.LoadShedder() }
+func (w *backendUnwrapLayer) Unwrap() session.Backend          { return w.inner }
+
+type fakeListenNotifyConn struct {
+	recvCh    chan pgproto3.BackendMessage
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+func newFakeListenNotifyConn() *fakeListenNotifyConn {
+	return &fakeListenNotifyConn{
+		recvCh:  make(chan pgproto3.BackendMessage, 16),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (c *fakeListenNotifyConn) SendQuery(_ context.Context, sql string) error {
+	if c.closed.Load() {
+		return io.EOF
+	}
+	tag := "LISTEN"
+	if strings.HasPrefix(sql, "UNLISTEN") {
+		tag = "UNLISTEN"
+	}
+	c.push(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
+	c.push(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	return nil
+}
+
+func (c *fakeListenNotifyConn) push(msg pgproto3.BackendMessage) {
+	select {
+	case c.recvCh <- msg:
+	case <-c.closeCh:
+	}
+}
+
+func (c *fakeListenNotifyConn) Receive() (pgproto3.BackendMessage, error) {
+	select {
+	case msg := <-c.recvCh:
+		return msg, nil
+	case <-c.closeCh:
+		return nil, io.EOF
+	}
+}
+
+func (c *fakeListenNotifyConn) Close() error {
+	c.closed.Store(true)
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+// TestWrappedRuntimeDiscoversListenNotifyBroker verifies that Session follows
+// multiple Unwrap() session.Backend layers around *backend.Runtime so wrapper
+// backends transparently support multiplexed LISTEN/NOTIFY/UNLISTEN.
+func TestWrappedRuntimeDiscoversListenNotifyBroker(t *testing.T) {
+	fc := newFakeListenNotifyConn()
+	var poolAcquires atomic.Int32
+	primary := &fakePool{
+		acquire: func(context.Context) (*pgxpool.Conn, error) {
+			poolAcquires.Add(1)
+			return nil, errors.New("unexpected pool acquire")
+		},
+	}
+	rt := New(Config{
+		ClusterName:         "cluster-a",
+		PrimaryDatabaseName: "app_db",
+		Primary:             primary,
+		ListenNotify: &listennotify.Config{
+			HeartbeatInterval: -1,
+			Dial:              func(context.Context) (listennotify.Conn, error) { return fc, nil },
+		},
+	})
+	t.Cleanup(rt.Close)
+
+	wrapped := &backendUnwrapLayer{inner: &backendUnwrapLayer{inner: rt}}
+
+	clientSide, serverSide := net.Pipe()
+	fe := pgproto3.NewFrontend(clientSide, clientSide)
+	s := session.New(session.Config{
+		Context:         t.Context(),
+		User:            "app_user",
+		Database:        "app_db",
+		LogicalDatabase: "app_db",
+		PID:             1,
+		Service:         "app",
+		Client:          pgproto3.NewBackend(serverSide, serverSide),
+		ClientConn:      serverSide,
+		Backend:         wrapped,
+	})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		defer serverSide.Close()
+		_ = s.Run()
+	}()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		<-doneCh
+	})
+
+	readReady := func() []pgproto3.BackendMessage {
+		t.Helper()
+		require.NoError(t, clientSide.SetReadDeadline(time.Now().Add(2*time.Second)))
+		defer func() { _ = clientSide.SetReadDeadline(time.Time{}) }()
+		var msgs []pgproto3.BackendMessage
+		for {
+			msg, err := fe.Receive()
+			require.NoError(t, err)
+			switch m := msg.(type) {
+			case *pgproto3.CommandComplete:
+				msgs = append(msgs, &pgproto3.CommandComplete{CommandTag: append([]byte(nil), m.CommandTag...)})
+			case *pgproto3.ReadyForQuery:
+				msgs = append(msgs, &pgproto3.ReadyForQuery{TxStatus: m.TxStatus})
+				return msgs
+			default:
+				msgs = append(msgs, msg)
+			}
+		}
+	}
+
+	fe.Send(&pgproto3.Query{String: "LISTEN events"})
+	require.NoError(t, fe.Flush())
+	r := readReady()
+	require.Len(t, r, 2)
+	require.Equal(t, "LISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	fc.push(&pgproto3.NotificationResponse{PID: 42, Channel: "events", Payload: "ok"})
+	require.NoError(t, clientSide.SetReadDeadline(time.Now().Add(2*time.Second)))
+	msg, err := fe.Receive()
+	require.NoError(t, err)
+	notif, ok := msg.(*pgproto3.NotificationResponse)
+	require.True(t, ok, "expected NotificationResponse, got %#v", msg)
+	require.Equal(t, uint32(42), notif.PID)
+	require.Equal(t, "events", notif.Channel)
+	require.Equal(t, "ok", notif.Payload)
+
+	fe.Send(&pgproto3.Query{String: "UNLISTEN events"})
+	require.NoError(t, fe.Flush())
+	r = readReady()
+	require.Len(t, r, 2)
+	require.Equal(t, "UNLISTEN", string(r[0].(*pgproto3.CommandComplete).CommandTag))
+	require.Equal(t, byte('I'), r[1].(*pgproto3.ReadyForQuery).TxStatus)
+
+	require.Zero(t, poolAcquires.Load())
+	require.True(t, fc.closed.Load())
 }

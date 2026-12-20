@@ -1735,11 +1735,13 @@ func (s *Session) flushPostgres() (bool, error) {
 				if len(s.pendingPubSubOps) > 0 {
 					ops := s.pendingPubSubOps
 					s.resetPendingPubSubTxState()
-					if broker := s.pubsubBroker(); broker != nil {
-						if err := s.applyPubSubOps(broker, ops); err != nil {
-							s.drainCommittedLinkOnPubSubApplyErr(action)
-							return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
-						}
+					broker, err := s.pubsubBroker()
+					if err == nil && broker != nil {
+						err = s.applyPubSubOps(broker, ops)
+					}
+					if err != nil {
+						s.drainCommittedLinkOnPubSubApplyErr(action)
+						return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
 					}
 				}
 			case "ROLLBACK":
@@ -1833,21 +1835,23 @@ func (s *Session) flushPostgres() (bool, error) {
 					errored := s.pendingPubSubErrored
 					s.resetPendingPubSubTxState()
 					if !inExplicit && !errored {
-						if broker := s.pubsubBroker(); broker != nil {
-							if err := s.applyPubSubOps(broker, ops); err != nil {
-								// Resolve ReadyForQuery on the backend link first so the
-								// healthy idle pooled connection is returned to the pool
-								// instead of being destroyed as tx_open by close().
-								if action.ResolveReplyExpectation {
-									s.link.ResolveNextExpectation()
-								}
-								s.link.HandleReadyForQuery(action.SetTxStatus)
-								if action.ReleaseLinkIfIdle && s.link.Idle() {
-									s.invalidatePendingStmts(false)
-									s.releaseCurrentLink(false)
-								}
-								return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
+						broker, err := s.pubsubBroker()
+						if err == nil && broker != nil {
+							err = s.applyPubSubOps(broker, ops)
+						}
+						if err != nil {
+							// Resolve ReadyForQuery on the backend link first so the
+							// healthy idle pooled connection is returned to the pool
+							// instead of being destroyed as tx_open by close().
+							if action.ResolveReplyExpectation {
+								s.link.ResolveNextExpectation()
 							}
+							s.link.HandleReadyForQuery(action.SetTxStatus)
+							if action.ReleaseLinkIfIdle && s.link.Idle() {
+								s.invalidatePendingStmts(false)
+								s.releaseCurrentLink(false)
+							}
+							return discardedUntilSync, fmt.Errorf("error applying committed listen/unlisten ops: %w", err)
 						}
 					}
 				}

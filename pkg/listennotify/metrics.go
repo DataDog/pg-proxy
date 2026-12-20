@@ -30,7 +30,7 @@ const (
 	MetricSlowSubscriberEvictions = "pg_proxy.listen_notify.slow_subscriber_evictions"
 	// MetricRejected counts LISTEN/UNLISTEN operations rejected by limits or
 	// broker state, tagged with
-	// reason:max_channels|max_subscriptions|unsupported_backend|broker_closed.
+	// reason:max_channels|max_subscriptions|unsupported_backend|disabled|broker_closed.
 	MetricRejected = "pg_proxy.listen_notify.rejected"
 	// MetricBrokerDisconnects counts unexpected broker backend connection drops
 	// that evicted subscribed sessions, tagged with
