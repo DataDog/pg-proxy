@@ -9,12 +9,15 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -858,9 +861,14 @@ func TestReconcilerSessionBackendFollowsRetriedRebuild(t *testing.T) {
 	})
 	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-a")))
 	held := sessionBackend(t, reconciler.Runtime(), "cluster")
+	replaceable, ok := held.(session.ReplaceableBackend)
+	require.True(t, ok)
+	initial := replaceable.Generation()
 
 	failNext.Store(true)
 	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-b")))
+	pending := replaceable.Generation()
+	assert.NotEqual(t, initial, pending)
 	_, err := held.Checkout(context.Background(), session.LinkRequest{})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errTestClosedPool)
@@ -871,10 +879,65 @@ func TestReconcilerSessionBackendFollowsRetriedRebuild(t *testing.T) {
 		_, err := held.Checkout(context.Background(), session.LinkRequest{})
 		return err == nil
 	}, time.Second, time.Millisecond)
+	assert.NotEqual(t, pending, replaceable.Generation())
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, created, 2)
 	assert.Equal(t, int32(1), created[1].checkouts.Load())
+}
+
+func TestSessionDisconnectsWhileReplacementIsPending(t *testing.T) {
+	var failNext atomic.Bool
+	stopRetry := make(chan struct{})
+	defer close(stopRetry)
+	reconciler := NewReconciler(ReconcilerConfig[string]{
+		Factory: func(_ context.Context, name, _ string, _ []string) (ManagedBackend, error) {
+			if name == "cluster" && failNext.Swap(false) {
+				return nil, errors.New("not ready")
+			}
+			return &rebuildBackend{}, nil
+		},
+		Retry: func(ctx context.Context, _ func() (ManagedBackend, error)) (ManagedBackend, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-stopRetry:
+				return nil, errors.New("test finished")
+			}
+		},
+	})
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-a")))
+	clientConn, proxyConn := net.Pipe()
+	defer clientConn.Close()
+	defer proxyConn.Close()
+	active := session.New(session.Config{
+		Context: context.Background(), User: "app_user", Database: "app",
+		Client: pgproto3.NewBackend(proxyConn, proxyConn), ClientConn: proxyConn,
+		Backend:               sessionBackend(t, reconciler.Runtime(), "cluster"),
+		PostgresMsgBufferSize: 8192,
+	})
+	done := make(chan error, 1)
+	go func() { done <- active.Run() }()
+
+	failNext.Store(true)
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-b")))
+	client := pgproto3.NewFrontend(clientConn, clientConn)
+	client.Send(&pgproto3.Query{String: "SELECT 1"})
+	require.NoError(t, client.Flush())
+
+	response, err := client.Receive()
+	require.NoError(t, err)
+	errorResponse, ok := response.(*pgproto3.ErrorResponse)
+	require.True(t, ok, "got %T", response)
+	assert.Equal(t, "FATAL", errorResponse.Severity)
+	assert.Equal(t, pgerrcode.ConnectionFailure, errorResponse.Code)
+	assert.Contains(t, errorResponse.Message, `backend for cluster "cluster" is not ready`)
+	select {
+	case err := <-done:
+		assert.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not exit")
+	}
 }
 
 func TestReconcilerRebuildKeepsClusterChangeRemap(t *testing.T) {

@@ -149,6 +149,17 @@ func (b clusterSessionBackend) LoadShedder() session.LoadShedder {
 	return backend.LoadShedder()
 }
 
+// Generation changes when the cluster's backend is replaced or becomes ready.
+func (b clusterSessionBackend) Generation() any {
+	pending, _ := b.routes.Get(b.name)
+	return backendGeneration{pending: pending, ready: pending != nil && pending.IsReady()}
+}
+
+type backendGeneration struct {
+	pending *future[ManagedBackend]
+	ready   bool
+}
+
 type passthroughLoadShedder struct{}
 
 func (passthroughLoadShedder) Run(_ context.Context, fn func() error, _ session.Priority) (error, error) {

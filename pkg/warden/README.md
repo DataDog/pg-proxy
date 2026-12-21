@@ -34,7 +34,10 @@ retry in the background. The reconciler and session-facing inventory read the
 same future, so readiness does not depend on a second publication goroutine.
 A backend's `SessionBackend` from `Warden.GetBackend` resolves the cluster's
 current backend at each checkout, so sessions follow a replacement under the
-same name without a remap.
+same name without a remap. Its `Generation` changes on replacement, so a session
+admits a message again when the backend changed while it waited for admission.
+While the replacement is pending, checkouts fail and the session closes the
+client connection with a `FATAL` error.
 Removal or replacement cancels the old future. A known in-flight factory
 cancellation limitation is documented at `createBackendWithRetries`.
 

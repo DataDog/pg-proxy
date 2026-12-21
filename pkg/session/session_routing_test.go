@@ -708,3 +708,97 @@ func testClientDisconnectDuringHeldLink(t *testing.T, timer bool) {
 	assert.Nil(session.CurrentLink())
 	assert.True(session.ClientDisconnected())
 }
+
+type replaceableBackend struct {
+	mu         sync.Mutex
+	current    *namedBackend
+	generation int
+}
+
+func (b *replaceableBackend) get() (*namedBackend, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.current, b.generation
+}
+
+func (b *replaceableBackend) replace(next *namedBackend) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.current = next
+	b.generation++
+}
+
+func (b *replaceableBackend) Checkout(ctx context.Context, request LinkRequest) (AcquiredLink, error) {
+	current, _ := b.get()
+	return current.Checkout(ctx, request)
+}
+
+func (b *replaceableBackend) LoadShedder() LoadShedder {
+	current, _ := b.get()
+	return current.LoadShedder()
+}
+
+func (b *replaceableBackend) Generation() any {
+	_, generation := b.get()
+	return generation
+}
+
+// queueingLoadShedder holds admitted calls until release is closed.
+type queueingLoadShedder struct {
+	queued  chan struct{}
+	release chan struct{}
+	runs    atomic.Int32
+}
+
+func (s *queueingLoadShedder) Run(_ context.Context, fn func() error, _ Priority) (error, error) {
+	s.runs.Add(1)
+	s.queued <- struct{}{}
+	<-s.release
+	return fn(), nil
+}
+
+func TestQueuedAdmissionFollowsBackendReplacement(t *testing.T) {
+	fakeClient, clientConn, clientNetConn := newFrontendBackendPair()
+	pgConn, fakePg, _ := newFrontendBackendPair()
+	oldShedder := &queueingLoadShedder{queued: make(chan struct{}, 1), release: make(chan struct{})}
+	oldBackend := frontendBackend("old", pgConn)
+	oldBackend.loadShedder = oldShedder
+	newShedder := &passthroughLoadShedder{}
+	newBackend := frontendBackend("new", pgConn)
+	newBackend.loadShedder = newShedder
+	backend := &replaceableBackend{current: oldBackend}
+	session := New(Config{
+		Context: context.Background(), User: "testuser", Database: "testdb",
+		Client: clientConn, ClientConn: clientNetConn, Backend: backend,
+		PostgresMsgBufferSize: 8192,
+	})
+	_, closer := runTestSession(t, session, fakeClient)
+	defer closer()
+
+	fakeClient.Send(&pgproto3.Query{String: "SELECT 1"})
+	require.NoError(t, fakeClient.Flush())
+	select {
+	case <-oldShedder.queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("query was not queued in the old backend's load shedder")
+	}
+	backend.replace(newBackend)
+	close(oldShedder.release)
+
+	_, err := fakePg.Receive()
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), oldShedder.runs.Load())
+	assert.Equal(t, int32(0), oldBackend.acquisitions.Load())
+	assert.Equal(t, int64(1), newShedder.getRunCount())
+	assert.Equal(t, int32(1), newBackend.acquisitions.Load())
+
+	fakePg.Send(&pgproto3.EmptyQueryResponse{})
+	fakePg.Send(buildReadyForQueryIdleMessage())
+	require.NoError(t, fakePg.Flush())
+	response, err := fakeClient.Receive()
+	require.NoError(t, err)
+	assert.Equal(t, &pgproto3.EmptyQueryResponse{}, response)
+	ready, err := fakeClient.Receive()
+	require.NoError(t, err)
+	assert.Equal(t, buildReadyForQueryIdleMessage(), ready)
+}
