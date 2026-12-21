@@ -136,9 +136,6 @@ func (r *Reconciler[D]) Accept(next Snapshot[D]) error {
 	if err := r.reconcileClusters(next); err != nil {
 		return err
 	}
-	// Serialize with rebuild remaps that complete after a background retry.
-	r.lifecycleMu.Lock()
-	defer r.lifecycleMu.Unlock()
 	r.runtime.ReconcileLogicalDatabases(next.LogicalDatabases)
 	return nil
 }
@@ -418,36 +415,13 @@ func (r *Reconciler[D]) registerBackend(name Identifier, pending *future[Managed
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	previous, _ := r.backends.Get(name)
-	if previous != nil {
-		// Sessions keep their backend across a same-name rebuild unless remapped.
-		// Remap before closing so no session is left holding only a closed backend.
-		if backend, err := pending.Get(); err == nil {
-			r.runtime.remapCluster(name, backend)
-		} else {
-			go r.remapWhenReady(name, pending)
-		}
-	}
+	// Closing can block, so send session checkouts to the replacement first.
+	r.runtime.routeBackend(name, pending)
 	// Preserve close-before-replace ordering. Both inventories reference the same
 	// future, so a completed retry is immediately visible to session lookups.
 	closePendingBackend(previous)
 	r.backends.Put(name, pending)
 	r.runtime.registerPendingBackend(name, pending)
-}
-
-func (r *Reconciler[D]) remapWhenReady(name Identifier, pending *future[ManagedBackend]) {
-	select {
-	case <-pending.Done():
-	case <-r.ctx.Done():
-		return
-	}
-	r.lifecycleMu.Lock()
-	defer r.lifecycleMu.Unlock()
-	if current, ok := r.backends.Get(name); !ok || current != pending {
-		return
-	}
-	if backend, err := pending.Get(); err == nil {
-		r.runtime.remapCluster(name, backend)
-	}
 }
 
 func (r *Reconciler[D]) deregisterBackend(name Identifier) {

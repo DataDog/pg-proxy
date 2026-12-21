@@ -24,14 +24,17 @@ Configuration updates follow this order:
 
 1. Compute the backend changes against the previous configuration.
 2. Publish the database and cluster configuration used by backend creation.
-3. Close removed backends; create replacements and close their predecessors
-   before installing them.
+3. Close removed backends; create replacements, route session checkouts to
+   them, and close their predecessors before installing them.
 4. Remap existing sessions, then replace the logical database inventory.
 5. Apply mirroring settings and any configured refresh interval.
 
 The controller's caller serializes configuration updates. Backend creation can
 retry in the background. The reconciler and session-facing inventory read the
 same future, so readiness does not depend on a second publication goroutine.
+A backend's `SessionBackend` from `Warden.GetBackend` resolves the cluster's
+current backend at each checkout, so sessions follow a replacement under the
+same name without a remap.
 Removal or replacement cancels the old future. A known in-flight factory
 cancellation limitation is documented at `createBackendWithRetries`.
 
