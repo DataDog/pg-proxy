@@ -27,10 +27,10 @@ import (
 //
 // BenchmarkProtocolCycle runs the same cycles for benchstat comparisons.
 var protocolCycleAllocBudgets = map[string]float64{
-	"one_shot_extended":     50,
-	"simple_query":          27,
-	"named_statement_reuse": 34,
-	"pipeline_30":           492,
+	"one_shot_extended":     46,
+	"simple_query":          23,
+	"named_statement_reuse": 30,
+	"pipeline_30":           488,
 }
 
 func TestProtocolCycleAllocationBudgets(t *testing.T) {

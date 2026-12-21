@@ -121,7 +121,7 @@ The root span receives the query text as `db.statement`.
 
 For OTel export, SQL containing invalid UTF-8 is quoted with byte escapes, such as `\xe9`. Valid UTF-8 stays unchanged. This prevents one query from causing the entire export batch to fail; the SQL and parameters sent to PostgreSQL stay unchanged.
 
-Completed child spans can include `messages`, `rowsReturned/Affected`, and `rowsTotalSize`. `messages` lists the type names of the first 15 protocol messages the span handled; `DataRow` and `CopyData` messages are not counted, and if there are more, the span gets `messages_truncated`. `rowsTotalSize` is a human-readable string such as `1.2 kB`, not a number. The row fields are added when the tracked total size is positive. Non-EOF errors are attached when a span finishes; EOF-only finishes are not marked as errors by this code.
+Completed child spans can include `messages`, `rowsReturned/Affected`, and `rowsTotalSizeBytes`. `messages` lists the type names of the first 15 protocol messages the span handled; `DataRow` and `CopyData` messages are not counted, and if there are more, the span gets `messages_truncated`. `rowsReturned/Affected` is the number of `DataRow` messages forwarded to the client, and `rowsTotalSizeBytes` is their encoded size in bytes; both are integers. The row fields are added when the tracked total size is positive and the root span's head sampling decision keeps the trace, as described for `db.parameters` below, so traces kept later omit them. Non-EOF errors are attached when a span finishes; EOF-only finishes are not marked as errors by this code.
 
 The `pg-proxy` binary omits bind parameter values by default in both Datadog and OTel
 modes. Set `-trace-parameters=true` to capture actual values, without obfuscation.
