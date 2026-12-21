@@ -1389,7 +1389,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		decision = policy.observeSQLRound(snapshot.retainedIPs, routingAggregate, fresh, time.Now())
 		poolHealth.resetUnbannedSQLDNSMissesLocked(decision.routingBanChanges)
 		if !decision.publish && decision.routingResult == SQLRoutingResultPatroniRecovery {
-			// Old SQL evidence cannot replace the recovery route, but shutdown bans
+			// Old SQL evidence cannot replace the recovery route. Active bans
 			// must still remove IPs from the route clients currently read.
 			poolHealth.publishRoutingBanExclusionsLocked(policy, &decision)
 		}
