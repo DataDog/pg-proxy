@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/pg-proxy/pkg/session"
 	"github.com/DataDog/pg-proxy/pkg/topology"
 )
 
@@ -718,4 +720,196 @@ func TestReconcilerDatabaseUpdateRestartsUnavailableBackend(t *testing.T) {
 			<-retryFinished
 		})
 	}
+}
+
+var errTestClosedPool = errors.New("closed pool")
+
+type rebuildBackend struct {
+	id     int
+	closed atomic.Bool
+}
+
+func (b *rebuildBackend) Checkout(context.Context, session.LinkRequest) (session.AcquiredLink, error) {
+	if b.closed.Load() {
+		return session.AcquiredLink{}, errTestClosedPool
+	}
+	return session.AcquiredLink{}, nil
+}
+func (b *rebuildBackend) Close()                               { b.closed.Store(true) }
+func (b *rebuildBackend) LoadShedder() session.LoadShedder     { return nil }
+func (b *rebuildBackend) SessionBackend() session.Backend      { return b }
+func (b *rebuildBackend) ParameterStatuses() map[string]string { return nil }
+func (b *rebuildBackend) CanPerformDynamicRouting(bool) bool   { return true }
+
+type rebuildSession struct {
+	mu         sync.Mutex
+	database   string
+	backend    session.Backend
+	readStates []session.ReadStateConfig
+}
+
+func (s *rebuildSession) Identifier() string        { return "rebuild-" + s.database }
+func (s *rebuildSession) LogicalDatabaseID() string { return s.database }
+func (s *rebuildSession) Run() error                { return nil }
+func (s *rebuildSession) RemapBackend(backend session.Backend) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.backend = backend
+}
+func (s *rebuildSession) RemapReadStates(reads []session.ReadStateConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readStates = reads
+}
+func (s *rebuildSession) Cancel() error     { return nil }
+func (s *rebuildSession) SecretKey() []byte { return nil }
+
+func (s *rebuildSession) current() (session.Backend, []session.ReadStateConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.backend, s.readStates
+}
+
+func rebuildSnapshot(primaryHost string) Snapshot[string] {
+	return Snapshot[string]{
+		Databases: map[Identifier]string{"primary": primaryHost, "replica": "replica-host"},
+		Clusters: map[Identifier]Cluster{
+			"cluster": {Primary: "primary"},
+			"reads":   {Primary: "replica"},
+		},
+		LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+			"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"reads": {Weight: 100}}},
+			"ro":  {Cluster: "reads", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+		},
+	}
+}
+
+func registerRebuildSession(t *testing.T, runtime *Warden, database string) *rebuildSession {
+	t.Helper()
+	logical, ok := runtime.GetLogicalDatabase(Identifier(database))
+	require.True(t, ok)
+	primary, ok := runtime.GetBackend(Identifier(logical.Cluster))
+	require.True(t, ok)
+	active := &rebuildSession{database: database, backend: primary.SessionBackend()}
+	for name, settings := range logical.ReadClusters {
+		read, ok := runtime.GetBackend(Identifier(name))
+		require.True(t, ok)
+		active.readStates = append(active.readStates, session.ReadStateConfig{
+			Backend: read.SessionBackend(), Weight: topology.Weight(settings),
+		})
+	}
+	runtime.Sessions().Register(active.Identifier(), active)
+	t.Cleanup(func() { runtime.Sessions().Delete(active.Identifier()) })
+	return active
+}
+
+func assertCheckoutSucceeds(t *testing.T, backend session.Backend) {
+	t.Helper()
+	_, err := backend.Checkout(context.Background(), session.LinkRequest{})
+	assert.NoError(t, err)
+}
+
+func TestReconcilerRemapsSessionsToBackendRebuiltUnderSameName(t *testing.T) {
+	created := make(map[string][]*rebuildBackend)
+	reconciler := NewReconciler(ReconcilerConfig[string]{
+		Factory: func(_ context.Context, name, _ string, _ []string) (ManagedBackend, error) {
+			backend := &rebuildBackend{id: len(created[name])}
+			created[name] = append(created[name], backend)
+			return backend, nil
+		},
+	})
+	runtime := reconciler.Runtime()
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-a")))
+	onPrimary := registerRebuildSession(t, runtime, "app")
+	onRead := registerRebuildSession(t, runtime, "ro")
+
+	// Only a database setting of the primary changes, so "cluster" is rebuilt in place.
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-b")))
+	require.Len(t, created["cluster"], 2)
+	require.True(t, created["cluster"][0].closed.Load())
+	rebuilt := created["cluster"][1]
+
+	backend, reads := onPrimary.current()
+	assert.Same(t, rebuilt, backend)
+	assertCheckoutSucceeds(t, backend)
+	require.Len(t, reads, 1)
+	assert.Same(t, created["reads"][0], reads[0].Backend)
+
+	backend, reads = onRead.current()
+	assert.Same(t, created["reads"][0], backend)
+	require.Len(t, reads, 1)
+	assert.Same(t, rebuilt, reads[0].Backend)
+	assert.Equal(t, uint8(100), reads[0].Weight)
+	assertCheckoutSucceeds(t, reads[0].Backend)
+}
+
+func TestReconcilerRemapsSessionsOnceRetriedRebuildIsReady(t *testing.T) {
+	var failNext atomic.Bool
+	retry := make(chan struct{})
+	var mu sync.Mutex
+	created := make([]*rebuildBackend, 0)
+	reconciler := NewReconciler(ReconcilerConfig[string]{
+		Factory: func(_ context.Context, name, _ string, _ []string) (ManagedBackend, error) {
+			if name == "cluster" && failNext.Swap(false) {
+				return nil, errors.New("not ready")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			backend := &rebuildBackend{id: len(created)}
+			if name == "cluster" {
+				created = append(created, backend)
+			}
+			return backend, nil
+		},
+		Retry: func(ctx context.Context, computation func() (ManagedBackend, error)) (ManagedBackend, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-retry:
+			}
+			return computation()
+		},
+	})
+	runtime := reconciler.Runtime()
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-a")))
+	onPrimary := registerRebuildSession(t, runtime, "app")
+	onRead := registerRebuildSession(t, runtime, "ro")
+
+	failNext.Store(true)
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-b")))
+	close(retry)
+
+	assert.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(created) != 2 {
+			return false
+		}
+		backend, _ := onPrimary.current()
+		_, reads := onRead.current()
+		return backend == session.Backend(created[1]) && len(reads) == 1 && reads[0].Backend == session.Backend(created[1])
+	}, time.Second, time.Millisecond)
+	backend, _ := onPrimary.current()
+	assertCheckoutSucceeds(t, backend)
+}
+
+func TestReconcilerRebuildRemapFollowsClusterChange(t *testing.T) {
+	reconciler := NewReconciler(ReconcilerConfig[string]{
+		Factory: func(_ context.Context, name, _ string, _ []string) (ManagedBackend, error) {
+			return &rebuildBackend{}, nil
+		},
+	})
+	runtime := reconciler.Runtime()
+	require.NoError(t, reconciler.Accept(rebuildSnapshot("host-a")))
+	onPrimary := registerRebuildSession(t, runtime, "app")
+
+	// "cluster" is rebuilt and "app" moves to "reads" in the same snapshot.
+	next := rebuildSnapshot("host-b")
+	next.LogicalDatabases["app"] = topology.LogicalDatabase{Cluster: "reads"}
+	require.NoError(t, reconciler.Accept(next))
+
+	target, ok := runtime.GetBackend("reads")
+	require.True(t, ok)
+	backend, _ := onPrimary.current()
+	assert.Same(t, target.SessionBackend(), backend)
 }

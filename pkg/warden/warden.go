@@ -146,10 +146,46 @@ func (w *Warden) ReconcileLogicalDatabases(updated map[Identifier]topology.Logic
 	logConfigs("logical databases", namedLogicalDatabases)
 }
 
+// remapCluster points sessions routed to cluster name, as primary or read cluster,
+// at backend. It works before backend is in the inventory.
+func (w *Warden) remapCluster(name Identifier, backend Backend) {
+	primaries := make(map[string]bool)
+	readStates := make(map[string][]session.ReadStateConfig)
+	for databaseName, database := range w.LogicalDatabases() {
+		if Identifier(database.Cluster) == name {
+			primaries[string(databaseName)] = true
+		}
+		if _, ok := database.ReadClusters[string(name)]; ok {
+			readStates[string(databaseName)] = w.resolveReadStatesWith(database.ReadClusters, name, backend)
+		}
+	}
+	if len(primaries) == 0 && len(readStates) == 0 {
+		return
+	}
+	for _, active := range w.sessions.All() {
+		database := active.LogicalDatabaseID()
+		if primaries[database] {
+			active.RemapBackend(backend.SessionBackend())
+		}
+		if reads, ok := readStates[database]; ok {
+			active.RemapReadStates(reads)
+		}
+	}
+	pgproxy.Logger().Info(fmt.Sprintf("remapped sessions to rebuilt cluster %q", name))
+}
+
 func (w *Warden) resolveReadStates(reads topology.ReadClusters) []session.ReadStateConfig {
+	return w.resolveReadStatesWith(reads, "", nil)
+}
+
+// resolveReadStatesWith resolves override to backend instead of the inventory entry.
+func (w *Warden) resolveReadStatesWith(reads topology.ReadClusters, override Identifier, overrideBackend Backend) []session.ReadStateConfig {
 	readStates := make([]session.ReadStateConfig, 0, len(reads))
 	for clusterName, settings := range reads {
 		backend, ok := w.GetBackend(Identifier(clusterName))
+		if overrideBackend != nil && Identifier(clusterName) == override {
+			backend, ok = overrideBackend, true
+		}
 		if !ok {
 			pgproxy.Logger().Error(fmt.Sprintf("could not find an entry in the states map for the given cluster: %q", clusterName))
 			continue
