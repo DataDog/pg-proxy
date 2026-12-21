@@ -321,10 +321,11 @@ a `postgres_shutdown` ban, regardless of other causes or their order.
 
 `57P01` can also mean an individual session was terminated. Treating it as
 shutdown evidence and banning its IP immediately is an intentional policy choice.
-Do not retry it within the poll: a later timeout or success must not hide the
-shutdown observation. Any credential can unban the IP with a successful primary
-or standby probe started after the latest ban evidence was observed. Cached
-failures from another credential cannot veto that newer success or recreate the ban.
+Shutdown and refusal-only errors stop retries within the poll so a later attempt
+cannot hide the ban evidence. Any credential can unban the IP with a successful
+primary or standby probe started after the latest ban evidence was observed.
+Cached failures from another credential cannot veto that newer success or
+recreate the ban.
 
 Any accepted credential poll can record a ban for its IP, even if DNS
 added another candidate that the poll did not check. With SQL routing enabled,

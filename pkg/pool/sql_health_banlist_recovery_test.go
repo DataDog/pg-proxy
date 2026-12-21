@@ -42,28 +42,33 @@ func newSQLRecoveryWorker(t *testing.T, ips ...string) (*HealthWorker, *PoolHeal
 
 func TestRefusedSQLStandbyStaysBannedThroughTimeout(t *testing.T) {
 	const primary, standby = "192.0.2.1", "192.0.2.2"
-	w, health, probe, _ := newSQLRecoveryWorker(t, primary, standby)
+	w, health, _, _ := newSQLRecoveryWorker(t, primary, standby)
+	probe := &fakeSQLHealthProber{
+		responses: map[string][]fakeSQLHealthProbeResponse{
+			primary: {{}},
+			standby: {{err: syscall.ECONNREFUSED}, {err: context.DeadlineExceeded}},
+		},
+		calls: make(map[string]int),
+	}
+	checker := health.sqlTargetValues()[0].checker
+	checker.prober = probe
+	checker.runWithRetry = retrySQLHealthChecks(2)
+
 	var fallbacks atomic.Int64
 	w.sqlHooks.CachedFallback = func(SQLFallback, []string) { fallbacks.Add(1) }
 
-	probe.mu.Lock()
-	probe.responses[standby] = fakeSQLHealthProbeResponse{err: syscall.ECONNREFUSED}
-	probe.mu.Unlock()
 	w.RefreshSQL()
+	require.Equal(t, 1, probe.callCount(standby))
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), standby)
 
-	probe.mu.Lock()
-	probe.responses[standby] = fakeSQLHealthProbeResponse{err: context.DeadlineExceeded}
-	probe.mu.Unlock()
-	calls := probe.callCount(standby)
 	w.RefreshSQL()
-	require.Greater(t, probe.callCount(standby), calls)
+	require.Equal(t, 3, probe.callCount(standby))
 	require.Contains(t, health.hybridPolicy.routingBanSnapshot(), standby)
 	require.True(t, health.IsHealthy(primary))
 	require.Zero(t, fallbacks.Load())
 
 	probe.mu.Lock()
-	probe.responses[standby] = fakeSQLHealthProbeResponse{inRecovery: true}
+	probe.responses[standby] = []fakeSQLHealthProbeResponse{{inRecovery: true}}
 	probe.mu.Unlock()
 	w.RefreshSQL()
 	require.NotContains(t, health.hybridPolicy.routingBanSnapshot(), standby)
