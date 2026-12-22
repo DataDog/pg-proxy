@@ -113,6 +113,9 @@ type State struct {
 	DynamicRoutingEnabled    bool
 	AutoPreparedStmtsEnabled bool
 	PreparedStatements       prepared.PreparedStatementState
+	// TxStatus is the held link's transaction status. NoTxStatus and Idle are
+	// the same to the decision.
+	TxStatus query.TxStatus
 }
 
 // UsesUnnamedStmt reports whether name denotes the session's plain unnamed
@@ -158,6 +161,9 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 
 	switch m := msg.(type) {
 	case *pgproto3.Query:
+		if action, ok := deallocateLocally(m.String, state); ok {
+			return action, nil
+		}
 		action := ClientMessageAction{
 			ProxyMsgToPg:        m,
 			AddReplyExpectation: query.QueryReply,
@@ -305,6 +311,48 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 	default:
 		return ClientMessageAction{}, fmt.Errorf("received unexpected message from client: %#v", msg)
 	}
+}
+
+// deallocateLocally answers a simple Query that is a single SQL DEALLOCATE of a
+// statement the client prepared through the protocol, as Close of it is
+// answered: the proxy forgets the client's name and leaves the statement on the
+// backend, which has it under a proxy name, for reuse. Sending the query would
+// make PostgreSQL report that the client's name does not exist. A name the
+// session does not know, perhaps from SQL PREPARE, still goes to PostgreSQL, and
+// so does any DEALLOCATE in a failed transaction, which PostgreSQL rejects.
+func deallocateLocally(sql string, state State) (ClientMessageAction, bool) {
+	if state.TxStatus == query.InErroredTransaction {
+		return ClientMessageAction{}, false
+	}
+	name, ok := sessionsql.DeallocateName(sql)
+	if !ok {
+		return ClientMessageAction{}, false
+	}
+	stmt := state.PreparedStatements.FindKnownNamedStmtFromClientName(name)
+	if stmt == nil || !stmt.IsClientNamedPreparedStmt() {
+		return ClientMessageAction{}, false
+	}
+	txStatus := byte('I')
+	if state.HasLink && state.TxStatus == query.InTransaction {
+		txStatus = 'T'
+	}
+	reply := ClientMessageAction{
+		ReplyMsgsToClient: []pgproto3.BackendMessage{
+			&pgproto3.CommandComplete{CommandTag: []byte("DEALLOCATE")},
+			&pgproto3.ReadyForQuery{TxStatus: txStatus},
+		},
+		DeallocatePreparedStmt:        stmt,
+		InvalidateUnnamedPreparedStmt: true,
+	}
+	if !state.HasLink {
+		return reply, true
+	}
+	// Answer after the messages already sent to the link, as for Close.
+	return ClientMessageAction{
+		ProxyMsgToPg:     &pgproto3.Flush{},
+		FlushPostgres:    true,
+		AfterFlushAction: &reply,
+	}, true
 }
 
 // handleClientQuery processes a sql string received as either a Query or Parse FrontendMessage.

@@ -556,6 +556,17 @@ func (link *SessionLink) HasExistingNamedPreparedStmt(preparedStatement prepared
 	return hasExistingNamedPreparedStmt
 }
 
+// ForgetNamedPreparedStmts records that the connection no longer has any named
+// prepared statement, so the next Parse of each one goes to Postgres.
+func (link *SessionLink) ForgetNamedPreparedStmts() {
+	connPreparedStmts, err := getConnPreparedStmts(link.conn)
+	if err != nil {
+		pgproxy.Logger().Error("error forgetting the conn's prepared statements", "error", err)
+		return
+	}
+	clear(connPreparedStmts)
+}
+
 func (link *SessionLink) checkForValidSessionLinkAndExistingNamedPreparedStmt(preparedStatement prepared.PreparedStatement) (map[string]ConnPreparedStmt, bool, error) {
 	if preparedStatement == nil {
 		// this signifies a bug in the code

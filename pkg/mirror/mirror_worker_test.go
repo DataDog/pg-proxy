@@ -140,6 +140,7 @@ func (l *fakeShadowLink) RecordExistingNamedPreparedStmtUsed(st prepared.Prepare
 	l.existingUsed = append(l.existingUsed, st.GetProxyName())
 	return nil
 }
+func (l *fakeShadowLink) ForgetNamedPreparedStmts() { clear(l.stmts) }
 func (l *fakeShadowLink) HasExistingNamedPreparedStmt(st prepared.PreparedStatement) bool {
 	return st.IsProxyNamedPreparedStmt() && l.stmts[st.GetProxyName()]
 }
