@@ -119,6 +119,29 @@ func TestTraceStateSampled(t *testing.T) {
 	}
 }
 
+// Row tags are integers, so trace queries can compare and aggregate them, and
+// an unsampled trace, whose tags the tracer would drop, does not get them.
+func TestRowTagsAreIntegersOnSampledTraces(t *testing.T) {
+	for _, sampled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sampled %t", sampled), func(t *testing.T) {
+			child := &operationTestSpan{}
+			traceState := &TraceState{rootTrace: samplingSpan{sampled: sampled}, trace: child}
+			traceState.AddForwarded(&pgproto3.DataRow{}, 300)
+			traceState.AddForwarded(&pgproto3.DataRow{}, 700)
+			traceState.AddForwarded(&pgproto3.CommandComplete{}, 13) // not a row
+			traceState.FinishTrace()
+
+			if !sampled {
+				require.NotContains(t, child.tags, "rowsReturned/Affected")
+				require.NotContains(t, child.tags, "rowsTotalSizeBytes")
+				return
+			}
+			require.Equal(t, 2, child.tags["rowsReturned/Affected"])
+			require.Equal(t, 1000, child.tags["rowsTotalSizeBytes"])
+		})
+	}
+}
+
 func TestTraceStateIgnoresBindParametersWithoutRoot(t *testing.T) {
 	traceState := &TraceState{}
 

@@ -153,6 +153,7 @@ func startSessionPair(t *testing.T, ctx context.Context, backend Backend, bufSiz
 		ClientConn:            serverSide,
 		Backend:               backend,
 		PostgresMsgBufferSize: bufSize,
+		QueryLoadShedding:     true,
 	})
 	doneCh := make(chan struct{})
 	var runErr error
