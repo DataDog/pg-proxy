@@ -140,11 +140,11 @@ func TestWardenReconcileLogicalDatabaseRouting(t *testing.T) {
 		},
 	})
 
-	assert.Equal(t, testBackend{id: "target"}, active.backend)
+	assert.Equal(t, clusterSessionBackend{routes: runtime.routes, name: "target"}, active.backend)
 	require.Len(t, active.readStates, 2)
 	weights := map[string]uint8{}
 	for _, readState := range active.readStates {
-		weights[readState.Backend.(testBackend).id] = readState.Weight
+		weights[string(readState.Backend.(clusterSessionBackend).name)] = readState.Weight
 	}
 	assert.Equal(t, map[string]uint8{"primary": 70, "target": 30}, weights)
 	runtime.Sessions().Delete(active.Identifier())

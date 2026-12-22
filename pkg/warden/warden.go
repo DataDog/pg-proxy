@@ -6,6 +6,7 @@
 package warden
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"maps"
@@ -27,7 +28,10 @@ type Backend interface {
 type Warden struct {
 	logicalDatabases *ConcurrentMap[Identifier, topology.LogicalDatabase]
 	backends         *ConcurrentMap[Identifier, *future[ManagedBackend]]
-	sessions         *Sessions
+	// Session backends resolve through routes, which can point at a replacement
+	// while the inventory still holds the backend being closed.
+	routes   *ConcurrentMap[Identifier, *future[ManagedBackend]]
+	sessions *Sessions
 }
 
 // New creates an empty runtime Warden.
@@ -35,6 +39,7 @@ func New() *Warden {
 	return &Warden{
 		logicalDatabases: NewConcurrentMap(make(map[Identifier]topology.LogicalDatabase)),
 		backends:         NewConcurrentMap(make(map[Identifier]*future[ManagedBackend])),
+		routes:           NewConcurrentMap(make(map[Identifier]*future[ManagedBackend])),
 		sessions:         NewSessions(),
 	}
 }
@@ -71,15 +76,24 @@ func (w *Warden) RegisterBackend(name Identifier, backend ManagedBackend) {
 }
 
 func (w *Warden) registerPendingBackend(name Identifier, pending *future[ManagedBackend]) {
+	w.routes.Put(name, pending)
 	w.backends.Put(name, pending)
+}
+
+// routeBackend sends session checkouts for name to pending before it is registered.
+func (w *Warden) routeBackend(name Identifier, pending *future[ManagedBackend]) {
+	w.routes.Put(name, pending)
 }
 
 // DeleteBackend removes a cluster backend.
 func (w *Warden) DeleteBackend(name Identifier) {
+	w.routes.Delete(name)
 	w.backends.Delete(name)
 }
 
-// GetBackend returns a cluster backend by name.
+// GetBackend returns a cluster backend by name. Its SessionBackend resolves the
+// cluster's current backend at each checkout, so sessions follow a rebuild
+// under the same name.
 func (w *Warden) GetBackend(name Identifier) (Backend, bool) {
 	pending, ok := w.backends.Get(name)
 	if !ok {
@@ -87,7 +101,69 @@ func (w *Warden) GetBackend(name Identifier) (Backend, bool) {
 	}
 	// Completed futures stay in the inventory, so retries are visible immediately.
 	backend, err := pending.Get()
-	return backend, err == nil
+	if err != nil {
+		return nil, false
+	}
+	return clusterBackend{Backend: backend, session: clusterSessionBackend{routes: w.routes, name: name}}, true
+}
+
+type clusterBackend struct {
+	Backend
+	session clusterSessionBackend
+}
+
+func (b clusterBackend) SessionBackend() session.Backend { return b.session }
+
+// clusterSessionBackend is comparable, so sessions on the same cluster hold equal backends.
+type clusterSessionBackend struct {
+	routes *ConcurrentMap[Identifier, *future[ManagedBackend]]
+	name   Identifier
+}
+
+func (b clusterSessionBackend) current() (session.Backend, error) {
+	pending, ok := b.routes.Get(b.name)
+	if !ok {
+		return nil, fmt.Errorf("cluster %q has no backend", b.name)
+	}
+	backend, err := pending.Get()
+	if err != nil {
+		return nil, fmt.Errorf("backend for cluster %q is not ready", b.name)
+	}
+	return backend.SessionBackend(), nil
+}
+
+func (b clusterSessionBackend) Checkout(ctx context.Context, request session.LinkRequest) (session.AcquiredLink, error) {
+	backend, err := b.current()
+	if err != nil {
+		return session.AcquiredLink{}, err
+	}
+	return backend.Checkout(ctx, request)
+}
+
+func (b clusterSessionBackend) LoadShedder() session.LoadShedder {
+	backend, err := b.current()
+	if err != nil {
+		// Checkout reports the unavailable backend.
+		return passthroughLoadShedder{}
+	}
+	return backend.LoadShedder()
+}
+
+// Generation changes when the cluster's backend is replaced or becomes ready.
+func (b clusterSessionBackend) Generation() any {
+	pending, _ := b.routes.Get(b.name)
+	return backendGeneration{pending: pending, ready: pending != nil && pending.IsReady()}
+}
+
+type backendGeneration struct {
+	pending *future[ManagedBackend]
+	ready   bool
+}
+
+type passthroughLoadShedder struct{}
+
+func (passthroughLoadShedder) Run(_ context.Context, fn func() error, _ session.Priority) (error, error) {
+	return fn(), nil
 }
 
 // ReconcileLogicalDatabases replaces the logical database inventory and

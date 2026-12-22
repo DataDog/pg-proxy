@@ -415,6 +415,8 @@ func (r *Reconciler[D]) registerBackend(name Identifier, pending *future[Managed
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	previous, _ := r.backends.Get(name)
+	// Closing can block, so send session checkouts to the replacement first.
+	r.runtime.routeBackend(name, pending)
 	// Preserve close-before-replace ordering. Both inventories reference the same
 	// future, so a completed retry is immediately visible to session lookups.
 	closePendingBackend(previous)

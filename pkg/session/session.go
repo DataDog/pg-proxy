@@ -279,6 +279,17 @@ type Backend interface {
 	LoadShedder() LoadShedder
 }
 
+// ReplaceableBackend is a Backend that forwards to a backend that can be replaced.
+type ReplaceableBackend interface {
+	Backend
+	// Generation returns a comparable value that changes when the backend
+	// serving checkouts changes.
+	Generation() any
+}
+
+// errBackendReplaced makes receiveAndHandleMessage admit a message again on the replacement.
+var errBackendReplaced = errors.New("backend replaced during admission")
+
 // ReadStateConfig holds the backend and weight for a read cluster, used when
 // remapping read routing on existing sessions after a read-cluster config change.
 type ReadStateConfig struct {
@@ -989,14 +1000,29 @@ func (s *Session) receiveAndHandleMessage() error {
 		return s.handleTransaction(msg)
 	}
 
-	loadShedder := s.queryLoadShedder()
-	fnErr, lsErr := loadShedder.Run(s.ctx, func() error {
-		return s.handleTransaction(msg)
-	}, s.priority)
-	if lsErr != nil {
-		return s.rejectWithLoadShedding(msg)
+	for {
+		// Read the generation before the shedder, so a swap between them forces a retry.
+		generation := s.backendGeneration()
+		fnErr, lsErr := s.queryLoadShedder().Run(s.ctx, func() error {
+			if s.backendGeneration() != generation {
+				return errBackendReplaced
+			}
+			return s.handleTransaction(msg)
+		}, s.priority)
+		if lsErr != nil {
+			return s.rejectWithLoadShedding(msg)
+		}
+		if !errors.Is(fnErr, errBackendReplaced) {
+			return fnErr
+		}
 	}
-	return fnErr
+}
+
+func (s *Session) backendGeneration() any {
+	if backend, ok := s.backend.(ReplaceableBackend); ok {
+		return backend.Generation()
+	}
+	return nil
 }
 
 // Run begins the session event loop, and returns only after the session is closed and fully cleaned up.
