@@ -17,6 +17,7 @@ import (
 
 const (
 	SQLRoutingBanReasonPostgresShutdown     = "postgres_shutdown"
+	SQLRoutingBanReasonConnectionRefused    = "connection_refused"
 	SQLRoutingUnbanReasonConclusiveResult   = "conclusive_result"
 	SQLRoutingUnbanReasonDNSRemoved         = "dns_removed"
 	SQLRoutingUnbanReasonRoutingModeChanged = "routing_mode_changed"
@@ -54,14 +55,14 @@ func (b sqlRoutingBanlist) bannedSnapshot() map[string]time.Time {
 	return active
 }
 
-// rejects keeps delayed shutdowns from replacing proven newer health. The
+// rejects keeps delayed failures from replacing proven newer health. The
 // success boundary is shared across credentials; routing roles remain separate.
 func (entry sqlRoutingBan) rejects(result SQLHealthCheckResult, pollStartedAt time.Time) bool {
 	if !entry.unbannedAt.IsZero() && !result.probeStartedAt(pollStartedAt).After(entry.unbannedAt) {
 		return true
 	}
-	return isPostgresShutdownError(result.Err) && result.hasProbeInterval() &&
-		entry.lastSuccessStartedAt.After(result.CompletedAt)
+	return result.hasProbeInterval() && entry.lastSuccessStartedAt.After(result.CompletedAt) &&
+		sqlRoutingBanReason(result.Err) != ""
 }
 
 func (result SQLHealthCheckResult) probeStartedAt(pollStartedAt time.Time) time.Time {
@@ -85,10 +86,13 @@ func (b sqlRoutingBanlist) update(candidateIPs []string, fresh SQLHealthResultsS
 			}
 		}
 	}
-	// Process shutdowns first so a successful result in the same completion cannot
-	// erase the newly observed shutdown. Only a later-started probe may recover.
+	// Only a probe started after the failure was observed can clear a ban.
 	for _, result := range fresh.Results {
-		if _, retained := candidates[result.IP]; !retained || !isPostgresShutdownError(result.Err) {
+		if _, retained := candidates[result.IP]; !retained || result.Err == nil {
+			continue
+		}
+		reason := sqlRoutingBanReason(result.Err)
+		if reason == "" {
 			continue
 		}
 		entry := b[result.IP]
@@ -96,7 +100,7 @@ func (b sqlRoutingBanlist) update(candidateIPs []string, fresh SQLHealthResultsS
 			continue
 		}
 		if entry.bannedAt.IsZero() {
-			changes = append(changes, SQLRoutingBanChange{IP: result.IP, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown})
+			changes = append(changes, SQLRoutingBanChange{IP: result.IP, Banned: true, Reason: reason})
 		}
 		if fresh.ObservedAt.After(entry.bannedAt) {
 			entry.bannedAt = fresh.ObservedAt
@@ -123,6 +127,17 @@ func (b sqlRoutingBanlist) update(candidateIPs []string, fresh SQLHealthResultsS
 	}
 	slices.SortFunc(changes, func(a, b SQLRoutingBanChange) int { return strings.Compare(a.IP, b.IP) })
 	return changes
+}
+
+func sqlRoutingBanReason(err error) string {
+	switch {
+	case isPostgresShutdownError(err):
+		return SQLRoutingBanReasonPostgresShutdown
+	case allSQLProbeErrorLeavesMatch(err, isSQLConnectionRefusedLeaf):
+		return SQLRoutingBanReasonConnectionRefused
+	default:
+		return ""
+	}
 }
 
 func isPostgresShutdownError(err error) bool {

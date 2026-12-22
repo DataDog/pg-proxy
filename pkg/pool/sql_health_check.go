@@ -391,21 +391,25 @@ func IsSQLHealthCheckPasswordAuthenticationError(err error) bool {
 }
 
 // IsSQLHealthCheckRetriable reports whether retrying an error can provide new information.
-// Administrative/crash-shutdown, cannot-connect-now, and invalid-password responses
-// stop retries. Preserve shutdown evidence for the banlist instead of allowing a
-// later attempt to replace it with a timeout or successful role.
+// Preserve a refusal-only result so the routing banlist can observe it.
 func IsSQLHealthCheckRetriable(err error) bool {
-	// A joined connection error can contain several PostgreSQL causes. Any
-	// non-retriable cause must stop retries, regardless of its position.
+	if allSQLProbeErrorLeavesMatch(err, isSQLConnectionRefusedLeaf) {
+		return false
+	}
+	return isSQLHealthCheckRetriableBySQLState(err)
+}
+
+func isSQLHealthCheckRetriableBySQLState(err error) bool {
+	// Any terminal SQLSTATE stops retries, regardless of its position in a joined error.
 	switch wrapped := err.(type) { //nolint:errorlint // manual walk peels wrappers; the leaf check uses errors.As
 	case interface{ Unwrap() []error }:
 		for _, cause := range wrapped.Unwrap() {
-			if !IsSQLHealthCheckRetriable(cause) {
+			if !isSQLHealthCheckRetriableBySQLState(cause) {
 				return false
 			}
 		}
 	case interface{ Unwrap() error }:
-		if !IsSQLHealthCheckRetriable(wrapped.Unwrap()) {
+		if !isSQLHealthCheckRetriableBySQLState(wrapped.Unwrap()) {
 			return false
 		}
 	}

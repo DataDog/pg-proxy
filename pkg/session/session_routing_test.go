@@ -770,7 +770,7 @@ func TestQueuedAdmissionFollowsBackendReplacement(t *testing.T) {
 	session := New(Config{
 		Context: context.Background(), User: "testuser", Database: "testdb",
 		Client: clientConn, ClientConn: clientNetConn, Backend: backend,
-		PostgresMsgBufferSize: 8192,
+		PostgresMsgBufferSize: 8192, QueryLoadShedding: true,
 	})
 	_, closer := runTestSession(t, session, fakeClient)
 	defer closer()
