@@ -44,7 +44,7 @@ body:
     attributes:
       label: Versions and environment (bugs)
       value: |
-        - PG Proxy (tag or commit SHA):
+        - PG Proxy (`pg-proxy -version`, or tag or commit SHA):
         - PostgreSQL (`SELECT version();`):
         - OS / architecture:
         - Go (`go version`, if you built it):

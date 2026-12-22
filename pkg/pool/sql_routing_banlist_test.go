@@ -19,10 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// observeRoutingBanlist supplies one newly completed poll as its own aggregate.
+// observeRoutingBanlist models a poll whose probes start and finish at at.
 func observeRoutingBanlist(bans sqlRoutingBanlist, ips []string, outcome SQLHealthCheckOutcome, at time.Time) []SQLRoutingBanChange {
-	return bans.update(ips, outcome, SQLHealthResultsSnapshot{
-		ScheduledAt: at, ObservedAt: at, Results: outcome.Results,
+	return bans.update(ips, SQLHealthResultsSnapshot{
+		StartedAt: at, ScheduledAt: at, ObservedAt: at, Results: outcome.Results,
 	})
 }
 
@@ -107,9 +107,8 @@ func TestSQLRoutingBanlistShutdownWinsOverSuccess(t *testing.T) {
 			bans := make(sqlRoutingBanlist)
 			at := time.Now()
 			shutdown := SQLHealthCheckResult{IP: ip, Err: &pgconn.PgError{Code: sqlHealthCheckCrashShutdown}}
-			outcome := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{shutdown, {IP: ip, InRecovery: standby}}).Outcome
-			changes := bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{
-				ScheduledAt: at, ObservedAt: at, Results: []SQLHealthCheckResult{shutdown},
+			changes := bans.update([]string{ip}, SQLHealthResultsSnapshot{
+				StartedAt: at, ScheduledAt: at, ObservedAt: at, Results: []SQLHealthCheckResult{shutdown, {IP: ip, InRecovery: standby}},
 			})
 			require.Contains(t, bans, ip)
 			assert.Equal(t, []SQLRoutingBanChange{{IP: ip, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown}}, changes)
@@ -117,97 +116,92 @@ func TestSQLRoutingBanlistShutdownWinsOverSuccess(t *testing.T) {
 	}
 }
 
-func TestSQLRoutingBanlistRequiresFreshUnambiguousRecovery(t *testing.T) {
-	const ip = "10.0.0.1"
+func TestSQLRoutingBanlistRejectsOnlyProvenOlderShutdown(t *testing.T) {
+	const ip = "192.0.2.1"
+	base := time.Now()
+	at := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
 	for _, tc := range []struct {
-		name             string
-		fresh            SQLHealthCheckResult
-		startedBeforeBan bool
-		conflicting      bool
-		ordered          bool
-		wantRecovered    bool
+		name                       string
+		shutdownStart, shutdownEnd int
+		unknownTime                bool
+		wantBanned                 bool
 	}{
-		{name: "cached success does not clear ban", fresh: SQLHealthCheckResult{IP: ip, Err: context.DeadlineExceeded}},
-		{name: "in-flight success does not clear ban", fresh: SQLHealthCheckResult{IP: ip}, startedBeforeBan: true},
-		{name: "conflicting roles do not clear ban", fresh: SQLHealthCheckResult{IP: ip}, conflicting: true},
-		{name: "newer primary supersedes cached standby and clears ban", fresh: SQLHealthCheckResult{IP: ip}, conflicting: true, ordered: true, wantRecovered: true},
-		{name: "fresh primary clears ban", fresh: SQLHealthCheckResult{IP: ip}, wantRecovered: true},
-		{name: "fresh standby clears ban", fresh: SQLHealthCheckResult{IP: ip, InRecovery: true}, wantRecovered: true},
+		{"older shutdown", 0, 1, false, false},
+		{"touching intervals", 0, 2, false, true},
+		{"overlapping shutdown", 1, 3, false, true},
+		{"new shutdown", 4, 5, false, true},
+		{"unknown shutdown interval", 0, 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bans := make(sqlRoutingBanlist)
+			bans.update([]string{ip}, SQLHealthResultsSnapshot{ObservedAt: at(3), Results: []SQLHealthCheckResult{{IP: ip, StartedAt: at(2), CompletedAt: at(3), InRecovery: true}}})
+			require.False(t, bans.isBanned(ip))
+			shutdown := SQLHealthCheckResult{IP: ip, StartedAt: at(tc.shutdownStart), CompletedAt: at(tc.shutdownEnd), Err: &pgconn.PgError{Code: "57P01"}}
+			if tc.unknownTime {
+				shutdown.CompletedAt = time.Time{}
+			}
+			bans.update([]string{ip}, SQLHealthResultsSnapshot{ObservedAt: at(6), Results: []SQLHealthCheckResult{shutdown}})
+			require.Equal(t, tc.wantBanned, bans.isBanned(ip))
+		})
+	}
+}
+
+func TestSQLRoutingBanlistRequiresFreshSQLSuccess(t *testing.T) {
+	const ip = "192.0.2.1"
+	for _, tc := range []struct {
+		name          string
+		result        SQLHealthCheckResult
+		wantRecovered bool
+	}{
+		{name: "timeout", result: SQLHealthCheckResult{Err: context.DeadlineExceeded}},
+		{name: "authentication failure", result: SQLHealthCheckResult{Err: &pgconn.PgError{Code: "28P01"}}},
+		{name: "unknown start"},
+		{name: "fresh primary", result: SQLHealthCheckResult{}, wantRecovered: true},
+		{name: "fresh standby", result: SQLHealthCheckResult{InRecovery: true}, wantRecovered: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := time.Now()
-			bans := make(sqlRoutingBanlist)
-			observeRoutingBanlist(bans, []string{ip}, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{
-				{IP: ip, Err: &pgconn.PgError{Code: sqlHealthCheckCrashShutdown}},
-			}}, at)
-			startedAt := at.Add(time.Second)
-			if tc.startedBeforeBan {
-				startedAt = at.Add(-time.Second)
+			bans := sqlRoutingBanlist{ip: {bannedAt: at}}
+			result := tc.result
+			result.IP = ip
+			if tc.name != "unknown start" {
+				result.StartedAt = at.Add(time.Second)
 			}
-			cachedSuccess := SQLHealthCheckResult{IP: ip, InRecovery: tc.fresh.InRecovery}
-			if tc.conflicting {
-				cachedSuccess.InRecovery = !tc.fresh.InRecovery
-			}
-			if tc.ordered {
-				cachedSuccess.StartedAt, cachedSuccess.CompletedAt = at, at.Add(time.Millisecond)
-				tc.fresh.StartedAt, tc.fresh.CompletedAt = startedAt, startedAt.Add(time.Millisecond)
-			}
-			outcome := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{cachedSuccess, tc.fresh}).Outcome
-			changes := bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{
-				ScheduledAt: startedAt, ObservedAt: at.Add(2 * time.Second), Results: []SQLHealthCheckResult{tc.fresh},
+			result.CompletedAt = at.Add(2 * time.Second)
+			changes := bans.update([]string{ip}, SQLHealthResultsSnapshot{
+				ObservedAt: at.Add(2 * time.Second), Results: []SQLHealthCheckResult{result},
 			})
+			require.Equal(t, !tc.wantRecovered, bans.isBanned(ip))
 			if tc.wantRecovered {
-				require.Len(t, changes, 1)
-				assert.Empty(t, bans.bannedSnapshot())
-				assert.True(t, bans[ip].bannedAt.IsZero())
+				require.Equal(t, []SQLRoutingBanChange{{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult}}, changes)
 				boundary := bans[ip].unbannedAt
 				require.Equal(t, at.Add(2*time.Second), boundary)
-				assert.Empty(t, observeRoutingBanlist(bans, []string{ip}, outcome, at.Add(3*time.Second)))
-				assert.Equal(t, boundary, bans[ip].unbannedAt, "repeated success must not invalidate fresh routing evidence")
-				assert.Empty(t, observeRoutingBanlist(bans, nil, SQLHealthCheckOutcome{}, at.Add(4*time.Second)), "evicting an unbanned entry must not emit a second unban")
-				assert.Empty(t, bans, "DNS eviction removes the recovery boundary")
+				require.Empty(t, observeRoutingBanlist(bans, []string{ip}, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}}, at.Add(3*time.Second)))
+				require.Equal(t, boundary, bans[ip].unbannedAt, "repeated successes must not advance the routing boundary")
+				require.Empty(t, observeRoutingBanlist(bans, nil, SQLHealthCheckOutcome{}, at.Add(4*time.Second)), "removing history must not emit another unban")
+				require.Empty(t, bans)
 			} else {
-				assert.Empty(t, changes)
-				assert.Contains(t, bans, ip)
+				require.Empty(t, changes)
 			}
 		})
 	}
 }
 
-func TestSQLRoutingBanlistCachedShutdownVetoesLaterSuccess(t *testing.T) {
-	const ip = "10.0.0.1"
+func TestSQLRoutingBanlistIgnoresPreUnbanShutdown(t *testing.T) {
+	const ip = "192.0.2.1"
 	for _, standby := range []bool{false, true} {
 		t.Run(fmt.Sprintf("standby_%t", standby), func(t *testing.T) {
-			at := time.Date(2026, time.November, 19, 12, 0, 0, 0, time.UTC)
+			at := time.Now()
 			bans := make(sqlRoutingBanlist)
-			shutdown := SQLHealthCheckResult{
-				IP: ip, StartedAt: at, CompletedAt: at.Add(time.Millisecond),
-				Err: &pgconn.PgError{Code: sqlHealthCheckCrashShutdown},
-			}
-			bannedAt := at.Add(2 * time.Millisecond)
-			changes := bans.update([]string{ip}, aggregateSQLHealthCheckResults([]SQLHealthCheckResult{shutdown}).Outcome, SQLHealthResultsSnapshot{
-				ScheduledAt: at, ObservedAt: bannedAt, Results: []SQLHealthCheckResult{shutdown},
-			})
-			require.Equal(t, []SQLRoutingBanChange{{IP: ip, Banned: true, Reason: SQLRoutingBanReasonPostgresShutdown}}, changes)
-
-			// Credential A's next poll is still running. Credential B succeeds after the ban,
-			// but A's last completed snapshot still contains the shutdown.
-			success := SQLHealthCheckResult{
-				IP: ip, InRecovery: standby,
-				StartedAt: at.Add(time.Second), CompletedAt: at.Add(time.Second + time.Millisecond),
-			}
-			fresh := SQLHealthResultsSnapshot{
-				ScheduledAt: success.StartedAt, ObservedAt: at.Add(2 * time.Second), Results: []SQLHealthCheckResult{success},
-			}
-			changes = bans.update([]string{ip}, aggregateSQLHealthCheckResults([]SQLHealthCheckResult{shutdown, success}).Outcome, fresh)
-			assert.Empty(t, changes, "cached shutdown vetoes recovery without repeating the ban event")
-			require.Contains(t, bans, ip)
-			assert.Equal(t, bannedAt, bans[ip].bannedAt, "cached shutdown must not advance the recovery boundary")
-
-			// Without A's cached shutdown, the identical fresh success qualifies for recovery.
-			changes = bans.update([]string{ip}, aggregateSQLHealthCheckResults([]SQLHealthCheckResult{success}).Outcome, fresh)
-			assert.Equal(t, []SQLRoutingBanChange{{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult}}, changes)
-			assert.Empty(t, bans.bannedSnapshot())
+			shutdown := SQLHealthCheckResult{IP: ip, StartedAt: at, CompletedAt: at.Add(time.Millisecond), Err: &pgconn.PgError{Code: sqlHealthCheckCrashShutdown}}
+			observeRoutingBanlist(bans, []string{ip}, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{shutdown}}, at.Add(2*time.Millisecond))
+			success := SQLHealthCheckResult{IP: ip, InRecovery: standby, StartedAt: at.Add(time.Second), CompletedAt: at.Add(time.Second + time.Millisecond)}
+			changes := bans.update([]string{ip}, SQLHealthResultsSnapshot{ObservedAt: at.Add(2 * time.Second), Results: []SQLHealthCheckResult{success}})
+			require.Equal(t, []SQLRoutingBanChange{{IP: ip, Reason: SQLRoutingUnbanReasonConclusiveResult}}, changes)
+			require.Empty(t, bans.bannedSnapshot())
+			changes = observeRoutingBanlist(bans, []string{ip}, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{shutdown}}, at.Add(3*time.Second))
+			require.Empty(t, changes, "late pre-unban shutdown must not create another ban")
+			require.False(t, bans.isBanned(ip))
 		})
 	}
 }
@@ -221,13 +215,13 @@ func TestSQLRoutingBanlistRepeatedShutdownAdvancesRecoveryBoundary(t *testing.T)
 	repeated := observeRoutingBanlist(bans, []string{ip}, shutdown, at.Add(2*time.Second))
 	assert.Empty(t, repeated)
 	success := SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: ip}}, PrimaryIPs: []string{ip}}
-	late := bans.update([]string{ip}, success, SQLHealthResultsSnapshot{
-		ScheduledAt: at.Add(time.Second), ObservedAt: at.Add(3 * time.Second), Results: success.Results,
+	late := bans.update([]string{ip}, SQLHealthResultsSnapshot{
+		StartedAt: at.Add(time.Second), ScheduledAt: at.Add(time.Second), ObservedAt: at.Add(3 * time.Second), Results: success.Results,
 	})
 	assert.Empty(t, late)
 	assert.Contains(t, bans, ip)
-	recovered := bans.update([]string{ip}, success, SQLHealthResultsSnapshot{
-		ScheduledAt: at.Add(3 * time.Second), ObservedAt: at.Add(4 * time.Second), Results: success.Results,
+	recovered := bans.update([]string{ip}, SQLHealthResultsSnapshot{
+		StartedAt: at.Add(3 * time.Second), ScheduledAt: at.Add(3 * time.Second), ObservedAt: at.Add(4 * time.Second), Results: success.Results,
 	})
 	require.Len(t, recovered, 1)
 	assert.False(t, bans.isBanned(ip))

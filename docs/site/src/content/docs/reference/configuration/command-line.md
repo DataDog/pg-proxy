@@ -9,6 +9,7 @@ description: "Command-line flags and environment variables of the pg-proxy binar
 
 ```sh
 pg-proxy -config proxy.yaml [-validate-config] [-telemetry datadog|otel|none] [-log-level LEVEL] [-trace-parameters] [-child-span-mode full|sampled]
+pg-proxy -version
 ```
 
 Database, listener, session, and authentication settings are in the [configuration file](configuration-file.md). Telemetry is set only with flags and environment variables.
@@ -24,6 +25,7 @@ Database, listener, session, and authentication settings are in the [configurati
 | `-child-span-mode` | `sampled` with `-telemetry datadog` | `sampled` emits DogStatsD operation metrics and skips child spans for rejected local roots. Use `full` to create every child span. `sampled` requires `-telemetry datadog`; with any other telemetry setting, startup fails. See [Child spans and operation metrics](../observability/tracing.md#child-spans-and-operation-metrics). |
 | `-validate-config` | `false` | Check the configuration file, the credential files and variables it names, local TLS files, and the telemetry flags and environment, then exit without starting the proxy. Errors are printed one per line, naming the setting, flag, or variable; credential errors name the entry by index, such as `user 0`. A file that cannot be decoded stops the check before the others run: a syntax error, a wrong type, or an unknown or duplicate field. YAML errors give a line, JSON type and field errors give a line and column, and a JSON syntax error gives a byte offset. Exits `0` if everything checked is valid, `1` if not. Does not connect to PostgreSQL or open the listener. |
 | `-log-level` | `INFO` | Minimum log level: `DEBUG`, `INFO`, `WARN`, or `ERROR`. Applies to stderr and OTLP logs. |
+| `-version` | `false` | Print the version, commit, and Go version, then exit without reading the configuration file. The version is the release tag for a build of a clean tagged checkout or `go install` at a tag, and a Go pseudo-version for other commits. `+dirty` marks a build with uncommitted changes. Example: `pg-proxy v0.2.0 (commit 82214e39…, go1.26.10)`. |
 
 The binary does not accept positional arguments.
 

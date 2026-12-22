@@ -19,7 +19,7 @@ Include as much information as possible.
 
 To help us pinpoint the issue, please include:
 
-- **PG Proxy version:** the commit SHA you built from (`git rev-parse HEAD` in your checkout).
+- **PG Proxy version:** the output of `pg-proxy -version`, or the commit SHA you built from (`git rev-parse HEAD` in your checkout).
 - **PostgreSQL version** of the backend (`SELECT version();`).
 - **Machine:** operating system, architecture, and Go version (`go version`).
 - **Client:** the driver or tool and its version (for example pgx, psql, JDBC).
@@ -176,6 +176,17 @@ Keep the budgets exact:
 - After review starts, please add new commits instead of force-pushing, so reviewers can see what changed.
 
 Maintainers review pull requests as time allows. If yours has had no response in a week or two, feel free to leave a comment on it.
+
+## Releasing
+
+Maintainers release from `main`:
+
+1. Confirm that the CI gate passed on the `main` commit to release.
+2. Tag the commit and push the tag: `git tag -a vX.Y.Z -m vX.Y.Z <commit>`, then `git push origin vX.Y.Z`.
+3. The [Release workflow](https://github.com/DataDog/pg-proxy/blob/main/.github/workflows/release.yml) builds the Linux archives with GoReleaser and smoke-tests them on amd64 and arm64. It then attests them and attaches them to a draft release with generated notes. A tag with a prerelease suffix, such as `vX.Y.Z-rc.1`, gets a draft prerelease. The workflow fails if the tag is not on `main` or has build metadata, such as `vX.Y.Z+build.1`.
+4. Edit the draft's notes, then publish it.
+
+A pull request that changes [.goreleaser.yaml](https://github.com/DataDog/pg-proxy/blob/main/.goreleaser.yaml), the workflow, or `go.mod` runs the same build and smoke tests on snapshot archives, without releasing. The workflow pins the `goreleaser-cross` image, which provides the Go toolchain for release builds, by digest. Update the image's tag and digest for each Go security release.
 
 ## AI code assistants
 

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -243,6 +244,12 @@ func TestRegistrySQLHealthProberReportsPoolLookupFailure(t *testing.T) {
 
 func TestIsSQLHealthCheckRetriable(t *testing.T) {
 	assert.True(t, IsSQLHealthCheckRetriable(errors.New("temporary")))
+	refused := &sqlHealthProbeError{stage: SQLHealthCheckAcquireStage, err: syscall.ECONNREFUSED}
+	assert.False(t, IsSQLHealthCheckRetriable(refused))
+	assert.False(t, IsSQLHealthCheckRetriable(errors.Join(refused, syscall.ECONNREFUSED)))
+	assert.True(t, IsSQLHealthCheckRetriable(errors.Join(refused, context.DeadlineExceeded)))
+	assert.True(t, IsSQLHealthCheckRetriable(errors.Join(context.DeadlineExceeded, refused)))
+	assert.False(t, IsSQLHealthCheckRetriable(errors.Join(refused, &pgconn.PgError{Code: sqlHealthCheckInvalidPassword})))
 	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: "57P01"}))
 	assert.False(t, IsSQLHealthCheckRetriable(&pgconn.PgError{Code: sqlHealthCheckCrashShutdown}))
 	assert.False(t, IsSQLHealthCheckRetriable(errors.Join(&pgconn.PgError{Code: "57P01"}, &pgconn.PgError{Code: "57P02"})))
@@ -458,7 +465,7 @@ func TestSQLHealthCheckerDoesNotRetryAdministrativeTermination(t *testing.T) {
 			assert.ErrorIs(t, outcome.Results[0].Err, shutdown)
 			assert.False(t, outcome.Results[0].HealthyPrimary())
 			bans := make(sqlRoutingBanlist)
-			bans.update([]string{ip}, outcome, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
+			bans.update([]string{ip}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 			assert.Contains(t, bans, ip)
 		})
 	}

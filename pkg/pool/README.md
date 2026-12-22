@@ -41,10 +41,10 @@ The main path is:
 
 `scheduleSQLRefresh` -> `runSQLHealthGroup` -> `SQLHealthChecker.Check` ->
 `completeSQLHealthCheckMode` -> `aggregateSQLHealthCheckOutcomes` ->
-`hybridHealthPolicy.observeSQLRoundWithRoutingEvidence`.
+`hybridHealthPolicy.observeSQLRound`.
 
 When there are banned IPs, `checkSQLHealthWithRecovery` splits the work into
-routing and recovery probes. Recovery goes through `observeSQLRecovery`, which
+routing and recovery probes. Recovery goes through `observeSQLBanEvidence`, which
 updates bans without selecting a replacement route. `recordSQLCompletePoll`
 reports the original complete snapshot after both parts finish.
 
@@ -67,10 +67,15 @@ for recovery. Each credential waits for all eligible IPs before evaluating its
 routing result, but neither that decision nor the next routing tick waits for
 the banned IPs. At most one recovery poll runs per credential.
 
+Disabling a credential publishes its disabled observation immediately. Once its
+checker is idle, the worker detaches its old probe pools and closes them in the
+background, so cleanup cannot delay enabled credentials. Re-enabling creates new
+pools that are separate from any old pools still closing.
+
 For raw comparisons, a completed poll replaces the credential's previous complete
 snapshot, including old successes becoming errors. Each completed routing poll
 also replaces that credential's routing snapshot as a whole. Recovery results
-update separate ban evidence and never add roles to the routing snapshot.
+update per-IP ban state directly and never add roles to the routing snapshot.
 The worker combines the active credentials' evidence whenever an eligible poll
 finishes; credentials do not have to finish
 together. The one-second tick schedules work, rather than setting the age of
@@ -118,8 +123,8 @@ at 6s and successfully reports standby, it started after both earlier probes
 finished: those older observations can be removed. Only C remains, so this IP no
 longer has conflicting roles. A timeout from C cannot establish that ordering.
 
-Shutdown-banlist exclusions take precedence over this table for routing; see
-[SQL shutdown banlist](#sql-shutdown-banlist). Raw comparison results are unchanged.
+The [SQL routing banlist](#sql-routing-banlist) excludes banned IPs from routing.
+Raw comparison results still include those IPs.
 
 | Results for the same IP | How routing treats that IP |
 | --- | --- |
@@ -197,7 +202,7 @@ owned routing, the worker restores the saved Patroni snapshot instead.
 To keep previous SQL leader B, B must still be a candidate. A successful standby
 answer for B rules it out. An unusable error also rules it out unless another
 credential successfully reports B as primary. Conflicting successful roles or
-more than one primary IP prevent keeping B. A shutdown ban also rules B out.
+more than one primary IP prevent keeping B. The banlist also excludes B while its ban is active.
 
 For a snapshot that reaches `observeSQLRound`, use the following order:
 
@@ -231,11 +236,46 @@ These updates can also restore routing without waiting for SQL to finish:
 | 5. Recovery is already active | Follow later filtered Patroni results, including losing the leader, until a newer-started SQL snapshot arrives. | Move the time barrier when Patroni's leader or one-leader status changes. Repeated reports of the same state do not move it. |
 | 6. None of the above | Keep SQL's route if SQL still owns routing. During fallback, continue publishing filtered Patroni updates. | An unchanged old A does not clear A's exclusion or replace SQL's B. |
 
-Changing routing mode clears this leader history and routing timing, but keeps the
-Patroni cache. Disabling SQL routing immediately restores raw Patroni results,
-even if filtered fallback had already stopped SQL ownership. The worker latches a
-disable for that `PoolHealth`; these reset rules do not mean it can dynamically
-turn SQL routing back on for that same instance.
+### Dynamic routing flags
+
+The routing flag can turn hybrid routing on and off without recreating the host.
+A valid disable immediately restores the complete, unfiltered Patroni snapshot,
+even if filtered fallback had already stopped SQL ownership. Patroni alone supplies
+routing while disabled. SQL checks and raw comparison metrics can continue in
+shadow mode; DNS retention and the live Patroni cache are preserved.
+
+Each actual mode transition clears leadership retention/exclusions, Patroni
+recovery state, routing bans, pending timing comparisons, and the open downtime
+window. Clearing a ban emits an unban with reason `routing_mode_changed`. Shadow
+checks can record new diagnostic bans while routing is off, but these cannot
+filter Patroni and are cleared again on enable.
+
+Routing-flag evaluations are ordered by when they start. An older evaluation cannot
+overwrite a newer completed evaluation; an invalid evaluation keeps the last
+accepted routing mode. Each mode change also advances a routing generation.
+Per-credential checks evaluations use their own ordering boundary, so an older
+checks disable cannot invalidate a newer enable. If a checks evaluation fails,
+its cached value controls whether to probe, while the last valid value controls
+routing. A probe started with checks disabled for routing can update DNS
+retention and report availability and comparisons, even if a valid enable
+arrives before it completes.
+Polls capture that generation before discovery/probing. Old completions remain
+available to raw SQL comparisons, but cannot select routes or mutate bans, even
+after an off/on cycle. Routing aggregates exclude other credentials' snapshots
+from older generations too.
+
+Re-enabling preserves unfiltered Patroni routing until a fresh complete SQL
+decision can take over. Partial and recovery polls can update bans during the
+handoff, and those bans affect client routing once the first complete decision
+is published. No active SQL targets, or no targets with enabled checks, keeps
+routing on Patroni. Recreating a target or re-enabling its checks permits fresh
+routing again; neither can reuse pre-transition evidence.
+
+After enable, routing timing waits for fresh SQL evidence agreeing with a unique
+Patroni leader. That agreement establishes a baseline and emits no comparison.
+Subsequent failovers are timed normally, so off-mode time and the enable handoff
+cannot become a downtime or speedup sample. A queued routing comparison from an
+older generation is discarded before hook delivery.
 
 ### Examples and limits
 
@@ -270,28 +310,30 @@ evidence, freshness, and recovery eligibility.
 [sql_health_banlist_recovery_test.go](sql_health_banlist_recovery_test.go) covers
 independent scheduling, availability updates, and probe-pool retention.
 
-## SQL shutdown banlist
+## SQL routing banlist
 
-The hybrid policy remembers an IP after PostgreSQL `57P01` administrative
-termination, `57P02` crash shutdown, or `57P03` containing
-`the database system is shutting down`. Timeouts, connection refusal,
-authentication failures, and startup responses do not create a ban.
+The hybrid policy bans an IP after PostgreSQL `57P01` administrative
+termination, `57P02` crash shutdown, `57P03` containing
+`the database system is shutting down`, or a TCP connection refusal
+(`ECONNREFUSED`). Every cause in a joined error must be a refusal to
+create a `connection_refused` ban. Any qualifying shutdown cause creates
+a `postgres_shutdown` ban, regardless of other causes or their order.
+
 `57P01` can also mean an individual session was terminated. Treating it as
 shutdown evidence and banning its IP immediately is an intentional policy choice.
-Do not retry it within the poll: a later timeout or success must not hide the
-shutdown observation. Recovery requires a qualifying later poll, and cached
-shutdown evidence from another credential still vetoes recovery until that
-credential's snapshot is replaced or removed.
-Wrapped and joined errors are checked cause by cause. Any qualifying shutdown
-cause creates a ban, regardless of other causes or their order.
+Shutdown and refusal-only errors stop retries within the poll so a later attempt
+cannot hide the ban evidence. Any credential can unban the IP with a successful
+primary or standby probe started after the latest ban evidence was observed.
+Cached failures from another credential cannot veto that newer success or
+recreate the ban.
 
-Any accepted credential poll can record a shutdown ban for its IP, even if DNS
+Any accepted credential poll can record a ban for its IP, even if DNS
 added another candidate that the poll did not check. With SQL routing enabled,
 the ban also marks that IP unhealthy in the current published route immediately.
-Partial polls still cannot select a replacement or clear a ban using a successful
-role result. Routing ownership and retained addresses stay unchanged.
+Partial polls can update per-IP eligibility, but cannot select a replacement
+route. Routing ownership and retained addresses stay unchanged.
 
-If older SQL evidence cannot replace a Patroni recovery route, shutdown bans
+If older SQL evidence cannot replace a Patroni recovery route, bans
 still mark those IPs unhealthy in the published route. This does not select a
 replacement leader or change the recovery freshness boundary.
 
@@ -320,6 +362,12 @@ primary, subscribers receive a missed SQL availability observation for this tick
 This prevents an earlier writable result from remaining current. A primary found
 on this tick still reports writable immediately. This availability update does
 not create a complete raw comparison or count as a missed scheduling tick.
+Availability waits for the probe results it needs, but not for routing flag
+evaluation or routing/comparison callbacks. The complete poll publishes no
+second availability observation after an early writable result. Disabled checks
+publish their disabled observation without reserving a routing poll or waiting
+for recovery. Probe pools are released when the checker is idle; a busy checker
+is retried on the next disabled tick so cleanup cannot block new routing probes.
 
 Each credential's routing snapshot captures the banned IPs it skipped. Another
 credential unbanning an IP does not fill that gap: a new normal routing poll
@@ -329,15 +377,18 @@ Successful unbanning also records a per-IP routing boundary. Normal results
 from every credential must start after that boundary to supply routing evidence
 again. Older results do not satisfy coverage, including a poll that started
 before the ban and finished after recovery. DNS eviction removes the boundary.
+Cached credential snapshots containing only currently banned IPs do not
+contribute a timestamp to routing freshness. Evidence for an eligible IP still
+keeps its original start time, including a timeout or unknown role.
 The boundary stays in the same entry after unbanning; only active entries count
 as bans. It also filters incoming health and ban evidence, including shutdown
 errors, so an old poll cannot re-ban an IP after recovery. A later timeout does
 not erase the boundary. A probe started at or before that boundary is ignored
 even if it finishes afterward; raw comparisons retain its original results.
 
-Recovery checks whether an IP can leave the banlist. It updates separate
-per-credential, per-IP ban evidence, including cached shutdowns that still veto
-recovery. A new IP discovered during a recovery poll does not prevent recovery
+Recovery checks whether an IP can leave the banlist. It uses fresh observations
+and the IP's ban boundary, without saving each credential's result for unban
+evaluation. A new IP discovered during a recovery poll does not prevent recovery
 of an IP that poll checked. Full eligible-IP coverage is required for normal
 routing decisions, not for per-IP recovery. Recovery does not create a routing
 snapshot, replace a routing role, or refresh routing timestamps. It also leaves
@@ -347,14 +398,14 @@ a fresh absence window to revalidate it even if DNS still omits it. This applies
 and standby recovery; timeouts, DNS removal, and repeated successes without
 another unban do not reset the counter. Only a normal poll can grant new
 primary-based DNS protection. If revalidation remains delayed through another
-full absence window, the IP can still be evicted. An older recovery completion
-cannot replace newer ban evidence or erase shutdown evidence observed while
-its probe was running.
-Without a recorded recovery boundary, late shutdown evidence is also ignored
-when a successful probe for the same credential and IP started strictly after
-that shutdown probe finished. This prevents delayed results from re-banning a
-recovered primary. Overlapping or unknown-time probes still give shutdown
-precedence in that case; raw comparisons keep the original errors.
+full absence window, the IP can still be evicted. A success cannot clear a
+shutdown recorded after that success's probe started. Probe start time, rather
+than scheduled tick time or arrival order, determines this freshness check.
+The per-IP entry also remembers the newest successful probe start so a delayed
+shutdown proven older than that success is ignored, even before the first ban.
+This uses no saved credential role or error. Overlapping or unknown-time
+shutdown observations remain conservative; raw comparisons keep the original
+results.
 
 For example, recovery may find that banned `ip1` is a standby while normal
 routing uses primary `ip2`. If the recovery rules allow unbanning `ip1`, the next
@@ -368,9 +419,9 @@ of their original poll.
 Banned results do not force SQL fallback, and cached Patroni fallback cannot
 select them. Recovery can clear a ban as soon as its result finishes, but the
 next routing poll must actually check that newly eligible IP before selecting
-a route. A successful role result from a poll started after the latest observed shutdown
-clears it, provided the current credential evidence contains neither shutdown
-nor conflicting roles for that IP. Cached successes and polls already in flight
+a route. A successful role probe started after the latest ban observation
+clears the ban. Primary/standby disagreement across credentials is a routing
+question, not a reason to keep the IP banned. Cached successes and probes in flight
 when the ban was observed cannot clear it. Removing an IP from the retained SQL
 candidate set also removes its ban, including when the last candidate is evicted
 and routing returns to Patroni. Clearing bans after the final candidate is

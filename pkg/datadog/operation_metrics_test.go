@@ -18,9 +18,14 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
-func TestOperationTracerKeepsPropagatedAndUndecidedChildren(t *testing.T) {
+func TestNewTracerAdaptsRunningTracer(t *testing.T) {
+	t.Setenv("DD_SPAN_SAMPLING_RULES", "")
+	t.Setenv("DD_SPAN_SAMPLING_RULES_FILE", "")
 	mt := mocktracer.Start()
 	defer mt.Stop()
+	adapter, err := NewTracer(ChildSpansSampled)
+	require.NoError(t, err)
+
 	for _, tc := range []struct {
 		name    string
 		sql     string
@@ -32,7 +37,7 @@ func TestOperationTracerKeepsPropagatedAndUndecidedChildren(t *testing.T) {
 		{"keeps rejected propagated", "SELECT 1 /*traceparent='00-0000000000000000000000000000002a-000000000000000b-00'*/", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, _ := (operationTracer{}).StartRoot("query", tc.sql)
+			root, _ := adapter.StartRoot("query", tc.sql)
 			defer root.Finish(nil)
 			if tc.dropped {
 				root.SetTag(ext.ManualDrop, true)
@@ -40,6 +45,31 @@ func TestOperationTracerKeepsPropagatedAndUndecidedChildren(t *testing.T) {
 			require.Equal(t, tc.keep, root.(pgproxy.OperationMetricsReporter).KeepChildSpans())
 		})
 	}
+	require.Len(t, mt.FinishedSpans(), 3)
+}
+
+func TestNewTracerModes(t *testing.T) {
+	t.Setenv("DD_SPAN_SAMPLING_RULES", "")
+	t.Setenv("DD_SPAN_SAMPLING_RULES_FILE", "")
+
+	for _, env := range []string{"DD_SPAN_SAMPLING_RULES", "DD_SPAN_SAMPLING_RULES_FILE"} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(env, "configured")
+			adapter, err := NewTracer(ChildSpansSampled)
+			require.ErrorContains(t, err, env)
+			require.Nil(t, adapter)
+
+			for _, mode := range []ChildSpanMode{"", ChildSpansFull} {
+				adapter, err := NewTracer(mode)
+				require.NoError(t, err)
+				require.IsType(t, Tracer{}, adapter)
+			}
+		})
+	}
+
+	adapter, err := NewTracer("invalid")
+	require.ErrorContains(t, err, "child span mode must be full or sampled")
+	require.Nil(t, adapter)
 }
 
 type operationMetricsTestSink struct {

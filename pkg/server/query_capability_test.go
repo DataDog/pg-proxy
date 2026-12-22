@@ -109,7 +109,7 @@ func (b *queryCapabilityBackend) Run(_ context.Context, fn func() error, _ sessi
 	}
 	return fn(), nil
 }
-func (b *queryCapabilityBackend) Acquire(context.Context, session.LinkRequest) (link.Link, error) {
+func (b *queryCapabilityBackend) Checkout(context.Context, session.LinkRequest) (session.AcquiredLink, error) {
 	b.checkouts.Add(1)
 	proxy, postgres := net.Pipe()
 	b.t.Cleanup(func() { _ = proxy.Close(); _ = postgres.Close() })
@@ -126,5 +126,5 @@ func (b *queryCapabilityBackend) Acquire(context.Context, session.LinkRequest) (
 		peer.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		_ = peer.Flush()
 	}()
-	return link.NewFrontendLink(pgproto3.NewFrontend(proxy, proxy)), nil
+	return session.AcquiredLink{Link: link.NewFrontendLink(pgproto3.NewFrontend(proxy, proxy))}, nil
 }

@@ -374,6 +374,6 @@ func TestSQLHealthCheckDoesNotRetryTerminatedSessionAgainstPostgres(t *testing.T
 	require.NoError(t, admin.QueryRow(ctx, SQLHealthCheckQuery).Scan(&inRecovery))
 	assert.False(t, inRecovery, "the server remains primary; banning session termination is intentional")
 	bans := make(sqlRoutingBanlist)
-	bans.update([]string{config.Host}, outcome, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
+	bans.update([]string{config.Host}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 	assert.Contains(t, bans, config.Host)
 }
