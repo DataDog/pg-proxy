@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/pg-proxy/pkg/session"
 	"github.com/DataDog/pg-proxy/pkg/topology"
 )
 
@@ -33,6 +34,12 @@ func (b *testManagedBackend) Close() {
 	}
 	b.closed.Store(true)
 }
+
+// Keep backend identity visible across SessionBackend calls, even when two
+// backends share a primary address.
+type identityTestBackend struct{ testBackend }
+
+func (b *identityTestBackend) SessionBackend() session.Backend { return b }
 
 func TestReconcilerCreatesReplacesAndRemovesBackends(t *testing.T) {
 	runtime := New()
@@ -73,6 +80,179 @@ func TestReconcilerCreatesReplacesAndRemovesBackends(t *testing.T) {
 	_, found = runtime.GetBackend("cluster")
 	assert.False(t, found)
 	assert.True(t, created["cluster"][1].closed.Load())
+}
+
+func TestReconcilerRemapsSessionsWhenReplacingSameNameBackend(t *testing.T) {
+	tests := []struct {
+		name       string
+		initial    Snapshot[string]
+		updated    Snapshot[string]
+		wantDB     string
+		wantClosed bool
+	}{
+		{
+			name: "database settings change",
+			initial: Snapshot[string]{
+				Databases: map[Identifier]string{"primary": "host-a"},
+				Clusters:  map[Identifier]Cluster{"cluster": {Primary: "primary"}},
+				LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+					"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+				},
+			},
+			updated: Snapshot[string]{
+				Databases: map[Identifier]string{"primary": "host-b"},
+				Clusters:  map[Identifier]Cluster{"cluster": {Primary: "primary"}},
+				LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+					"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+				},
+			},
+			wantDB:     "host-b",
+			wantClosed: true,
+		},
+		{
+			name: "replica membership change",
+			initial: Snapshot[string]{
+				Databases: map[Identifier]string{"primary": "host-a"},
+				Clusters:  map[Identifier]Cluster{"cluster": {Primary: "primary"}},
+				LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+					"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+				},
+			},
+			updated: Snapshot[string]{
+				Databases: map[Identifier]string{"primary": "host-a", "replica": "host-r"},
+				Clusters:  map[Identifier]Cluster{"cluster": {Primary: "primary", Replicas: []string{"replica"}}},
+				LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+					"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+				},
+			},
+			wantDB:     "host-a",
+			wantClosed: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := New()
+			created := make([]*testManagedBackend, 0, 2)
+			reconciler := NewReconciler(ReconcilerConfig[string]{
+				Runtime: runtime,
+				Factory: func(_ context.Context, _ string, primary string, _ []string) (ManagedBackend, error) {
+					backend := &testManagedBackend{Backend: &identityTestBackend{testBackend{id: primary}}}
+					created = append(created, backend)
+					return backend, nil
+				},
+			})
+
+			require.NoError(t, reconciler.Accept(test.initial))
+			active := &testSession{backend: created[0].SessionBackend()}
+			runtime.Sessions().Register(active.Identifier(), active)
+			created[0].onClose = func() {
+				assert.Same(t, created[1].SessionBackend(), active.backend)
+				if assert.Len(t, active.readStates, 1) {
+					assert.Same(t, created[1].SessionBackend(), active.readStates[0].Backend)
+				}
+			}
+
+			require.NoError(t, reconciler.Accept(test.updated))
+
+			require.Len(t, created, 2)
+			assert.Equal(t, test.wantDB, created[1].Backend.(*identityTestBackend).id)
+			assert.Equal(t, test.wantClosed, created[0].closed.Load())
+			assert.Same(t, created[1].SessionBackend(), active.backend)
+			require.Len(t, active.readStates, 1)
+			assert.Same(t, created[1].SessionBackend(), active.readStates[0].Backend)
+			runtime.Sessions().Delete(active.Identifier())
+		})
+	}
+}
+
+type readRemapSession struct {
+	testSession
+	readRemapped chan struct{}
+}
+
+func (s *readRemapSession) RemapReadStates(reads []session.ReadStateConfig) {
+	s.testSession.RemapReadStates(reads)
+	s.readRemapped <- struct{}{}
+}
+
+func TestReconcilerRemapsSessionsAfterBackendCreationRetries(t *testing.T) {
+	runtime := New()
+	initialBackend := &testManagedBackend{Backend: &identityTestBackend{testBackend{id: "old"}}}
+	replacement := &testManagedBackend{Backend: &identityTestBackend{testBackend{id: "new"}}}
+	retry := make(chan struct{}, 1)
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	initialBackend.onClose = func() {
+		close(closing)
+		<-release
+	}
+	attempts := 0
+	reconciler := NewReconciler(ReconcilerConfig[string]{
+		Runtime: runtime,
+		Factory: func(_ context.Context, _ string, primary string, _ []string) (ManagedBackend, error) {
+			if primary == "old" {
+				return initialBackend, nil
+			}
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("replacement temporarily unavailable")
+			}
+			return replacement, nil
+		},
+		Retry: func(ctx context.Context, create func() (ManagedBackend, error)) (ManagedBackend, error) {
+			select {
+			case <-retry:
+				return create()
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	})
+	initial := Snapshot[string]{
+		Databases: map[Identifier]string{"primary": "old"},
+		Clusters:  map[Identifier]Cluster{"cluster": {Primary: "primary"}},
+		LogicalDatabases: map[Identifier]topology.LogicalDatabase{
+			"app": {Cluster: "cluster", ReadClusters: topology.ReadClusters{"cluster": {Weight: 100}}},
+		},
+	}
+	require.NoError(t, reconciler.Accept(initial))
+	active := &readRemapSession{
+		testSession:  testSession{backend: initialBackend.SessionBackend()},
+		readRemapped: make(chan struct{}, 1),
+	}
+	runtime.Sessions().Register(active.Identifier(), active)
+
+	next := cloneSnapshot(initial)
+	next.Databases["primary"] = "new"
+	accepted := make(chan error, 1)
+	go func() { accepted <- reconciler.Accept(next) }()
+	t.Cleanup(func() {
+		close(retry)
+		close(release)
+		select {
+		case err := <-accepted:
+			assert.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Error("replacement did not finish after the old backend closed")
+		}
+	})
+	select {
+	case <-closing:
+	case <-time.After(time.Second):
+		t.Fatal("replacement did not begin retiring the old backend")
+	}
+	assert.Same(t, initialBackend.SessionBackend(), active.backend)
+
+	retry <- struct{}{}
+	select {
+	case <-active.readRemapped:
+	case <-time.After(time.Second):
+		t.Fatal("retry did not remap the session while the old backend was closing")
+	}
+	assert.Same(t, replacement.SessionBackend(), active.backend)
+	require.Len(t, active.readStates, 1)
+	assert.Same(t, replacement.SessionBackend(), active.readStates[0].Backend)
 }
 
 func TestReconcilerDatabaseUpdateHandlerAvoidsBackendReplacement(t *testing.T) {
@@ -355,12 +535,15 @@ func TestReconcilerPublishesConfigurationBeforeCreatingBackends(t *testing.T) {
 	}
 }
 
-func TestReconcilerClosesBackendBeforeReplacingOrRemovingIt(t *testing.T) {
+func TestReconcilerClosesBackendWhenReplacingOrRemovingIt(t *testing.T) {
 	for _, replace := range []bool{true, false} {
 		t.Run(map[bool]string{true: "replace", false: "remove"}[replace], func(t *testing.T) {
 			r := NewReconciler(ReconcilerConfig[string]{})
 			previous := &testManagedBackend{}
 			previous.onClose = func() {
+				if replace {
+					return
+				}
 				actual, found := r.GetManagedBackend("cluster")
 				assert.True(t, found)
 				assert.Same(t, previous, actual)
@@ -546,32 +729,42 @@ func TestReconcilerReadinessFinishesBeforeRetirement(t *testing.T) {
 	}
 }
 
-func TestReconcilerSkipsReadinessAfterRetirement(t *testing.T) {
+func TestReconcilerSkipsReadinessAndRemapAfterRetirement(t *testing.T) {
 	for _, replace := range []bool{true, false} {
 		t.Run(map[bool]string{true: "replace", false: "remove"}[replace], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				runtime := New()
+				runtime.RegisterLogicalDatabase("app", topology.LogicalDatabase{Cluster: "cluster"})
+				original := &identityTestBackend{testBackend{id: "original"}}
+				active := &testSession{backend: original}
+				runtime.Sessions().Register(active.Identifier(), active)
+
 				var events []BackendReady
 				r := NewReconciler(ReconcilerConfig[string]{
+					Runtime:      runtime,
 					BackendReady: func(event BackendReady) { events = append(events, event) },
 				})
 				pending := &future[ManagedBackend]{done: make(chan struct{})}
 				r.registerBackend("cluster", pending)
 				r.observeBackendReady("cluster", pending, true, time.Now())
 				synctest.Wait()
+				replacementBackend := &identityTestBackend{testBackend{id: "replacement"}}
 				if replace {
-					replacement := newSettledFuture[ManagedBackend](&testManagedBackend{})
+					replacement := newSettledFuture[ManagedBackend](&testManagedBackend{Backend: replacementBackend})
 					r.registerBackend("cluster", replacement)
 					r.observeBackendReady("cluster", replacement, false, time.Now())
 				} else {
 					r.deregisterBackend("cluster")
 				}
-				pending.settle(&testManagedBackend{})
+				pending.settle(&testManagedBackend{Backend: &identityTestBackend{testBackend{id: "retired"}}})
 				synctest.Wait()
 				if replace {
 					require.Len(t, events, 1)
 					assert.False(t, events[0].Initial)
+					assert.Same(t, replacementBackend, active.backend)
 				} else {
 					assert.Empty(t, events)
+					assert.Same(t, original, active.backend)
 				}
 			})
 		})
