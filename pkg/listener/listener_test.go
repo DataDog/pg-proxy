@@ -342,16 +342,21 @@ func TestLoadShedding(t *testing.T) {
 	require.True(t, ok)
 
 	shedder.active.Store(true)
-	client, frontend = connect(t)
-	defer client.Close()
-	frontend.Send(startup)
-	require.NoError(t, frontend.Flush())
-	message, err = frontend.Receive()
-	require.NoError(t, err)
-	response, ok := message.(*pgproto3.ErrorResponse)
-	require.True(t, ok)
-	assert.Equal(t, "FATAL", response.Severity)
-	assert.Equal(t, pgerrcode.ConnectionFailure, response.Code)
+	for _, capability := range []string{"", "true", "false", "malformed"} {
+		t.Run("capability_"+capability, func(t *testing.T) {
+			client, frontend := connect(t)
+			defer client.Close()
+			startup.Parameters["options"] = "-c pg_proxy.query_load_shedding=" + capability
+			frontend.Send(startup)
+			require.NoError(t, frontend.Flush())
+			message, err := frontend.Receive()
+			require.NoError(t, err)
+			response, ok := message.(*pgproto3.ErrorResponse)
+			require.True(t, ok)
+			assert.Equal(t, "FATAL", response.Severity)
+			assert.Equal(t, pgerrcode.ConnectionFailure, response.Code)
+		})
+	}
 }
 
 func TestLoadSheddingConnectionRejectionSSL(t *testing.T) {
@@ -635,4 +640,45 @@ func TestHandleStartupRollsBackSlotOnPostRegisterFailure(t *testing.T) {
 	var notified *clientNotifiedError
 	assert.False(t, errors.As(err, &notified))
 	assert.Equal(t, int32(0), admission.GetGlobalCount())
+}
+
+func TestHandleStartupAssignsOffsetPIDRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine, _, _, err := newTestListener(ctx)
+	require.NoError(t, err)
+	defer engine.Close()
+
+	runStartup := func() uint32 {
+		t.Helper()
+		server, client := net.Pipe()
+		server.SetDeadline(time.Now().Add(3 * time.Second))
+		client.SetDeadline(time.Now().Add(3 * time.Second))
+		defer server.Close()
+		done := make(chan Session, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			defer client.Close()
+			sess, startupErr := engine.handleStartup(t.Context(), t.Context(), client, &pgproto3.StartupMessage{
+				Parameters: map[string]string{"user": "testuser", "database": "testdb"},
+			})
+			done <- sess
+			errCh <- startupErr
+		}()
+		_, readErr := io.ReadAll(server)
+		require.NoError(t, readErr)
+		require.NoError(t, <-errCh)
+		return (<-done).(*pgsession.Session).PID()
+	}
+
+	first := runStartup()
+	assert.GreaterOrEqual(t, first, uint32(0x40000000))
+	assert.LessOrEqual(t, first, uint32(0x7fffffff))
+	assert.Equal(t, uint32(0x40000001), first)
+
+	// Verify wraparound stays within [0x40000000, 0x7fffffff].
+	engine.connCount.Store(0x3ffffffe)
+	assert.Equal(t, uint32(0x7fffffff), runStartup())
+	assert.Equal(t, uint32(0x40000000), runStartup())
+	assert.Equal(t, uint32(0x40000001), runStartup())
 }

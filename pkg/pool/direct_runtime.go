@@ -7,6 +7,7 @@ package pool
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,7 +24,7 @@ type DirectAcquireRunner func(
 type DirectRuntimeHooks struct {
 	AcquireFinished func(error, int)
 	HealthyUpdated  func([]string)
-	ExportStats     func(string, *pgxpool.Stat)
+	ExportStats     func(string, PoolStats)
 }
 
 // DirectRuntimeConfig configures a multi-instance direct pool.
@@ -98,6 +99,37 @@ func (r *DirectRuntime) AcquireOnce(ctx context.Context) (*pgxpool.Conn, int, er
 	return conn, index, err
 }
 
+// DialConfig returns a pgxpool.Config suitable for dialing a dedicated
+// connection to a currently healthy instance managed by this runtime.
+// When the instance wraps a resizable pool, DialConfig() is preferred over
+// Config() so pool-accounting hooks are not attached.
+func (r *DirectRuntime) DialConfig() (*pgxpool.Config, error) {
+	if r == nil || r.state == nil {
+		return nil, ErrNoHealthyInstances
+	}
+	address, _, err := r.state.NextHealthyAddress(r.databaseHost)
+	if err != nil {
+		return nil, err
+	}
+	instance, ok := r.state.Load(address)
+	if !ok {
+		return nil, &InstanceNotFoundError{Address: address, DatabaseHost: r.databaseHost}
+	}
+	provider, ok := instance.(interface{ Pool() ConnectionPool })
+	if !ok {
+		return nil, fmt.Errorf("direct pool instance %s does not expose a connection pool", address)
+	}
+	connPool := provider.Pool()
+	if connPool == nil {
+		return nil, fmt.Errorf("pool not initialized for instance %s", address)
+	}
+	cfg := connectionPoolDialConfig(connPool)
+	if cfg == nil {
+		return nil, fmt.Errorf("dial config unavailable for instance %s", address)
+	}
+	return cfg, nil
+}
+
 // CheckHealth updates all instance health in parallel.
 func (r *DirectRuntime) CheckHealth() {
 	r.state.CheckAllHealth()
@@ -118,7 +150,13 @@ func (r *DirectRuntime) ExportDirectPoolStats() {
 		return
 	}
 	r.state.Range(func(address string, instance PostgresInstance) bool {
-		if stats := instance.Stat(); stats != nil {
+		var stats PoolStats
+		if provider, ok := instance.(interface{ PoolStats() PoolStats }); ok {
+			stats = provider.PoolStats()
+		} else {
+			stats = PoolStats{Stat: instance.Stat()}
+		}
+		if stats.Stat != nil {
 			r.hooks.ExportStats(address, stats)
 		}
 		return true

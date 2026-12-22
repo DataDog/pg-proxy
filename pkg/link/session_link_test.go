@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -827,4 +828,54 @@ func TestLoginUserIsKeptInConnState(t *testing.T) {
 	require.Equal(t, "app_user", state.loginUser, "the state reads the user from the conn's config")
 	state.loginUser = "kept_user"
 	require.Equal(t, "kept_user", LoginUser(conn), "LoginUser reads the state, not the config")
+}
+
+// TestReleaseUnhealthyNotificationClosesConnection verifies that an unexpected
+// NotificationResponse on a pooled backend marks the link unhealthy so Release
+// closes the connection instead of returning a LISTEN-poisoned backend to the pool.
+func TestReleaseUnhealthyNotificationClosesConnection(t *testing.T) {
+	metrics := newRecordingMetrics()
+	restore := pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics})
+	t.Cleanup(restore)
+
+	conn := newSessionLinkTestPoolConnServing(t, func(backend *pgproto3.Backend) {
+		if _, err := backend.Receive(); err != nil {
+			return
+		}
+		backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
+		backend.Send(&pgproto3.NotificationResponse{PID: 99, Channel: "leaked", Payload: "p"})
+		backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		_ = backend.Flush()
+		// Read the Terminate sent when Release closes the unhealthy connection.
+		_, _ = backend.Receive()
+	})
+	pooled := conn.Conn()
+	tags := []string{"database_cluster:test-cluster"}
+	sl, err := New(conn, Options{MetricTags: tags})
+	require.NoError(t, err)
+
+	sl.Send(&pgproto3.Query{String: "COMMIT"}, query.QueryReply)
+	require.NoError(t, sl.Flush())
+
+	msg, err := sl.Receive()
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.CommandComplete{}, msg)
+
+	msg, err = sl.Receive()
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.NotificationResponse{}, msg)
+
+	msg, err = sl.Receive()
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.ReadyForQuery{}, msg)
+	sl.ResolveNextExpectation()
+	sl.HandleReadyForQuery(query.Idle)
+	require.True(t, sl.Idle(), "link must still report idle so the session releases it immediately")
+
+	require.NoError(t, sl.Release())
+	assert.True(t, pooled.IsClosed(), "LISTEN-poisoned connection must be closed on Release")
+	wantTags := append(slices.Clone(tags), "state:unhealthy")
+	counts, emitted := metrics.getCount("datadog.pg_proxy.sessions.connections.destroyed.release_non_idle", wantTags)
+	assert.True(t, emitted)
+	assert.Equal(t, []int64{1}, counts)
 }

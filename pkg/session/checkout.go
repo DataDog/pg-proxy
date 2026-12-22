@@ -23,6 +23,7 @@ type linkProtocol interface {
 	ResolveNextExpectation()
 	DiscardUntilSync()
 	Idle() bool
+	TxStatus() query.TxStatus
 	HandleReadyForQuery(txStatus query.TxStatus)
 	RecordNewNamedPreparedStmt(preparedStatement prepared.PreparedStatement) error
 	RecordExistingNamedPreparedStmtUsed(preparedStatement prepared.PreparedStatement) error

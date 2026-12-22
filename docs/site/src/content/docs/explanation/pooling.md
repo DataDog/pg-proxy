@@ -17,6 +17,7 @@ PG Proxy provides transaction-level connection pooling. Client sessions can shar
 | `pkg/backend` | Connection checkout and session-link construction |
 | `pkg/link` | Session-to-Postgres link and connection release |
 | `pkg/prepared` | Prepared-statement name mapping for transaction pooling |
+| `pkg/listennotify` | Multiplexed `LISTEN`/`UNLISTEN` broker per cluster |
 | `pkg/session` | Client session protocol and lifecycle |
 
 ## Sessions and connections are different limits
@@ -57,6 +58,18 @@ A connection returns to the pool after every transaction and every autocommit st
 - PostgreSQL sends a `ParameterStatus` message, which reports a change to a setting such as `TimeZone`, even one made inside a function.
 
 The scan errs toward resetting: a false alarm costs one reset, while a missed change leaks a setting to the next client. It cannot see changes that functions or triggers make without the client's SQL naming them, so `dynamic` suits databases where clients change session state only in their own SQL. [Transaction-pooling compatibility](../reference/compatibility.md#reset-modes) lists what `dynamic` can miss. To measure it on your own traffic first, run `audit` and watch the [reset metrics](../reference/observability/metrics.md#pool-waits-and-connection-reuse).
+
+## Multiplexed `LISTEN` and `NOTIFY`
+
+In plain transaction pooling, a `LISTEN` statement would attach to whichever pooled backend connection happened to serve that request, breaking notifications for the listener and leaking `NotificationResponse` messages onto later clients.
+
+PG Proxy solves this with `pkg/listennotify`: each cluster backend owns a lazy, ref-counted broker that opens **at most one dedicated primary PostgreSQL connection** outside the transaction pool (so it never consumes a `databases[].max_conns` slot and never runs `RESET ALL`).
+
+- **Lazy lifecycle:** No broker connection is dialed until a client issues `LISTEN`. When all subscriptions drop to zero or the backend closes, the broker closes its connection.
+- **Ref-counted channel fan-out:** The broker tracks subscribed sessions per PostgreSQL-normalized channel name (unquoted ASCII-lowercased, quoted case-preserving, truncated to 63 bytes). It executes `LISTEN` on the broker connection on the `0 -> 1` transition before replying to the client, and `UNLISTEN` on the `1 -> 0` transition. Incoming `NotificationResponse` frames are fanned out in memory to each subscribed session's queue.
+- **Dynamic byte-capped and lag-bounded queues:** Each subscriber queue grows dynamically on demand and holds zero buffered entries when idle, so bursts are absorbed without dropping fast listeners while idle subscribers consume no queue memory. Buffering is bounded per subscriber by `proxy.subscriber_queue_max_bytes` (default 4 MiB) and `proxy.subscriber_max_lag` (default `30s`), and across the entire proxy by a shared global queue byte budget (`proxy.listen_notify_max_queue_bytes`, default 256 MiB).
+- **Autocommit, transactional semantics, and deferred delivery:** Idle `LISTEN`/`UNLISTEN` commands require zero pooled backend checkouts. Inside an explicit transaction, `LISTEN`/`UNLISTEN` statements are staged on the session and applied to the broker only when `COMMIT` succeeds (or discarded on `ROLLBACK` or transaction error). While a backend link or explicit transaction is active, outgoing notifications are deferred and delivered once the session returns to idle between transactions; notifications for channels the session has since unlistened are filtered out before flushing. `NOTIFY` and `pg_notify()` remain normal transactional SQL, so notifications propagate across all PG Proxy replicas via PostgreSQL.
+- **Failure handling, split-brain, and drain:** A slow subscriber whose queue exceeds its byte cap, the global byte budget, or `subscriber_max_lag` is evicted with `FATAL 57P01` without blocking healthy subscribers (a socket write error closes the connection directly). The broker keeps TCP keepalives enabled and periodically probes its primary connection with `SELECT pg_is_in_recovery()` so a silent network blackhole or a demoted standby is detected within seconds. If the broker's primary connection drops, times out, or enters recovery, all subscribed sessions are disconnected with `FATAL 57P01` so clients reconnect and resync; during a split-brain where an isolated old primary continues accepting `NOTIFY` before demotion, notification loss matches plain PostgreSQL. Because idle listening sessions hold no pooled backend link, `SIGTERM` drains them immediately with `FATAL 57P01` so clients reconnect to sibling replicas.
 
 ## Related documentation
 

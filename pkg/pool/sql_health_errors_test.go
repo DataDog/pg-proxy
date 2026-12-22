@@ -114,12 +114,12 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 		name              string
 		last              error
 		fallback, timeout string
-		wantBan           bool
+		banReason         string
 	}{
-		{"refusal then timeout", context.DeadlineExceeded, SQLHealthFallbackTimeout, SQLHealthTimeoutContext, false},
-		{"refusal then password", &pgconn.PgError{Code: "28P01"}, SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone, false},
-		{"all refusals", syscall.ECONNREFUSED, "", "", false},
-		{"refusal then shutdown", &pgconn.PgError{Code: "57P01"}, "", "", true},
+		{"refusal then timeout", context.DeadlineExceeded, SQLHealthFallbackTimeout, SQLHealthTimeoutContext, ""},
+		{"refusal then password", &pgconn.PgError{Code: "28P01"}, SQLHealthFallbackIndeterminate, SQLHealthTimeoutNone, ""},
+		{"all refusals", syscall.ECONNREFUSED, "", "", SQLRoutingBanReasonConnectionRefused},
+		{"refusal then shutdown", &pgconn.PgError{Code: "57P01"}, "", "", SQLRoutingBanReasonPostgresShutdown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Exercise pgx's real ConnectError / per-attempt / joined wrappers without network I/O.
@@ -152,6 +152,7 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 			assert.Equal(t, tc.timeout, decision.timeoutType)
 			if tc.fallback != "" {
 				assert.Equal(t, SQLRoutingResultCachedFallback, decision.routingResult)
+				assert.Empty(t, decision.routingBanChanges)
 				assert.Equal(t, patroni, decision.health)
 				assert.NotContains(t, aggregate.Health, uncertainIP, "mixed causes cannot label an unknown IP unhealthy")
 			} else {
@@ -180,7 +181,8 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 				assert.Empty(t, conclusiveErrors)
 			} else {
 				assert.Empty(t, fallbacks)
-				if tc.wantBan {
+				if tc.banReason != "" {
+					assert.Equal(t, []SQLRoutingBanChange{{IP: uncertainIP, Banned: true, Reason: tc.banReason}}, decision.routingBanChanges)
 					assert.Contains(t, decision.routingBannedIPs, uncertainIP)
 					assert.Empty(t, conclusiveErrors, "ban transitions replace repeated conclusive-error callbacks")
 				} else {
@@ -188,8 +190,8 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 				}
 			}
 
-			// A successful role still resolves the raw role aggregate. A shutdown ban
-			// continues excluding this IP while shutdown evidence is also present.
+			// A successful role resolves the raw aggregate, while ban evidence
+			// in the same poll keeps the IP excluded from routing.
 			resolved := aggregateSQLHealthCheckResults([]SQLHealthCheckResult{
 				{IP: primaryIP}, {IP: uncertainIP, Err: err}, {IP: uncertainIP, InRecovery: true},
 			})
@@ -198,7 +200,7 @@ func TestHybridHealthClassifiesDriverCombinedConnectionErrors(t *testing.T) {
 			assert.Equal(t, map[string]bool{primaryIP: true, uncertainIP: false}, decision.health)
 			conclusiveErrors = nil
 			worker.reportConclusiveErrors([]completedSQLHealthCheck{{target: &sqlHealthTarget{}, outcome: resolved.Outcome}}, decision)
-			if tc.fallback != "" || tc.wantBan {
+			if tc.fallback != "" || tc.banReason != "" {
 				assert.Empty(t, conclusiveErrors, "mixed errors and banned IPs do not report conclusive-error callbacks")
 			} else {
 				require.Len(t, conclusiveErrors, 1)

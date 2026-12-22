@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/DataDog/pg-proxy/pkg/pool/peak"
 )
 
 // ConnectionPool is the pool surface shared by traditional and resizable connection pools.
@@ -62,6 +64,7 @@ type Instance struct {
 	connectionString string
 	tags             []string
 	pool             ConnectionPool
+	tracker          *peak.Tracker
 	healthy          bool
 	closed           bool
 	poolFactory      func(context.Context, string) (ConnectionPool, error)
@@ -115,6 +118,35 @@ func (i *Instance) Pool() ConnectionPool {
 	return i.pool
 }
 
+// PeakTracker returns the cached peak tracker installed on the underlying pool,
+// or nil before initialization, when no tracker is installed, or after Close.
+func (i *Instance) PeakTracker() *peak.Tracker {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.tracker
+}
+
+// PoolStats returns an atomic snapshot of the underlying pool's stats,
+// enforced virtual limit (when resizable), and cached peak tracker. Stat is
+// nil until the pool is initialized.
+func (i *Instance) PoolStats() PoolStats {
+	i.mu.RLock()
+	pool, tracker := i.pool, i.tracker
+	var enforcedLimit int32
+	if i.isResizable {
+		enforcedLimit = i.resizableVirtualLimit
+	}
+	i.mu.RUnlock()
+	if pool == nil {
+		return PoolStats{}
+	}
+	return PoolStats{
+		Stat:          pool.Stat(),
+		EnforcedLimit: enforcedLimit,
+		Peak:          tracker,
+	}
+}
+
 // SetHealthy updates the health snapshot.
 func (i *Instance) SetHealthy(healthy bool) {
 	i.mu.Lock()
@@ -151,6 +183,7 @@ func (i *Instance) Close() {
 	}
 	i.closed = true
 	pool := i.pool
+	i.tracker = nil
 	i.mu.Unlock()
 	if pool != nil {
 		go pool.Close()
@@ -228,6 +261,7 @@ func (i *Instance) EnsurePool(ctx context.Context) bool {
 		}
 		return false
 	}
+	tracker := peakTrackerFromPool(pool)
 	i.mu.Lock()
 	if i.closed {
 		i.mu.Unlock()
@@ -246,6 +280,7 @@ func (i *Instance) EnsurePool(ctx context.Context) bool {
 		}
 	}
 	i.pool = pool
+	i.tracker = tracker
 	i.mu.Unlock()
 	return true
 }

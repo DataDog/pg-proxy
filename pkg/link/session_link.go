@@ -48,6 +48,10 @@ type SessionLink struct {
 	discardingUntilSync bool                     // if true, in an extended query error state where all messages will be discarded until a Sync
 	readyForQuery       bool                     // true after Postgres has sent ReadyForQuery for the latest request
 	marks               SessionMarks             // what this checkout may have done to session state
+	// unhealthy marks a pooled backend connection that must be closed on Release
+	// instead of returned to the pool (e.g. after receiving an unexpected
+	// NotificationResponse from an indirect LISTEN).
+	unhealthy bool
 
 	connState                  *connState // the conn's state; nil once released, or with no conn
 	namedPreparedStmtThreshold int
@@ -60,6 +64,10 @@ type SessionLink struct {
 
 // MarkSession records what this checkout may have done to session state.
 func (link *SessionLink) MarkSession(marks SessionMarks) { link.marks |= marks }
+
+// MarkUnhealthy marks the underlying backend connection to be closed on Release
+// rather than returned to the pool.
+func (link *SessionLink) MarkUnhealthy() { link.unhealthy = true }
 
 // UsesSessionMarks reports whether Release reads the marks: only in the reset
 // modes that decide per checkout.
@@ -116,11 +124,16 @@ func (link *SessionLink) Flush() error {
 
 // Receive blocks until the Postgres connection sends a message. A ParameterStatus
 // marks the checkout: the backend reports a changed setting this way, including
-// one changed inside a function.
+// one changed inside a function. An unexpected NotificationResponse marks the
+// link unhealthy so Release closes it instead of returning a LISTEN-poisoned
+// connection to the pool.
 func (link *SessionLink) Receive() (pgproto3.BackendMessage, error) {
 	msg, err := link.pgConn.Receive()
-	if _, ok := msg.(*pgproto3.ParameterStatus); ok {
+	switch msg.(type) {
+	case *pgproto3.ParameterStatus:
 		link.marks |= MarkParameterStatus
+	case *pgproto3.NotificationResponse:
+		link.unhealthy = true
 	}
 	return msg, err
 }
@@ -178,6 +191,7 @@ const (
 	sessionLinkStateDiscarding          = "discarding"
 	sessionLinkStateExpectationsPending = "expectations_pending"
 	sessionLinkStateNoReadyForQuery     = "no_ready_for_query"
+	sessionLinkStateUnhealthy           = "unhealthy"
 )
 
 func (link *SessionLink) getComputedState() string {
@@ -247,6 +261,12 @@ func (link *SessionLink) Release() error {
 		pid := link.conn.Conn().PgConn().PID() // read before Close so the log can be matched against Postgres' own logs
 		link.conn.Conn().Close(context.Background())
 		link.logNonIdleRelease(computedState, pid)
+	} else if link.unhealthy && link.conn != nil {
+		metricTags := append(slices.Clone(link.sessionLinkTags), "state:"+sessionLinkStateUnhealthy)
+		_ = pgproxy.Metrics().Count("pg_proxy.sessions.connections.destroyed.release_non_idle", 1, metricTags, 1)
+		pid := link.conn.Conn().PgConn().PID()
+		link.conn.Conn().Close(context.Background())
+		pgproxy.Logger().Warn("Closing unhealthy session link on release", "backend_pid", pid, "tags", link.sessionLinkTags)
 	}
 
 	// We should only reset the role if RoleSession is configured, and only while we
