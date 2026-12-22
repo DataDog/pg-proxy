@@ -80,7 +80,7 @@ These names use the prefix `datadog.pg_proxy.` and are emitted through the proce
 | --- | --- | --- |
 | `sessions.waiting` | Gauge | Sessions currently waiting for backend checkout, exported every 2 seconds with the [connection-pool gauges](#connection-pool-gauges). |
 | `sessions.connect_wait_us` | Distribution | Time through a successful backend acquisition, in microseconds. Failed acquisitions are not included. |
-| `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse; includes a `state` tag. |
+| `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse (including `state:unhealthy` after an unexpected `NotificationResponse` from an indirect `LISTEN`); includes a `state` tag. |
 | `sessions.connections.guc_reset_failure` | Count | Failed resets before connection reuse. The reset runs `RESET ALL`; without role management it first runs `RESET SESSION AUTHORIZATION` and `RESET ROLE`. |
 | `sessions.connections.reset` | Count | Releases that reach the reset decision, one each, with `outcome:reset` or `outcome:skipped` and a `reason` tag (see below). A release that closes its connection first, such as one left in an unsafe state, is not counted. |
 | `sessions.connections.reset.latency_us` | Distribution | Time to send the reset and read its reply, in microseconds, including the `audit` check. Only releases whose reset succeeded; tagged with `reason`, and `check` when present. |
@@ -121,6 +121,23 @@ These counters use the prefix `datadog.pg_proxy.session.` and the process-wide m
 | `mirror.worker.stop_abandoned` | The worker still had not stopped after the second waiting period. |
 
 These are selected measurements, not an exhaustive count of all lost replay work. A dropped message can cause later messages in its batch to be skipped, and closing a queue discards its unread tail. See [Traffic mirroring](../../explanation/traffic-mirroring.md).
+
+## Multiplexed `LISTEN` and `NOTIFY`
+
+These metrics use the prefix `datadog.pg_proxy.listen_notify.` and the process-wide metric client, tagged with `database:<dbname>` and `database_cluster:<cluster>` (except `rejected` with `reason:unsupported_backend` or `reason:disabled`, which is emitted through the session metric client with the session's tags). The gauges are updated on subscription and connection transitions and exported every 2 seconds alongside the [connection-pool gauges](#connection-pool-gauges).
+
+| Name after prefix | Type | Tags | Measurement |
+| --- | --- | --- | --- |
+| `broker_connections` | Gauge | `database`, `database_cluster` | Active dedicated broker connections for the cluster (`0` or `1`). |
+| `subscribed_channels` | Gauge | `database`, `database_cluster` | Distinct channels currently listened to by the cluster's broker. |
+| `subscriber_sessions` | Gauge | `database`, `database_cluster` | Client sessions with at least one active subscription on the cluster's broker. |
+| `queue_bytes` | Gauge | `database`, `database_cluster` | Global bytes currently buffered across all subscriber queues sharing the broker's `QueueBudget`. |
+| `subscriber_queue_high_water_bytes` | Distribution | `database`, `database_cluster` | Peak buffered notification bytes reached by a listening session, recorded when the subscriber closes. |
+| `notifications_fanned_out` | Count | `database`, `database_cluster` | Notification deliveries enqueued to subscribed client sessions. |
+| `slow_subscriber_evictions` | Count | `database`, `database_cluster`, `reason:overflow\|global_budget\|lag\|write_error` | Subscribed sessions evicted for exceeding per-subscriber bytes, global queue budget, max lag, or failing a client socket write. |
+| `rejected` | Count | `database`, `database_cluster` (or session tags), `reason:max_channels\|max_subscriptions\|unsupported_backend\|disabled\|broker_closed` | `LISTEN`/`UNLISTEN` operations rejected by channel/subscription caps, an unsupported backend pool, a disabled proxy, or a closed broker. |
+| `broker_disconnects` | Count | `database`, `database_cluster`, `reason:socket_error\|demoted_primary\|heartbeat_timeout\|fatal_error` | Unexpected broker primary connection drops that evicted subscribed sessions. |
+| `broker_connect_attempts` | Count | `database`, `database_cluster`, `outcome:success\|error` | Dedicated broker connection dial attempts. |
 
 ## Trace operations
 

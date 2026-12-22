@@ -389,10 +389,10 @@ func TestPgMessageActions(t *testing.T) {
 			wantErrContains: "received unsupported message",
 		},
 		{
-			name:            "unsupported NotificationResponse",
-			msg:             &pgproto3.NotificationResponse{},
-			expectation:     QueryReply,
-			wantErrContains: "received unsupported message",
+			name:        "unexpected NotificationResponse on pooled backend drops message and marks link unhealthy",
+			msg:         &pgproto3.NotificationResponse{Channel: "events", Payload: "hi"},
+			expectation: QueryReply,
+			wantAction:  PgMessageAction{MarkLinkUnhealthy: true},
 		},
 	}
 

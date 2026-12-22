@@ -65,6 +65,10 @@ type PgMessageAction struct {
 	ReleaseLinkIfIdle bool
 	// Add a new prepared statement to the list of successfully parsed named prepared statements.
 	AddNewPreparedStatement bool
+	// If MarkLinkUnhealthy is true, the backend connection emitted unexpected
+	// session-scoped state (such as a NotificationResponse from an indirect
+	// LISTEN) and must be closed on release instead of returned to the pool.
+	MarkLinkUnhealthy bool
 }
 
 // DecidePgMessageAction returns the set of actions to take to handle a message received
@@ -238,8 +242,14 @@ func DecidePgMessageAction(msg pgproto3.BackendMessage, expectation ReplyExpecta
 	case *pgproto3.FunctionCallResponse: // No plans to support, "a legacy feature that is probably best avoided in new code."
 		return PgMessageAction{}, fmt.Errorf("received unsupported message from postgres: %#v", msg)
 
-	case *pgproto3.NotificationResponse: // No plans to support LISTEN
-		return PgMessageAction{}, fmt.Errorf("received unsupported message from postgres: %#v", msg)
+	case *pgproto3.NotificationResponse:
+		// A pooled backend connection should never be listening directly. If a
+		// client executed LISTEN indirectly (e.g. inside a function or DO block),
+		// drop the leaked notification rather than disrupting an unrelated session
+		// and mark the backend link unhealthy so Release closes it instead of
+		// returning a LISTEN-poisoned connection to the pool.
+		action.ProxyMsgToClient = nil
+		action.MarkLinkUnhealthy = true
 
 	default:
 		return PgMessageAction{}, fmt.Errorf("received unexpected message from postgres: %#v", msg)

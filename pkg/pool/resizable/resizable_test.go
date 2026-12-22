@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -590,4 +591,41 @@ func TestSaturatedAcquireReturnsAfterPoolClose(t *testing.T) {
 	_, err = r.Acquire(ctx)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestDialConfigSkipsPoolAccountingAndPreservesBeforeConnect(t *testing.T) {
+	config := testConfig(t, 4)
+	var called int
+	config.BeforeConnect = func(_ context.Context, connCfg *pgx.ConnConfig) error {
+		called++
+		connCfg.Password = "dynamic-token"
+		return nil
+	}
+	r, err := New(t.Context(), config, 1)
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+
+	dialCfg := r.DialConfig()
+	require.NotNil(t, dialCfg.BeforeConnect)
+	assert.Nil(t, dialCfg.AfterConnect)
+	assert.Nil(t, dialCfg.AfterRelease)
+	assert.Nil(t, dialCfg.BeforeClose)
+
+	// Calling DialConfig.BeforeConnect must invoke the caller hook without reserving a pool slot.
+	connCfg := dialCfg.ConnConfig.Copy()
+	require.NoError(t, dialCfg.BeforeConnect(t.Context(), connCfg))
+	assert.Equal(t, 1, called)
+	assert.Equal(t, "dynamic-token", connCfg.Password)
+	assert.Zero(t, r.TotalConnectionsOpen())
+
+	// Even when the pool is at its virtual limit, DialConfig.BeforeConnect must succeed without leaking slots.
+	require.True(t, r.gate.tryReserve())
+	t.Cleanup(r.gate.connConstructionFailed)
+	require.ErrorIs(t, r.Config().BeforeConnect(t.Context(), r.Config().ConnConfig.Copy()), errVirtualConnectionLimit)
+
+	connCfg2 := dialCfg.ConnConfig.Copy()
+	require.NoError(t, dialCfg.BeforeConnect(t.Context(), connCfg2))
+	assert.Equal(t, 2, called)
+	assert.Equal(t, "dynamic-token", connCfg2.Password)
+	assert.EqualValues(t, 1, r.TotalConnectionsOpen())
 }
