@@ -49,6 +49,9 @@ type SQLHealthCheckMetadata struct {
 	ServerAddr              string // Empty for a Unix-domain socket connection.
 	PrimarySlotName         string
 	SynchronousCommit       string
+	// WALPosition is a byte offset: primary flush position or standby replay position.
+	WALPosition      uint64
+	WALPositionValid bool
 }
 
 // SQLHealthCheckStage identifies one stage of a SQL health probe.
@@ -70,6 +73,15 @@ type SQLHealthCheckResult struct {
 // HealthyPrimary reports whether the probe conclusively observed a writable primary.
 func (r SQLHealthCheckResult) HealthyPrimary() bool {
 	return r.Err == nil && !r.InRecovery
+}
+
+// HasReplayedPrimaryWAL reports whether a standby has replayed a primary's sampled flush position.
+// Callers must validate WAL history and synchronous membership separately.
+func (r SQLHealthCheckResult) HasReplayedPrimaryWAL(primary SQLHealthCheckResult) bool {
+	return primary.HealthyPrimary() && r.Err == nil && r.InRecovery &&
+		primary.Metadata.Valid && r.Metadata.Valid &&
+		primary.Metadata.WALPositionValid && r.Metadata.WALPositionValid &&
+		r.Metadata.WALPosition >= primary.Metadata.WALPosition
 }
 
 // SQLHealthCheckOutcome is one complete concurrent cluster snapshot.
@@ -237,12 +249,17 @@ func (p registrySQLHealthProber) ProbeResult(ctx context.Context, ip, connString
 	queryStart := time.Now()
 	err = pgx.BeginTxFunc(queryCtx, conn, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var serverAddr *string
+		var walPosition *uint64
 		err := tx.QueryRow(queryCtx, SQLHealthCheckQuery).Scan(
 			&result.InRecovery, &result.Metadata.SynchronousStandbyNames, &serverAddr,
-			&result.Metadata.PrimarySlotName, &result.Metadata.SynchronousCommit,
+			&result.Metadata.PrimarySlotName, &result.Metadata.SynchronousCommit, &walPosition,
 		)
 		if serverAddr != nil {
 			result.Metadata.ServerAddr = *serverAddr
+		}
+		if walPosition != nil {
+			result.Metadata.WALPosition = *walPosition
+			result.Metadata.WALPositionValid = true
 		}
 		return err
 	})

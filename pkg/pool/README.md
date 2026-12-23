@@ -59,7 +59,9 @@ the periodic SQL loop. Each tick starts a new check for each ready credential.
 Each credential checks all retained IPs in parallel. A read-only transaction reads
 `pg_is_in_recovery()`, `current_setting('synchronous_standby_names')`,
 `inet_server_addr()`, `current_setting('primary_slot_name')`, and
-`current_setting('synchronous_commit')` in one SELECT. Different credentials can
+`current_setting('synchronous_commit')` in one SELECT. It also reads the primary's
+`pg_current_wal_flush_lsn()` or a standby's `pg_last_wal_replay_lsn()`, using the same
+sampled recovery state to choose the source. Different credentials can
 check the same IP at the same time through separate pools. Subscribers with the same target share checks.
 
 One slow credential does not hold up the others. If its routing check is still
@@ -100,6 +102,20 @@ previous result, so an older success from that credential is not kept after an e
 probers or missing metadata; empty settings remain valid values. Metadata is
 aggregated when evidence changes, so reading a snapshot only copies the cached map.
 These observations do not enable standby routing.
+
+### WAL positions
+
+`SQLResult.Metadata.WALPosition` stores the WAL position as an unsigned byte offset
+from `0/0`; `WALPositionValid` is false when PostgreSQL returns NULL.
+`standby.HasReplayedPrimaryWAL(primary)` checks whether a standby's replay position
+has reached a supplied primary observation's flush position. It rejects failed probes,
+missing metadata, unknown positions, and observations with the wrong roles. Equality
+passes. Callers supply the cached primary observation; the helper does not retain one.
+Actual standby-read routing remains deferred.
+
+Standby reassignment is a separate follow-up: reaching a cached position only
+establishes replay through that sample, not through later acknowledged writes.
+A routing implementation must also validate the WAL history.
 
 ### Combining results
 

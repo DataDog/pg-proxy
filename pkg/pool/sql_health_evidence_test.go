@@ -657,13 +657,14 @@ func TestSQLMetadataResultsPreferCompleteSuccessAcrossCredentials(t *testing.T) 
 	now := time.Now()
 	old := SQLHealthCheckResult{
 		IP: "192.0.2.1", StartedAt: now, CompletedAt: now.Add(time.Millisecond),
-		Metadata: SQLHealthCheckMetadata{Valid: true, ServerAddr: "192.0.2.1", SynchronousStandbyNames: `"standby-1"`, SynchronousCommit: "on"},
+		Metadata: SQLHealthCheckMetadata{Valid: true, ServerAddr: "192.0.2.1", SynchronousStandbyNames: `"standby-1"`, SynchronousCommit: "on", WALPosition: 100, WALPositionValid: true},
 	}
 	newer := old
 	newer.StartedAt = now.Add(time.Second)
 	newer.CompletedAt = newer.StartedAt.Add(time.Millisecond)
 	newer.Metadata.SynchronousCommit = "remote_apply"
 	newer.Metadata.SynchronousStandbyNames = ""
+	newer.Metadata.WALPosition = 200
 	timeout := SQLHealthCheckResult{IP: old.IP, Err: context.DeadlineExceeded, StartedAt: now.Add(2 * time.Second)}
 	for _, results := range [][]SQLHealthCheckResult{{old, timeout, newer}, {newer, timeout, old}} {
 		require.Equal(t, map[string]SQLHealthCheckResult{old.IP: newer}, sqlMetadataResults(results, nil), "keep a whole transaction, including valid empty settings")

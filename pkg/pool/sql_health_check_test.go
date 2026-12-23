@@ -485,6 +485,7 @@ func TestSQLHealthCheckerPreservesOnlySuccessfulMetadata(t *testing.T) {
 	metadata := SQLHealthCheckMetadata{
 		Valid: true, SynchronousStandbyNames: `"standby-1"`, ServerAddr: "192.0.2.1",
 		PrimarySlotName: "", SynchronousCommit: "remote_apply",
+		WALPosition: 1<<63 + 42, WALPositionValid: true,
 	}
 	for _, probeErr := range []error{nil, context.DeadlineExceeded} {
 		t.Run(fmt.Sprint(probeErr), func(t *testing.T) {
@@ -505,4 +506,48 @@ func TestSQLHealthCheckerPreservesOnlySuccessfulMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSQLHealthCheckResultHasReplayedPrimaryWAL(t *testing.T) {
+	primary := SQLHealthCheckResult{Metadata: SQLHealthCheckMetadata{
+		Valid: true, WALPosition: 100, WALPositionValid: true,
+	}}
+	standby := primary
+	standby.InRecovery = true
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		want     bool
+	}{
+		{"behind", 99, false},
+		{"equal", 100, true},
+		{"ahead", 101, true},
+		{"above_signed_range", 1<<63 + 42, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := standby
+			result.Metadata.WALPosition = tc.position
+			assert.Equal(t, tc.want, result.HasReplayedPrimaryWAL(primary))
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*SQLHealthCheckResult)
+	}{
+		{"probe_error", func(r *SQLHealthCheckResult) { r.Err = context.DeadlineExceeded }},
+		{"missing_metadata", func(r *SQLHealthCheckResult) { r.Metadata.Valid = false }},
+		{"unknown_position", func(r *SQLHealthCheckResult) { r.Metadata.WALPositionValid = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badPrimary, badStandby := primary, standby
+			tc.invalidate(&badPrimary)
+			tc.invalidate(&badStandby)
+			assert.False(t, standby.HasReplayedPrimaryWAL(badPrimary))
+			assert.False(t, badStandby.HasReplayedPrimaryWAL(primary))
+		})
+	}
+	assert.False(t, primary.HasReplayedPrimaryWAL(primary), "the candidate must report standby replay")
+	assert.False(t, standby.HasReplayedPrimaryWAL(standby), "the reference must report primary flush")
+	primary.Metadata.WALPosition, standby.Metadata.WALPosition = 0, 0
+	assert.True(t, standby.HasReplayedPrimaryWAL(primary), "a known zero position differs from an unknown position")
 }

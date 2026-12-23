@@ -9,6 +9,8 @@ package pool
 
 import (
 	"context"
+	"io"
+	"net"
 	"net/url"
 	"sync"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -150,12 +153,17 @@ func TestSQLHealthCheckPoolAgainstPostgres(t *testing.T) {
 		assert.Empty(t, result.Metadata.PrimarySlotName)
 		assert.Equal(t, "on", result.Metadata.SynchronousCommit)
 		assert.NotEmpty(t, result.Metadata.ServerAddr)
+		require.True(t, result.Metadata.WALPositionValid)
+		assert.Positive(t, result.Metadata.WALPosition)
 		conn, err := pool.Acquire(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, byte('I'), conn.Conn().PgConn().TxStatus(), "probe must finish its transaction")
 		var serverAddr string
 		require.NoError(t, conn.QueryRow(ctx, "SELECT inet_server_addr()::text").Scan(&serverAddr))
 		assert.Equal(t, serverAddr, result.Metadata.ServerAddr)
+		var flushPosition uint64
+		require.NoError(t, conn.QueryRow(ctx, "SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0')").Scan(&flushPosition))
+		assert.GreaterOrEqual(t, flushPosition, result.Metadata.WALPosition)
 		conn.Release()
 		assert.EqualValues(t, 0, pool.Stat().AcquiredConns(), "probe attempt %d should release its connection", attempt)
 	}
@@ -188,6 +196,8 @@ func TestSQLHealthCheckPoolAgainstPostgres(t *testing.T) {
 	require.Len(t, outcome.Results, 1)
 	require.NoError(t, outcome.Results[0].Err, "metadata must be readable without elevated privileges")
 	require.True(t, outcome.Results[0].Metadata.Valid)
+	require.True(t, outcome.Results[0].Metadata.WALPositionValid)
+	assert.Positive(t, outcome.Results[0].Metadata.WALPosition)
 	assert.Equal(t, "remote_apply", outcome.Results[0].Metadata.SynchronousCommit, "settings reflect the probing credential")
 }
 
@@ -404,4 +414,73 @@ func TestSQLHealthCheckDoesNotRetryTerminatedSessionAgainstPostgres(t *testing.T
 	bans := make(sqlRoutingBanlist)
 	bans.update([]string{config.Host}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 	assert.Contains(t, bans, config.Host)
+}
+
+func TestSQLHealthCheckWALPositionUsesStandbyReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	primary, err := itest.StartPostgres(ctx, itest.WithContainerOptions(
+		testcontainers.WithExposedPorts("5432/tcp", "5433/tcp"),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, primary.Terminate(context.Background())) })
+	run := func(args ...string) {
+		t.Helper()
+		code, output, err := primary.Container().Exec(ctx, args, tcexec.WithUser("postgres"))
+		require.NoError(t, err)
+		message, err := io.ReadAll(output)
+		require.NoError(t, err)
+		require.Zerof(t, code, "standby setup: %s", message)
+	}
+	run("env", "PGPASSWORD=postgres", "pg_basebackup", "-h", "127.0.0.1", "-U", "postgres",
+		"-D", "/tmp/probe-standby", "-R", "-X", "stream", "--checkpoint=fast")
+	run("pg_ctl", "-D", "/tmp/probe-standby", "-l", "/tmp/probe-standby.log",
+		"-o", "-p 5433 -c unix_socket_directories=/tmp -c listen_addresses=*", "-w", "start")
+	port, err := primary.Container().MappedPort(ctx, "5433/tcp")
+	require.NoError(t, err)
+	standbyURL, err := url.Parse(primary.URL("postgres"))
+	require.NoError(t, err)
+	standbyURL.Host = net.JoinHostPort(primary.Host, port.Port())
+	standby, err := pgx.Connect(ctx, standbyURL.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, standby.Close(context.Background())) })
+	_, err = standby.Exec(ctx, "SELECT pg_wal_replay_pause()")
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var state string
+		if assert.NoError(c, standby.QueryRow(ctx, "SELECT pg_get_wal_replay_pause_state()").Scan(&state)) {
+			assert.Equal(c, "paused", state)
+		}
+	}, 10*time.Second, 50*time.Millisecond)
+
+	require.NoError(t, primary.Exec(ctx, "CREATE TABLE wal_probe (id integer)", "INSERT INTO wal_probe VALUES (1)"))
+	pools := NewSQLHealthCheckPools(ctx, SQLHealthCheckPoolsConfig{})
+	t.Cleanup(pools.Close)
+	prober := registrySQLHealthProber{pools: pools}
+	leaderResult := prober.ProbeResult(ctx, primary.Host, primary.URL("postgres"), nil)
+	require.NoError(t, leaderResult.Err)
+	require.False(t, leaderResult.InRecovery)
+	require.True(t, leaderResult.Metadata.WALPositionValid)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var received uint64
+		if assert.NoError(c, standby.QueryRow(ctx, "SELECT pg_wal_lsn_diff(pg_last_wal_receive_lsn(), '0/0')").Scan(&received)) {
+			assert.GreaterOrEqual(c, received, leaderResult.Metadata.WALPosition)
+		}
+	}, 10*time.Second, 50*time.Millisecond)
+	standbyResult := prober.ProbeResult(ctx, primary.Host, standbyURL.String(), nil)
+	require.NoError(t, standbyResult.Err)
+	require.True(t, standbyResult.InRecovery)
+	require.True(t, standbyResult.Metadata.WALPositionValid)
+	require.Less(t, standbyResult.Metadata.WALPosition, leaderResult.Metadata.WALPosition,
+		"a queryable standby can receive the leader's WAL without having replayed it")
+	assert.False(t, standbyResult.HasReplayedPrimaryWAL(leaderResult))
+
+	_, err = standby.Exec(ctx, "SELECT pg_wal_replay_resume()")
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		result := prober.ProbeResult(ctx, primary.Host, standbyURL.String(), nil)
+		if assert.NoError(c, result.Err) && assert.True(c, result.Metadata.WALPositionValid) {
+			assert.True(c, result.HasReplayedPrimaryWAL(leaderResult))
+		}
+	}, 10*time.Second, 50*time.Millisecond)
 }
