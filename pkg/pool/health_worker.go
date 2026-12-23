@@ -1786,7 +1786,24 @@ func (s *PoolHealth) publishSQLHealth(observation SQLHealthObservation) {
 
 // Snapshot returns copies of the current routing health and retained IPs for the host.
 func (s *PoolHealth) Snapshot() HealthStateSnapshot {
-	return s.state.Snapshot()
+	s.sqlComparisonMu.Lock()
+	defer s.sqlComparisonMu.Unlock()
+	s.routingMu.Lock()
+	defer s.routingMu.Unlock()
+
+	snapshot := s.state.Snapshot()
+	var bans sqlRoutingBanlist
+	if s.hybridPolicy != nil {
+		bans = s.hybridPolicy.routingBanStateSnapshot()
+	}
+	var results []SQLHealthCheckResult
+	for _, credential := range s.sqlRoutingLatest {
+		if credential.routingGeneration == s.routingGeneration {
+			results = append(results, credential.routingOutcome(snapshot.Resolved, bans).Results...)
+		}
+	}
+	snapshot.SQLResults = sqlMetadataResults(results, bans)
+	return snapshot
 }
 
 // IsHealthy returns whether ip passed its most recent probe. Unknown

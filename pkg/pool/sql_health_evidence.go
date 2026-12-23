@@ -138,3 +138,25 @@ func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation
 	}
 	return snapshot != nil
 }
+
+// sqlMetadataResults keeps one complete successful observation per IP. Errors cannot
+// erase another credential's metadata, and conflicting roles supply no SQL result.
+func sqlMetadataResults(results []SQLHealthCheckResult, bans sqlRoutingBanlist) map[string]SQLHealthCheckResult {
+	roles, _ := aggregateSQLComparisonRoles(results)
+	var metadata map[string]SQLHealthCheckResult
+	for _, result := range filterSupersededSQLRoles(results) {
+		if _, known := roles[result.IP]; !known || result.Err != nil || !result.Metadata.Valid || bans.isBanned(result.IP) {
+			continue
+		}
+		previous, exists := metadata[result.IP]
+		if exists && (result.StartedAt.Before(previous.StartedAt) ||
+			result.StartedAt.Equal(previous.StartedAt) && !result.CompletedAt.After(previous.CompletedAt)) {
+			continue
+		}
+		if metadata == nil {
+			metadata = make(map[string]SQLHealthCheckResult)
+		}
+		metadata[result.IP] = result
+	}
+	return metadata
+}

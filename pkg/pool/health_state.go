@@ -204,10 +204,13 @@ func (s *HealthState) IsHealthy(ip string) bool {
 }
 
 // HealthStateSnapshot contains health and retained addresses from the same state.
-// Both fields are independent copies that callers may modify.
+// Its maps and slices are independent copies that callers may modify.
 type HealthStateSnapshot struct {
 	Health   map[string]bool
 	Resolved []string
+	// SQLResults contains successful metadata observations for retained routing addresses.
+	// PoolHealth.Snapshot populates it; absence means no complete, unambiguous SQL result.
+	SQLResults map[string]SQLHealthCheckResult
 }
 
 // Snapshot copies health and retained addresses under one lock.

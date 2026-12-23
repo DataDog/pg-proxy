@@ -652,3 +652,60 @@ func TestBanRecoveryUsesActualProbeStart(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLMetadataResultsPreferCompleteSuccessAcrossCredentials(t *testing.T) {
+	now := time.Now()
+	old := SQLHealthCheckResult{
+		IP: "192.0.2.1", StartedAt: now, CompletedAt: now.Add(time.Millisecond),
+		Metadata: SQLHealthCheckMetadata{Valid: true, ServerAddr: "192.0.2.1", SynchronousStandbyNames: `"standby-1"`, SynchronousCommit: "on"},
+	}
+	newer := old
+	newer.StartedAt = now.Add(time.Second)
+	newer.CompletedAt = newer.StartedAt.Add(time.Millisecond)
+	newer.Metadata.SynchronousCommit = "remote_apply"
+	newer.Metadata.SynchronousStandbyNames = ""
+	timeout := SQLHealthCheckResult{IP: old.IP, Err: context.DeadlineExceeded, StartedAt: now.Add(2 * time.Second)}
+	for _, results := range [][]SQLHealthCheckResult{{old, timeout, newer}, {newer, timeout, old}} {
+		require.Equal(t, map[string]SQLHealthCheckResult{old.IP: newer}, sqlMetadataResults(results, nil), "keep a whole transaction, including valid empty settings")
+	}
+	conflict := newer
+	conflict.InRecovery = true
+	require.Empty(t, sqlMetadataResults([]SQLHealthCheckResult{newer, conflict}, nil), "overlapping contradictory roles remain ambiguous")
+	require.Empty(t, sqlMetadataResults([]SQLHealthCheckResult{timeout}, nil))
+	require.Empty(t, sqlMetadataResults([]SQLHealthCheckResult{{IP: old.IP}}, nil), "role-only custom probers have no metadata")
+	require.Empty(t, sqlMetadataResults([]SQLHealthCheckResult{newer}, sqlRoutingBanlist{old.IP: {bannedAt: now}}))
+}
+
+func TestPoolHealthSnapshotExposesIndependentSQLMetadata(t *testing.T) {
+	const primary, standby = "192.0.2.1", "192.0.2.2"
+	health := newTestPoolHealth(primary, standby)
+	health.state.SetHealth(map[string]bool{primary: true, standby: false})
+	now := time.Now()
+	result := SQLHealthCheckResult{
+		IP: standby, InRecovery: true, StartedAt: now, CompletedAt: now.Add(time.Millisecond),
+		Metadata: SQLHealthCheckMetadata{Valid: true, ServerAddr: standby, PrimarySlotName: "standby_1", SynchronousCommit: "remote_apply"},
+	}
+	target := &sqlHealthTarget{}
+	health.sqlHealthState = NewHealthState()
+	health.sqlHealthState.Track([]string{primary, standby})
+	health.hybridPolicy = newHybridHealthPolicy(false)
+	target.poolHealth = health
+	worker := newTestWorker(nil)
+	resolved := map[string]struct{}{primary: {}, standby: {}}
+	worker.completeSQLHealthCheck(target, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{result}})
+	worker.completeSQLHealthCheck(&sqlHealthTarget{poolHealth: health}, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: standby, Err: context.DeadlineExceeded}}})
+	snapshot := health.Snapshot()
+	require.Equal(t, map[string]SQLHealthCheckResult{standby: result}, snapshot.SQLResults)
+	require.Equal(t, map[string]bool{primary: true, standby: false}, snapshot.Health)
+	delete(snapshot.SQLResults, standby)
+	require.Contains(t, health.Snapshot().SQLResults, standby, "callers cannot mutate cached results")
+
+	delete(health.sqlRoutingLatest, target)
+	require.Empty(t, health.Snapshot().SQLResults, "retiring the only successful credential removes its metadata")
+	health.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{Results: []SQLHealthCheckResult{result}}
+	health.state.ReplaceRoutingSnapshot(map[string]bool{primary: true}, []string{primary})
+	require.Empty(t, health.Snapshot().SQLResults, "unretained addresses supply no metadata")
+	health.state.Track([]string{standby})
+	health.routingGeneration++
+	require.Empty(t, health.Snapshot().SQLResults, "a routing-mode transition invalidates old metadata")
+}

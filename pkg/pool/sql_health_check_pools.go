@@ -28,8 +28,12 @@ const (
 	// SQLHealthCheckStatementTimeout is shorter than the client-side query timeout so PostgreSQL
 	// normally cancels a slow query without forcing pgx to discard the connection.
 	SQLHealthCheckStatementTimeout = 200 * time.Millisecond
-	// SQLHealthCheckQuery reports whether the connected PostgreSQL instance is a replica.
-	SQLHealthCheckQuery = "SELECT pg_is_in_recovery();"
+	// SQLHealthCheckQuery reads role, identity, and synchronous replication settings together.
+	SQLHealthCheckQuery = `SELECT pg_is_in_recovery(),
+       current_setting('synchronous_standby_names'),
+       inet_server_addr()::text,
+       current_setting('primary_slot_name'),
+       current_setting('synchronous_commit');`
 
 	sqlHealthCheckMaxConns = 1
 	sqlHealthCheckMinConns = 1

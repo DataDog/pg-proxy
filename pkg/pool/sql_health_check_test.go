@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"syscall"
@@ -467,6 +468,41 @@ func TestSQLHealthCheckerDoesNotRetryAdministrativeTermination(t *testing.T) {
 			bans := make(sqlRoutingBanlist)
 			bans.update([]string{ip}, SQLHealthResultsSnapshot{ScheduledAt: outcome.StartedAt, ObservedAt: time.Now(), Results: outcome.Results})
 			assert.Contains(t, bans, ip)
+		})
+	}
+}
+
+type metadataSQLHealthProber struct {
+	SQLHealthProber
+	result SQLHealthCheckResult
+}
+
+func (p metadataSQLHealthProber) ProbeResult(context.Context, string, string, []string) SQLHealthCheckResult {
+	return p.result
+}
+
+func TestSQLHealthCheckerPreservesOnlySuccessfulMetadata(t *testing.T) {
+	metadata := SQLHealthCheckMetadata{
+		Valid: true, SynchronousStandbyNames: `"standby-1"`, ServerAddr: "192.0.2.1",
+		PrimarySlotName: "", SynchronousCommit: "remote_apply",
+	}
+	for _, probeErr := range []error{nil, context.DeadlineExceeded} {
+		t.Run(fmt.Sprint(probeErr), func(t *testing.T) {
+			checker := newTestSQLHealthChecker(t, metadataSQLHealthProber{
+				result: SQLHealthCheckResult{Metadata: metadata, Err: probeErr},
+			}, 1, SQLHealthCheckHooks{})
+			outcome := checker.Check(context.Background(), []string{"192.0.2.1"}, func(string) string { return "conn" }, nil, nil, nil)
+			require.Len(t, outcome.Results, 1)
+			result := outcome.Results[0]
+			assert.Equal(t, "192.0.2.1", result.IP)
+			assert.False(t, result.StartedAt.IsZero())
+			assert.False(t, result.CompletedAt.Before(result.StartedAt))
+			if probeErr == nil {
+				assert.Equal(t, metadata, result.Metadata)
+			} else {
+				assert.ErrorIs(t, result.Err, probeErr)
+				assert.Zero(t, result.Metadata)
+			}
 		})
 	}
 }

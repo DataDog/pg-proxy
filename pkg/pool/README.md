@@ -56,9 +56,11 @@ The policy chooses a result, and the worker publishes it for client routing.
 SQL checks are normally scheduled **every second** using `SQLHealthCheckInterval`.
 The application sets this through `HealthWorkerConfig.SQLInterval`; zero disables
 the periodic SQL loop. Each tick starts a new check for each ready credential.
-Each credential checks all retained IPs in parallel using
-`SELECT pg_is_in_recovery()`. Different credentials can check the same IP at the
-same time through separate pools. Subscribers with the same target share checks.
+Each credential checks all retained IPs in parallel. A read-only transaction reads
+`pg_is_in_recovery()`, `current_setting('synchronous_standby_names')`,
+`inet_server_addr()`, `current_setting('primary_slot_name')`, and
+`current_setting('synchronous_commit')` in one SELECT. Different credentials can
+check the same IP at the same time through separate pools. Subscribers with the same target share checks.
 
 One slow credential does not hold up the others. If its routing check is still
 running at the next tick, the worker skips starting another routing check for
@@ -86,6 +88,16 @@ These results feed SQL/Patroni comparison metrics and, when SQL routing is enabl
 routing decisions. Availability subscribers can hear about a successful primary
 earlier, as soon as that probe finishes. Routing still requires complete coverage
 of the eligible IPs and the decision rules below.
+
+`PoolHealth.Snapshot().SQLResults` exposes the successful observations by IP,
+including standbys, alongside routing health. Each entry preserves one transaction's
+values and probe timestamps. The newest-started successful observation wins across
+credentials; errors do not erase another credential's successful result. Conflicting
+roles, banned IPs, retired credentials, and results outside the current routing
+period or retained address set are omitted. A credential's next poll replaces its
+previous result, so an older success from that credential is not kept after an error.
+`Metadata.Valid` distinguishes collected settings from role-only custom probers;
+empty settings remain valid values. These observations do not enable standby routing.
 
 ### Combining results
 
