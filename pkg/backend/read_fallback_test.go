@@ -20,10 +20,10 @@ import (
 
 type readFallbackTestPool struct {
 	fakePool
-	standby pool.Pool
+	source pool.StandbySource
 }
 
-func (p *readFallbackTestPool) ReadFallbackPool() pool.Pool { return p.standby }
+func (p *readFallbackTestPool) StandbySource() pool.StandbySource { return p.source }
 
 func TestCheckoutReadFallback(t *testing.T) {
 	for _, test := range []struct {
@@ -38,16 +38,18 @@ func TestCheckoutReadFallback(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			primaryCalls, standbyCalls := 0, 0
+			h := &standbyHealthFixture{snapshot: standbyTestHealth()}
 			standby := &fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) {
 				standbyCalls++
 				if test.racing {
-					return nil, pool.ErrReadFallbackUnavailable
+					h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
 				}
 				return nil, nil
 			}}
-			primary := &readFallbackTestPool{fakePool: fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) { primaryCalls++; return nil, nil }}, standby: standby}
-			if test.recovered {
-				primary.standby = nil
+			pgk := newStandbyTestPGK(t, h, func(string) pool.Pool { return standby })
+			primary := &readFallbackTestPool{fakePool: fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) { primaryCalls++; return nil, nil }}, source: pgk}
+			if !test.recovered {
+				h.loseLeader()
 			}
 			r := New(Config{Primary: primary, LinkFactory: func(*pgxpool.Conn, link.Options) (link.Link, error) { return nil, nil }})
 			assert.Equal(t, !test.recovered, r.ReadFallbackRequired())

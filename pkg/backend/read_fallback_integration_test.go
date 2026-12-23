@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +106,7 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 		Health:   map[string]pool.InstanceHealth{leader.IP: {Healthy: true, SQLResult: leader}, standby.IP: {SQLResult: standby}},
 	}
 	var physicalStandby *pgxpool.Pool
+	var recoverDuringAcquire atomic.Bool
 	pgk := pool.NewPGKPool(pool.PGKPoolConfig{
 		Direct: pool.NewDirectRuntime(pool.DirectRuntimeConfig{}), Discover: func() []string { return nil }, Initialize: true,
 		SyncStandby: &pool.SyncStandbyConfig{
@@ -117,7 +119,16 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 				require.Equal(t, standby.IP, address)
 				physicalStandby, err = pgxpool.New(ctx, standbyURL.String())
 				require.NoError(t, err)
-				return pool.NewPGXPool(physicalStandby, pool.PGXHooks{})
+				return &standbyAcquireHookPool{
+					Pool: pool.NewPGXPool(physicalStandby, pool.PGXHooks{}),
+					afterAcquire: func() {
+						if recoverDuringAcquire.Swap(false) {
+							mu.Lock()
+							snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
+							mu.Unlock()
+						}
+					},
+				}
 			},
 		},
 	})
@@ -167,6 +178,30 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	require.False(t, recovered.Meta.Rerouted)
 	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, recovered.Link, "SHOW in_hot_standby"))
 	require.NoError(t, recovered.Link.Release())
+
+	mu.Lock()
+	snapshot.Health[leader.IP] = pool.InstanceHealth{}
+	mu.Unlock()
+	recoverDuringAcquire.Store(true)
+	racing, err := runtime.Checkout(ctx, readRequest)
+	require.NoError(t, err)
+	require.False(t, racing.Meta.Rerouted, "recovery during physical acquisition returns the connection and uses primary")
+	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, racing.Link, "SHOW in_hot_standby"))
+	require.NoError(t, racing.Link.Release())
+	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+type standbyAcquireHookPool struct {
+	pool.Pool
+	afterAcquire func()
+}
+
+func (p *standbyAcquireHookPool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	conn, err := p.Pool.Acquire(ctx)
+	if err == nil {
+		p.afterAcquire()
+	}
+	return conn, err
 }
 
 func queryFallbackLink(t *testing.T, l link.Link, sql string) [][]string {

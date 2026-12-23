@@ -111,7 +111,7 @@ from `0/0`; `WALPositionValid` is false when PostgreSQL returns NULL.
 has reached a supplied primary observation's flush position. It rejects failed probes,
 missing metadata, unknown positions, and observations with the wrong roles. Equality
 passes. Callers supply the cached primary observation; the helper does not retain one.
-Actual standby-read routing remains deferred.
+The optional routing experiment below uses this comparison.
 
 Standby reassignment is a separate follow-up: reaching a cached position only
 establishes replay through that sample, not through later acknowledged writes.
@@ -127,8 +127,9 @@ limits, connects to the concrete address, and permits standby connections.
 It must return promptly and create a fresh pool each time. This library option
 has no binary configuration key.
 
-The PGK pool saves the successful SQL observation of the unique healthy leader.
-While **no leader is healthy**, it offers a standby only when:
+The PGK pool saves the successful SQL observation of the unique healthy leader
+and owns the dedicated standby connections. The backend's `PoolSelector` chooses
+a standby while **no leader is healthy**, only when:
 
 - The saved leader and candidate both have complete SQL metadata and WAL positions,
   nonempty server addresses, and `synchronous_commit = remote_apply`.
@@ -147,7 +148,9 @@ messages, and stored SQL for prepared statement Bind/Describe messages. Unclassi
 or rejected SQL uses the normal primary checkout. The experiment does not require
 enabling the separate dynamic replica-routing option.
 
-The standby pool checks eligibility before and after acquiring a connection.
+`PoolSelector` checks eligibility before and after acquiring a connection. It
+also checks the pool generation, so a replacement pool at the same IP cannot
+validate an acquisition from a retired pool.
 When any leader becomes healthy, new fallback checkouts stop and the standby pool
 closes asynchronously. Queries and transactions already holding a link finish on
 that connection; after release, their next checkout acquires the leader. Prepared

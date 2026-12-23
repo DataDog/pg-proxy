@@ -8,7 +8,6 @@ package backend
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"runtime/debug"
@@ -109,14 +108,6 @@ var (
 	_ session.ListenNotifyBackend = (*Runtime)(nil)
 )
 
-// PoolSelector selects the primary or a replica pool for a checkout.
-type PoolSelector struct {
-	primary     pool.Pool
-	replicas    []pool.Pool
-	roundRobin  *pool.RoundRobinCounter
-	randomIntFn func(int) int
-}
-
 // New creates a backend runtime. The caller retains responsibility for closing it.
 func New(cfg Config) *Runtime {
 	loadShedder := cfg.LoadShedder
@@ -216,7 +207,8 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 
 // ReadFallbackRequired reports whether the primary offers a standby during an outage.
 func (r *Runtime) ReadFallbackRequired() bool {
-	return pool.ReadFallbackPool(r.selector.primary) != nil
+	standby, _ := r.selector.selectSyncStandby()
+	return standby != nil
 }
 
 // Checkout implements session.Backend by acquiring a pool connection,
@@ -332,13 +324,11 @@ func (r *Runtime) AcquireConnection(ctx context.Context, replicaReroutingEligibl
 
 func (r *Runtime) acquireForCheckout(ctx context.Context, request session.LinkRequest) (*pgxpool.Conn, pool.Pool, int, bool, error) {
 	if request.ForReadFallback && request.ForReadQuery {
-		if standby := pool.ReadFallbackPool(r.selector.primary); standby != nil {
-			r.sessionsWaiting.Add(1)
-			conn, err := standby.Acquire(ctx)
-			r.decrementSessionsWaiting()
-			if !errors.Is(err, pool.ErrReadFallbackUnavailable) {
-				return conn, standby, -1, true, err
-			}
+		r.sessionsWaiting.Add(1)
+		conn, standby, err := r.selector.acquireSyncStandby(ctx)
+		r.decrementSessionsWaiting()
+		if standby != nil {
+			return conn, standby, -1, true, err
 		}
 		// Recovery between classification and checkout must return to the leader.
 		conn, replica, err := r.acquireConnection(ctx, false, request.SessionLastWrite)
@@ -402,55 +392,6 @@ func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) 
 			"outcome:allowed",
 		}, 1)
 	return r.selector.primary.Acquire(ctx)
-}
-
-// shouldReroute returns true if we should re-route a query to a replica pool
-// only re-route when the query is deemed not to be a read-after-write and isn't part of the 10%
-// of reads we want to send to the primary
-func (p *PoolSelector) shouldReroute(sessionLastWrite time.Time) bool {
-	return len(p.replicas) > 0 && p.randomIntFn(100) >= percentageReadsToPrimary
-	//	&&	!isReadAfterWrite(sessionLastWrite)
-	// Commented until we enable a config flag to enable read-after-write consistency
-}
-
-// isReadAfterWrite determines if a read query sent from a session was within the readAfterWriteThreshold of the
-// last write query sent from that same session
-func isReadAfterWrite(sessionLastWrite time.Time) bool {
-	return !sessionLastWrite.IsZero() &&
-		time.Since(sessionLastWrite) < readAfterWriteThreshold
-}
-
-// roundRobinIndex returns the index of the next replica pool to query
-// p.replicas is guaranteed to be non-empty by the caller
-func (p *PoolSelector) roundRobinIndex() int {
-	if len(p.replicas) == 1 {
-		return 0
-	}
-	idx := p.roundRobin.Next(len(p.replicas))
-	// This should never happen since we check the length of the list before calling Next,
-	// but it's good to have the check here to ensure that we don't panic
-	if idx == pool.InvalidIndex {
-		pgproxy.Logger().Warn("round robin counter returned -1, returning first replica pool")
-		return 0
-	}
-	return idx
-}
-
-// selectReplica returns the index in p.replicas of the replica to reroute a
-// query to, or -1 to keep it on the primary.
-func (p *PoolSelector) selectReplica(sessionLastWrite time.Time) int {
-	if p.shouldReroute(sessionLastWrite) {
-		return p.roundRobinIndex()
-	}
-	return -1
-}
-
-// pool returns the replica at index replica, or the primary when it is negative.
-func (p *PoolSelector) pool(replica int) pool.Pool {
-	if replica < 0 {
-		return p.primary
-	}
-	return p.replicas[replica]
 }
 
 // StartStats starts exporting sessions-waiting and primary pool stats every two seconds.
