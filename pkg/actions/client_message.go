@@ -113,6 +113,9 @@ type State struct {
 	DynamicRoutingEnabled    bool
 	AutoPreparedStmtsEnabled bool
 	PreparedStatements       prepared.PreparedStatementState
+	// CopyIn is whether PostgreSQL is in copy-in mode: it sent CopyInResponse
+	// and no ReadyForQuery has followed.
+	CopyIn bool
 }
 
 // UsesUnnamedStmt reports whether name denotes the session's plain unnamed
@@ -294,12 +297,18 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 				DiscardUntilSync: false,
 			},
 		}, nil
-	case *pgproto3.CopyData:
-		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.NoReply}, nil
-	case *pgproto3.CopyDone:
+	case *pgproto3.CopyData, *pgproto3.CopyDone, *pgproto3.CopyFail:
+		if !state.CopyIn {
+			// PostgreSQL ignores these outside copy-in, as when the client keeps
+			// sending after a COPY failed, so they get no reply.
+			return ClientMessageAction{}, nil
+		}
+		if _, ok := m.(*pgproto3.CopyData); ok {
+			return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.NoReply}, nil
+		}
+		// CopyDone and CopyFail end the COPY: PostgreSQL replies with
+		// CommandComplete or ErrorResponse, then ReadyForQuery.
 		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.QueryReply, FlushPostgres: true}, nil
-	case *pgproto3.CopyFail:
-		return ClientMessageAction{ProxyMsgToPg: m, AddReplyExpectation: query.NoReply}, nil
 	case *pgproto3.FunctionCall: // No plans to support, "a legacy feature that is probably best avoided in new code."
 		return ClientMessageAction{}, fmt.Errorf("received unsupported message from client: %#v", msg)
 	default:

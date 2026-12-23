@@ -171,6 +171,7 @@ type Session struct {
 	priority                     Priority
 	queryLoadShedding            bool
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
+	copyIn                       bool // whether Postgres sent CopyInResponse and no ReadyForQuery has followed
 	pStmtState                   prepared.PreparedStatementState
 	AutoPreparedStmtsEnabled     bool
 	autoPreparedStmtsEnabledFunc func() bool
@@ -708,6 +709,7 @@ func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
 		pgproxy.Logger().Warn("error releasing session link", "err", releaseErr)
 	}
 	s.setLink(nil, nil)
+	s.copyIn = false
 	s.notifyRelease()
 }
 
@@ -1930,6 +1932,9 @@ func (s *Session) flushPostgres() (bool, error) {
 				}
 			}
 		}
+		if _, ok := msg.(*pgproto3.CopyInResponse); ok {
+			s.copyIn = true
+		}
 		if action.ResolveReplyExpectation {
 			s.link.ResolveNextExpectation()
 		}
@@ -1946,6 +1951,7 @@ func (s *Session) flushPostgres() (bool, error) {
 		if action.SetTxStatus != query.NoTxStatus {
 			s.link.HandleReadyForQuery(action.SetTxStatus)
 			pgSkippingUntilSync = false
+			s.copyIn = false
 		}
 		if action.ReleaseLinkIfIdle && s.link.Idle() {
 			s.invalidatePendingStmts(false)
