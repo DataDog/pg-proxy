@@ -15,6 +15,8 @@ import (
 // PGKPoolConfig configures a dynamically discovered direct pool.
 type PGKPoolConfig struct {
 	Direct *DirectRuntime
+	// SyncStandby optionally enables read fallback while no leader is healthy.
+	SyncStandby *SyncStandbyConfig
 	// Discover returns retained addresses after the discovery source has applied
 	// its policy for transient lookup failures. HealthState supplies that policy
 	// for the application's shared health worker.
@@ -54,6 +56,7 @@ type PGKPool struct {
 	leaderUnchanged   func(string)
 	closeAdapter      func()
 
+	syncStandby *syncStandbyFallback
 	lastLeader  string
 	lastHealthy []string
 }
@@ -74,6 +77,9 @@ func NewPGKPool(cfg PGKPoolConfig) *PGKPool {
 		leaderUnchanged:   cfg.LeaderUnchanged,
 		closeAdapter:      cfg.Close,
 	}
+	if !cfg.ReadReplica && cfg.SyncStandby != nil {
+		pool.syncStandby = newSyncStandbyFallback(*cfg.SyncStandby)
+	}
 	if cfg.Initialize {
 		_ = pool.Setup()
 	}
@@ -85,6 +91,7 @@ func NewPGKPool(cfg PGKPoolConfig) *PGKPool {
 
 // Setup reconciles discovery, health, selection state, and stale instances.
 func (p *PGKPool) Setup() error {
+	_ = p.ReadFallbackPool()
 	addresses := p.discover()
 	current := make(map[string]bool, len(addresses))
 	for _, address := range addresses {
@@ -183,8 +190,27 @@ func (p *PGKPool) run() {
 
 // ClosePools closes instances and releases the discovery adapter.
 func (p *PGKPool) ClosePools() {
+	if p.syncStandby != nil {
+		p.syncStandby.close()
+	}
 	p.DirectRuntime.ClosePools()
 	if p.closeAdapter != nil {
 		p.closeAdapter()
+	}
+}
+
+// ReadFallbackPool returns the eligible synchronous standby pool, or nil.
+func (p *PGKPool) ReadFallbackPool() Pool {
+	if p.syncStandby == nil {
+		return nil
+	}
+	return p.syncStandby.pool()
+}
+
+// Reset resets primary connections and retires any standby connections.
+func (p *PGKPool) Reset() {
+	p.DirectRuntime.Reset()
+	if p.syncStandby != nil {
+		p.syncStandby.reset()
 	}
 }

@@ -255,3 +255,9 @@ func DialConfigResolver(p Pool) func() (*pgxpool.Config, error) {
 		return nil
 	}
 }
+
+// ReadFallbackPool returns a synchronous standby offered by the direct pool.
+func (p *FallbackPool) ReadFallbackPool() Pool { return ReadFallbackPool(p.Direct) }
+
+// ReadFallbackPool returns a synchronous standby offered by the direct pool.
+func (p *DirectOnlyPool) ReadFallbackPool() Pool { return ReadFallbackPool(p.Direct) }

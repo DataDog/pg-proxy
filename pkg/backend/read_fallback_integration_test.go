@@ -1,0 +1,195 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/)
+// Copyright 2026-Present Datadog, Inc.
+
+//go:build integration
+
+package backend
+
+import (
+	"context"
+	"io"
+	"maps"
+	"net"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	tcexec "github.com/testcontainers/testcontainers-go/exec"
+
+	"github.com/DataDog/pg-proxy/internal/itest"
+	"github.com/DataDog/pg-proxy/pkg/link"
+	"github.com/DataDog/pg-proxy/pkg/pool"
+	"github.com/DataDog/pg-proxy/pkg/query"
+	"github.com/DataDog/pg-proxy/pkg/session"
+)
+
+func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	primary, err := itest.StartPostgres(ctx, itest.WithContainerOptions(testcontainers.WithExposedPorts("5432/tcp", "5433/tcp")))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, primary.Terminate(context.Background())) })
+	require.NoError(t, primary.Exec(ctx,
+		"CREATE TABLE fallback_records (id integer)", "INSERT INTO fallback_records VALUES (1)",
+		"SELECT pg_create_physical_replication_slot('standby_b')"))
+	run := func(args ...string) {
+		t.Helper()
+		code, output, err := primary.Container().Exec(ctx, args, tcexec.WithUser("postgres"))
+		require.NoError(t, err)
+		message, err := io.ReadAll(output)
+		require.NoError(t, err)
+		require.Zerof(t, code, "standby setup: %s", message)
+	}
+	run("pg_basebackup", "-d", "host=127.0.0.1 user=postgres password=postgres application_name=standby_b",
+		"-D", "/tmp/read-standby", "-R", "-S", "standby_b", "-X", "stream", "--checkpoint=fast")
+	run("pg_ctl", "-D", "/tmp/read-standby", "-l", "/tmp/read-standby.log", "-o",
+		"-p 5433 -c unix_socket_directories=/tmp -c listen_addresses=* -c synchronous_commit=remote_apply", "-w", "start")
+	port, err := primary.Container().MappedPort(ctx, "5433/tcp")
+	require.NoError(t, err)
+	standbyURL, err := url.Parse(primary.URL("postgres"))
+	require.NoError(t, err)
+	standbyURL.Host = net.JoinHostPort(primary.Host, port.Port())
+	standbyAdmin, err := pgx.Connect(ctx, standbyURL.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, standbyAdmin.Close(context.Background())) })
+	require.NoError(t, primary.Exec(ctx,
+		"ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (standby_b)'",
+		"ALTER SYSTEM SET synchronous_commit = 'remote_apply'", "SELECT pg_reload_conf()"))
+
+	checker := pool.NewSQLHealthChecker(ctx, pool.SQLHealthCheckPoolsConfig{}, pool.SQLHealthCheckerConfig{})
+	t.Cleanup(checker.Close)
+	probe := func(address, connString string) pool.SQLHealthCheckResult {
+		t.Helper()
+		outcome := checker.Check(ctx, []string{address}, func(string) string { return connString }, nil, nil, nil)
+		require.Len(t, outcome.Results, 1)
+		require.NoError(t, outcome.Results[0].Err)
+		return outcome.Results[0]
+	}
+	leader := probe("192.0.2.1", primary.URL("postgres"))
+	require.Equal(t, "remote_apply", leader.Metadata.SynchronousCommit)
+	var standby pool.SQLHealthCheckResult
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		standby = probe("192.0.2.2", standbyURL.String())
+		assert.True(c, standby.HasReplayedPrimaryWAL(leader))
+	}, 10*time.Second, 50*time.Millisecond)
+
+	_, err = standbyAdmin.Exec(ctx, "SELECT pg_wal_replay_pause()")
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var state string
+		if assert.NoError(c, standbyAdmin.QueryRow(ctx, "SELECT pg_get_wal_replay_pause_state()").Scan(&state)) {
+			assert.Equal(c, "paused", state)
+		}
+	}, 10*time.Second, 50*time.Millisecond)
+	admin, err := primary.Connect(ctx, "postgres")
+	require.NoError(t, err)
+	_, err = admin.Exec(ctx, "SET synchronous_commit = local; INSERT INTO fallback_records VALUES (2)")
+	require.NoError(t, err)
+	require.NoError(t, admin.Close(ctx))
+	leader = probe("192.0.2.1", primary.URL("postgres"))
+	standby = probe("192.0.2.2", standbyURL.String())
+	require.False(t, standby.HasReplayedPrimaryWAL(leader))
+
+	var mu sync.Mutex
+	snapshot := pool.HealthStateSnapshot{
+		Resolved: []string{leader.IP, standby.IP},
+		Health:   map[string]pool.InstanceHealth{leader.IP: {Healthy: true, SQLResult: leader}, standby.IP: {SQLResult: standby}},
+	}
+	var physicalStandby *pgxpool.Pool
+	pgk := pool.NewPGKPool(pool.PGKPoolConfig{
+		Direct: pool.NewDirectRuntime(pool.DirectRuntimeConfig{}), Discover: func() []string { return nil }, Initialize: true,
+		SyncStandby: &pool.SyncStandbyConfig{
+			Health: func() pool.HealthStateSnapshot {
+				mu.Lock()
+				defer mu.Unlock()
+				return pool.HealthStateSnapshot{Health: maps.Clone(snapshot.Health), Resolved: append([]string(nil), snapshot.Resolved...)}
+			},
+			NewPool: func(address string) pool.Pool {
+				require.Equal(t, standby.IP, address)
+				physicalStandby, err = pgxpool.New(ctx, standbyURL.String())
+				require.NoError(t, err)
+				return pool.NewPGXPool(physicalStandby, pool.PGXHooks{})
+			},
+		},
+	})
+	physicalPrimary, err := pgxpool.New(ctx, primary.URL("postgres"))
+	require.NoError(t, err)
+	runtime := New(Config{Primary: &pool.FallbackPool{Direct: pgk, Primary: pool.NewPGXPool(physicalPrimary, pool.PGXHooks{})}})
+	t.Cleanup(runtime.Close)
+	require.False(t, runtime.ReadFallbackRequired())
+	mu.Lock()
+	snapshot.Health[leader.IP] = pool.InstanceHealth{}
+	mu.Unlock()
+	require.False(t, runtime.ReadFallbackRequired(), "lagging standby cannot serve reads")
+	_, err = standbyAdmin.Exec(ctx, "SELECT pg_wal_replay_resume()")
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		standby = probe("192.0.2.2", standbyURL.String())
+		assert.True(c, standby.HasReplayedPrimaryWAL(leader))
+	}, 10*time.Second, 50*time.Millisecond)
+	mu.Lock()
+	snapshot.Health[standby.IP] = pool.InstanceHealth{SQLResult: standby}
+	mu.Unlock()
+	require.True(t, runtime.ReadFallbackRequired())
+	writeCheckout, err := runtime.Checkout(ctx, session.LinkRequest{})
+	require.NoError(t, err)
+	require.False(t, writeCheckout.Meta.Rerouted, "unclassified traffic still targets primary")
+	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, writeCheckout.Link, "SHOW in_hot_standby"))
+	require.NoError(t, writeCheckout.Link.Release())
+
+	readRequest := session.LinkRequest{ForReadQuery: true, ForReadFallback: true}
+	acquired, err := runtime.Checkout(ctx, readRequest)
+	require.NoError(t, err)
+	require.True(t, acquired.Meta.Rerouted)
+	require.Equal(t, [][]string{{"on"}}, queryFallbackLink(t, acquired.Link, "SHOW in_hot_standby"))
+	queryFallbackLink(t, acquired.Link, "BEGIN READ ONLY")
+	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"))
+	mu.Lock()
+	snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
+	mu.Unlock()
+	_ = pgk.Setup()
+	require.False(t, runtime.ReadFallbackRequired())
+	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"), "retiring the pool keeps the active transaction alive")
+	queryFallbackLink(t, acquired.Link, "COMMIT")
+	require.NoError(t, acquired.Link.Release())
+	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
+	recovered, err := runtime.Checkout(ctx, readRequest)
+	require.NoError(t, err)
+	require.False(t, recovered.Meta.Rerouted)
+	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, recovered.Link, "SHOW in_hot_standby"))
+	require.NoError(t, recovered.Link.Release())
+}
+
+func queryFallbackLink(t *testing.T, l link.Link, sql string) [][]string {
+	t.Helper()
+	l.Send(&pgproto3.Query{String: sql}, query.QueryReply)
+	require.NoError(t, l.Flush())
+	var rows [][]string
+	for {
+		msg, err := l.Receive()
+		require.NoError(t, err)
+		switch m := msg.(type) {
+		case *pgproto3.ErrorResponse:
+			t.Fatalf("query %q failed: %s", sql, m.Message)
+		case *pgproto3.DataRow:
+			row := make([]string, len(m.Values))
+			for i, v := range m.Values {
+				row[i] = string(v)
+			}
+			rows = append(rows, row)
+		case *pgproto3.ReadyForQuery:
+			l.HandleReadyForQuery(query.TxStatus(m.TxStatus))
+			l.ResolveNextExpectation()
+			return rows
+		}
+	}
+}

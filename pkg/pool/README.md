@@ -101,7 +101,7 @@ previous result, so an older success from that credential is not kept after an e
 `SQLResult.Metadata.Valid` distinguishes collected settings from role-only custom
 probers or missing metadata; empty settings remain valid values. Metadata is
 aggregated when evidence changes, so reading a snapshot only copies the cached map.
-These observations do not enable standby routing.
+Standby routing remains opt-in; see [Experimental synchronous standby reads](#experimental-synchronous-standby-reads).
 
 ### WAL positions
 
@@ -116,6 +116,49 @@ Actual standby-read routing remains deferred.
 Standby reassignment is a separate follow-up: reaching a cached position only
 establishes replay through that sample, not through later acknowledged writes.
 A routing implementation must also validate the WAL history.
+
+### Experimental synchronous standby reads
+
+`PGKPoolConfig.SyncStandby` optionally supplies a `Health` snapshot callback and a
+`NewPool(address)` factory for a separate standby pool. Leave it nil to disable
+the experiment. Use `PoolHealth.Snapshot` for `Health`; snapshots must own their
+maps and slices. The factory uses the primary's database, credentials, and pool
+limits, connects to the concrete address, and permits standby connections.
+It must return promptly and create a fresh pool each time. This library option
+has no binary configuration key.
+
+The PGK pool saves the successful SQL observation of the unique healthy leader.
+While **no leader is healthy**, it offers a standby only when:
+
+- The saved leader and candidate both have complete SQL metadata and WAL positions,
+  nonempty server addresses, and `synchronous_commit = remote_apply`.
+- Both addresses remain retained, and the candidate's latest usable SQL result
+  reports recovery with a replay position at least the saved leader's flush position.
+- The leader names exactly one synchronous standby. A single name, quoted name,
+  `1 (name)`, and `FIRST 1 (name)` are supported. Wildcards, quorum settings, and
+  multiple names are rejected.
+- Exactly one candidate's `primary_slot_name` matches that name. Matching also
+  accepts replacement of `-` and `.` by `_` in the slot name.
+
+`DirectOnlyPool` and `FallbackPool` forward this optional capability to
+`backend.Runtime`. Before a new checkout, the session invokes the existing SQL
+classifier only when this fallback is offered. It checks simple queries, Parse
+messages, and stored SQL for prepared statement Bind/Describe messages. Unclassified
+or rejected SQL uses the normal primary checkout. The experiment does not require
+enabling the separate dynamic replica-routing option.
+
+The standby pool checks eligibility before and after acquiring a connection.
+When any leader becomes healthy, new fallback checkouts stop and the standby pool
+closes asynchronously. Queries and transactions already holding a link finish on
+that connection; after release, their next checkout acquires the leader. Prepared
+statements, role setup, reset policy, and cancellation use the existing session
+link implementation. Checkout metadata identifies the selected standby pool.
+
+This is a lag check against a cached sample, with the WAL history and membership
+limitations described above. It does not prove consistency through a standby
+reassignment or account for writes acknowledged after the saved primary sample.
+The embedding application remains responsible for the synchronous strict-mode
+configuration. This experiment does not query the cluster manager to verify it.
 
 ### Combining results
 

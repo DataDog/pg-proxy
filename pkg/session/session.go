@@ -261,11 +261,13 @@ type ClientTransport interface {
 type LinkRequest struct {
 	DynamicRoutingEnabled bool
 	ForReadQuery          bool
-	SessionLastWrite      time.Time
-	PassthroughRoleName   string
-	MaxPreparedStmts      int
-	MetricTags            []string
-	TraceState            *query.TraceState
+	// ForReadFallback requires an outage-time read classification, independent of dynamic routing.
+	ForReadFallback     bool
+	SessionLastWrite    time.Time
+	PassthroughRoleName string
+	MaxPreparedStmts    int
+	MetricTags          []string
+	TraceState          *query.TraceState
 }
 
 // LoadShedder gates one complete backend checkout.
@@ -1349,11 +1351,13 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	if !s.link.held() {
 		// TODO: RIF acquired on s.state (primary) in receiveAndHandleMessage;
 		// read-routed links held on different cluster. Revisit when cross-cluster routing is active.
-		routed := s.router(action.HandleReadQuery)
+		forReadFallback := s.readFallbackEligible(action)
+		routed := s.router(action.HandleReadQuery && !forReadFallback)
 
 		request := LinkRequest{
 			DynamicRoutingEnabled: s.dynamicRoutingEnabled,
-			ForReadQuery:          action.HandleReadQuery,
+			ForReadQuery:          action.HandleReadQuery || forReadFallback,
+			ForReadFallback:       forReadFallback,
 			SessionLastWrite:      s.lastWrite,
 			MaxPreparedStmts:      link.DefaultPreparedStmtsPerConnection,
 			MetricTags:            s.obsVals.metricTags,

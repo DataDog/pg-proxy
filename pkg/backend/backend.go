@@ -8,6 +8,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime/debug"
@@ -213,6 +214,11 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 	return false
 }
 
+// ReadFallbackRequired reports whether the primary offers a standby during an outage.
+func (r *Runtime) ReadFallbackRequired() bool {
+	return pool.ReadFallbackPool(r.selector.primary) != nil
+}
+
 // Checkout implements session.Backend by acquiring a pool connection,
 // constructing a link, and returning typed checkout metadata alongside it.
 func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (session.AcquiredLink, error) {
@@ -224,8 +230,7 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 
 	// Note that if dynamic routing acquires a replica conn for a qualified parse,
 	// then all subsequent queries in the tx will be forwarded to the replica
-	conn, replica, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
-	rerouted := replica >= 0
+	conn, selectedPool, replica, rerouted, err := r.acquireForCheckout(ctx, request)
 	// Emitting the metric before the error check to maintain existing behaviour
 	// and to have observability on the number of connections that are rerouted
 	// even if they fail
@@ -266,7 +271,7 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 	}
 	meta := session.CheckoutMeta{
 		ClusterName:   r.clusterName,
-		Pool:          r.selector.pool(replica),
+		Pool:          selectedPool,
 		EffectiveRole: effectiveRoleForCheckout(request.PassthroughRoleName, opts.Role, conn),
 		Rerouted:      rerouted,
 		ForReadQuery:  request.ForReadQuery,
@@ -323,6 +328,24 @@ func buildSessionLinkMetricTags(baseTags []string, clusterName string, forRead b
 func (r *Runtime) AcquireConnection(ctx context.Context, replicaReroutingEligible bool, sessionLastWrite time.Time) (*pgxpool.Conn, bool, error) {
 	conn, replica, err := r.acquireConnection(ctx, replicaReroutingEligible, sessionLastWrite)
 	return conn, replica >= 0, err
+}
+
+func (r *Runtime) acquireForCheckout(ctx context.Context, request session.LinkRequest) (*pgxpool.Conn, pool.Pool, int, bool, error) {
+	if request.ForReadFallback && request.ForReadQuery {
+		if standby := pool.ReadFallbackPool(r.selector.primary); standby != nil {
+			r.sessionsWaiting.Add(1)
+			conn, err := standby.Acquire(ctx)
+			r.decrementSessionsWaiting()
+			if !errors.Is(err, pool.ErrReadFallbackUnavailable) {
+				return conn, standby, -1, true, err
+			}
+		}
+		// Recovery between classification and checkout must return to the leader.
+		conn, replica, err := r.acquireConnection(ctx, false, request.SessionLastWrite)
+		return conn, r.selector.pool(replica), replica, false, err
+	}
+	conn, replica, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
+	return conn, r.selector.pool(replica), replica, replica >= 0, err
 }
 
 // acquireConnection returns a connection and, when it came from a replica, that
