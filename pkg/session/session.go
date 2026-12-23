@@ -1351,7 +1351,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 	if !s.link.held() {
 		// TODO: RIF acquired on s.state (primary) in receiveAndHandleMessage;
 		// read-routed links held on different cluster. Revisit when cross-cluster routing is active.
-		forReadFallback := s.readFallbackEligible(action)
+		forReadFallback := action.HandleReadFallback
 		routed := s.router(action.HandleReadQuery && !forReadFallback)
 
 		request := LinkRequest{

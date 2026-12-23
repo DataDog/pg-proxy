@@ -33,6 +33,8 @@ func (s *Session) DecideClientMessageAction(msg pgproto3.FrontendMessage) (Clien
 	// The parameter observer resolves statements from the same state the
 	// decision uses, so both agree on how a name maps to a statement.
 	state := s.actionState()
+	state.ReadFallbackEnabled = !state.HasLink && !state.DiscardUntilSync && readFallbackRequired(s.backend)
+	state.UnnamedPreparedStmt = s.unnamedStmt
 	return actions.DecideClientMessageAction(msg, state, actions.Hooks{
 		MessageObserved: func(msg pgproto3.FrontendMessage) {
 			s.obsVals.traceState.AddMessage(msg)
