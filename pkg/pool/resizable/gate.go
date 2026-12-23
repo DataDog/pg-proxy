@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,12 @@ type resizableGate struct {
 	numConnsRetiring int32
 	// availabilitySignal is the channel each blocked acquisition waits on.
 	availabilitySignal chan struct{}
+
+	// Cumulative counters for acquisitions that waited for capacity. They are
+	// updated without mu so reading them never contends with acquisitions.
+	waitedAcquires  atomic.Int64
+	canceledWaits   atomic.Int64
+	waitNanoseconds atomic.Int64
 }
 
 func newResizableGate(limit int32) (*resizableGate, error) {
@@ -154,6 +161,28 @@ func (g *resizableGate) wait(ctx context.Context, availability <-chan struct{}) 
 		return nil
 	case <-timer.C:
 		return nil
+	}
+}
+
+// recordWaitStarted counts an acquisition the first time it waits. Acquires is
+// written before Canceled and read after it, so a reader never sees more
+// cancellations than waiting acquisitions.
+func (g *resizableGate) recordWaitStarted() { g.waitedAcquires.Add(1) }
+
+func (g *resizableGate) recordWaitTime(waited time.Duration) {
+	g.waitNanoseconds.Add(int64(waited))
+}
+
+func (g *resizableGate) recordCanceledWait() { g.canceledWaits.Add(1) }
+
+func (g *resizableGate) getWaits() GateWaits {
+	// Load Canceled before Acquires so a read never shows more cancellations
+	// than waiting acquisitions; see recordWaitStarted.
+	canceled := g.canceledWaits.Load()
+	return GateWaits{
+		Acquires: g.waitedAcquires.Load(),
+		Canceled: canceled,
+		WaitTime: time.Duration(g.waitNanoseconds.Load()),
 	}
 }
 
