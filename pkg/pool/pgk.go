@@ -9,12 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 )
 
 // PGKPoolConfig configures a dynamically discovered direct pool.
 type PGKPoolConfig struct {
 	Direct *DirectRuntime
+	// SyncStandby optionally enables read fallback while no leader is healthy.
+	SyncStandby *SyncStandbyConfig
 	// Discover returns retained addresses after the discovery source has applied
 	// its policy for transient lookup failures. HealthState supplies that policy
 	// for the application's shared health worker.
@@ -56,6 +59,15 @@ type PGKPool struct {
 
 	lastLeader  string
 	lastHealthy []string
+
+	standbyMu         sync.Mutex
+	syncStandby       *SyncStandbyConfig
+	cachedPrimary     SQLHealthCheckResult
+	leaderHealthy     bool
+	standbyPool       Pool
+	standbyAddress    string
+	standbyGeneration uint64
+	standbyClosed     bool
 }
 
 // NewPGKPool creates and initializes a discovered direct pool.
@@ -74,6 +86,10 @@ func NewPGKPool(cfg PGKPoolConfig) *PGKPool {
 		leaderUnchanged:   cfg.LeaderUnchanged,
 		closeAdapter:      cfg.Close,
 	}
+	if !cfg.ReadReplica && cfg.SyncStandby != nil {
+		config := *cfg.SyncStandby
+		pool.syncStandby = &config
+	}
 	if cfg.Initialize {
 		_ = pool.Setup()
 	}
@@ -85,6 +101,7 @@ func NewPGKPool(cfg PGKPoolConfig) *PGKPool {
 
 // Setup reconciles discovery, health, selection state, and stale instances.
 func (p *PGKPool) Setup() error {
+	_, _ = p.StandbyHealth()
 	addresses := p.discover()
 	current := make(map[string]bool, len(addresses))
 	for _, address := range addresses {
@@ -183,8 +200,115 @@ func (p *PGKPool) run() {
 
 // ClosePools closes instances and releases the discovery adapter.
 func (p *PGKPool) ClosePools() {
+	p.standbyMu.Lock()
+	p.standbyClosed = true
+	p.retireStandbyLocked()
+	p.standbyMu.Unlock()
 	p.DirectRuntime.ClosePools()
 	if p.closeAdapter != nil {
 		p.closeAdapter()
 	}
+}
+
+// SyncStandbyConfig enables experimental read fallback on a primary PGK pool.
+type SyncStandbyConfig struct {
+	Health func() HealthStateSnapshot
+	// NewPool constructs a fresh pool for this address using the primary's
+	// database and credentials. It must return promptly and allow standby connections.
+	NewPool func(string) Pool
+}
+
+// StandbySource supplies health observations and manages dedicated standby pools.
+// Pool selection and acquisition checks belong to the backend's PoolSelector.
+type StandbySource interface {
+	StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult)
+	// StandbyPool returns a pool and its nonzero generation. An empty address
+	// retires the pool; a later pool has a different generation, even at the same IP.
+	StandbyPool(address string) (Pool, uint64)
+}
+
+// StandbySourceFor finds the optional standby source behind a composed pool.
+func StandbySourceFor(p any) StandbySource {
+	if provider, ok := p.(interface{ StandbySource() StandbySource }); ok {
+		return provider.StandbySource()
+	}
+	return nil
+}
+
+// StandbySource exposes standby support when enabled on a primary PGK pool.
+func (p *PGKPool) StandbySource() StandbySource {
+	if p.syncStandby == nil || p.syncStandby.Health == nil || p.syncStandby.NewPool == nil {
+		return nil
+	}
+	return p
+}
+
+// StandbyHealth caches the unique healthy leader's SQL observation for an outage.
+func (p *PGKPool) StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult) {
+	p.standbyMu.Lock()
+	defer p.standbyMu.Unlock()
+	if p.standbyClosed || p.StandbySource() == nil {
+		return HealthStateSnapshot{}, SQLHealthCheckResult{}
+	}
+	snapshot := p.syncStandby.Health()
+	var primary SQLHealthCheckResult
+	healthy := 0
+	for ip, health := range snapshot.Health {
+		if health.Healthy {
+			healthy++
+			result := health.SQLResult
+			if result.IP == ip && result.HealthyPrimary() && result.Metadata.Valid && result.Metadata.ServerAddr != "" {
+				primary = result
+			}
+		}
+	}
+	p.leaderHealthy = healthy > 0
+	if p.leaderHealthy {
+		// Recovery may change membership and WAL history; replace the cached baseline.
+		p.cachedPrimary = SQLHealthCheckResult{}
+		if healthy == 1 {
+			p.cachedPrimary = primary
+		}
+		p.retireStandbyLocked()
+	}
+	return snapshot, p.cachedPrimary
+}
+
+// StandbyPool manages the dedicated pool for an address selected from StandbyHealth.
+func (p *PGKPool) StandbyPool(address string) (Pool, uint64) {
+	p.standbyMu.Lock()
+	defer p.standbyMu.Unlock()
+	if p.standbyClosed || p.StandbySource() == nil || p.leaderHealthy || address == "" {
+		p.retireStandbyLocked()
+		return nil, 0
+	}
+	if p.standbyPool != nil && p.standbyAddress == address {
+		return p.standbyPool, p.standbyGeneration
+	}
+	p.retireStandbyLocked()
+	if standby := p.syncStandby.NewPool(address); standby != nil {
+		p.standbyPool = standby
+		p.standbyAddress = address
+		p.standbyGeneration++
+		return standby, p.standbyGeneration
+	}
+	return nil, 0
+}
+
+func (p *PGKPool) retireStandbyLocked() {
+	if p.standbyPool != nil {
+		standby := p.standbyPool
+		p.standbyPool = nil
+		p.standbyAddress = ""
+		// Close may wait for transactions that still hold connections.
+		go standby.Close()
+	}
+}
+
+// Reset resets primary connections and retires any standby connections.
+func (p *PGKPool) Reset() {
+	p.DirectRuntime.Reset()
+	p.standbyMu.Lock()
+	defer p.standbyMu.Unlock()
+	p.retireStandbyLocked()
 }

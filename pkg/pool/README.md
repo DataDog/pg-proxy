@@ -101,7 +101,7 @@ previous result, so an older success from that credential is not kept after an e
 `SQLResult.Metadata.Valid` distinguishes collected settings from role-only custom
 probers or missing metadata; empty settings remain valid values. Metadata is
 aggregated when evidence changes, so reading a snapshot only copies the cached map.
-These observations do not enable standby routing.
+Standby routing remains opt-in; see [Experimental synchronous standby reads](#experimental-synchronous-standby-reads).
 
 ### WAL positions
 
@@ -111,11 +111,65 @@ from `0/0`; `WALPositionValid` is false when PostgreSQL returns NULL.
 has reached a supplied primary observation's flush position. It rejects failed probes,
 missing metadata, unknown positions, and observations with the wrong roles. Equality
 passes. Callers supply the cached primary observation; the helper does not retain one.
-Actual standby-read routing remains deferred.
+The optional routing experiment below uses this comparison.
 
 Standby reassignment is a separate follow-up: reaching a cached position only
 establishes replay through that sample, not through later acknowledged writes.
 A routing implementation must also validate the WAL history.
+
+### Experimental synchronous standby reads
+
+`PGKPoolConfig.SyncStandby` optionally supplies a `Health` snapshot callback and a
+`NewPool(address)` factory for a separate standby pool. Leave it nil to disable
+the experiment. Use `PoolHealth.Snapshot` for `Health`; snapshots must own their
+maps and slices. The factory uses the primary's database, credentials, and pool
+limits, connects to the concrete address, and permits standby connections.
+It must return promptly and create a fresh pool each time. This library option
+has no binary configuration key.
+
+The PGK pool saves the successful SQL observation of the unique healthy leader
+and owns the dedicated standby connections. The backend's `PoolSelector` chooses
+a standby while **no leader is healthy**, only when:
+
+- The saved leader and candidate both have complete SQL metadata and WAL positions,
+  nonempty server addresses, and `synchronous_commit = remote_apply`.
+- Both addresses remain retained, and the candidate's latest usable SQL result
+  reports recovery with a replay position at least the saved leader's flush position.
+- The leader names exactly one synchronous standby. A single name, quoted name,
+  `1 (name)`, and `FIRST 1 (name)` are supported. Wildcards, quorum settings, and
+  multiple names are rejected.
+- Exactly one candidate's `primary_slot_name` matches that name. Matching also
+  accepts replacement of `-` and `.` by `_` in the slot name.
+
+`DirectOnlyPool` and `FallbackPool` forward this optional capability to
+`backend.Runtime`. Before a new checkout, the shared actions classification path
+invokes the SQL classifier only while no leader is healthy and standby support
+is configured. It checks simple queries, Parse messages, and stored SQL for
+prepared statement Bind/Describe messages. Unclassified
+or rejected SQL uses the normal primary checkout. The experiment does not require
+enabling the separate dynamic replica-routing option.
+
+`PoolSelector` checks eligibility before and after acquiring a connection. It
+also checks the pool generation, so a replacement pool at the same IP cannot
+validate an acquisition from a retired pool.
+When any leader becomes healthy, new fallback checkouts stop and the standby pool
+closes asynchronously. Queries and transactions already holding a link finish on
+that connection; after release, their next checkout acquires the leader. Prepared
+statements, role setup, reset policy, and cancellation use the existing session
+link implementation. Checkout metadata identifies the selected standby pool.
+
+This is a lag check against a cached sample, with the WAL history and membership
+limitations described above. It does not prove consistency through a standby
+reassignment or account for writes acknowledged after the saved primary sample.
+
+Read checkout outcomes emit `pg_proxy.sessions.sync_standby_fallback`, tagged
+`outcome:used|not_used` and a bounded reason such as `standby_wal_behind` or
+`standby_metadata_missing`. Failed fallback selection, acquisition, and link setup
+also log the reason, at most once per second per backend. Parser-confirmed reads
+are counted even when no standby qualifies. See the [metric reference](../../docs/site/src/content/docs/reference/observability/metrics.md#synchronous-standby-read-fallback).
+
+The embedding application remains responsible for the synchronous strict-mode
+configuration. This experiment does not query the cluster manager to verify it.
 
 ### Combining results
 

@@ -93,6 +93,7 @@ type Runtime struct {
 	startStatsOnce      sync.Once
 	closeOnce           sync.Once
 	fallbackRateLimiter *rate.Limiter
+	standbyLogLimiter   *rate.Limiter
 	loadShedder         session.LoadShedder
 	roleSessionFactory  RoleSessionFactory
 	linkFactory         LinkFactory
@@ -107,14 +108,6 @@ var (
 	_ session.Backend             = (*Runtime)(nil)
 	_ session.ListenNotifyBackend = (*Runtime)(nil)
 )
-
-// PoolSelector selects the primary or a replica pool for a checkout.
-type PoolSelector struct {
-	primary     pool.Pool
-	replicas    []pool.Pool
-	roundRobin  *pool.RoundRobinCounter
-	randomIntFn func(int) int
-}
 
 // New creates a backend runtime. The caller retains responsibility for closing it.
 func New(cfg Config) *Runtime {
@@ -160,6 +153,7 @@ func New(cfg Config) *Runtime {
 		primaryDatabaseName: cfg.PrimaryDatabaseName,
 		stopExportStats:     make(chan struct{}),
 		fallbackRateLimiter: rate.NewLimiter(rate.Limit(replicaFallbackRateLimit), replicaFallbackRateBurst),
+		standbyLogLimiter:   rate.NewLimiter(rate.Every(time.Second), 1),
 		loadShedder:         loadShedder,
 		roleSessionFactory:  cfg.RoleSessionFactory,
 		linkFactory:         linkFactory,
@@ -213,6 +207,21 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 	return false
 }
 
+// ReadFallbackRequired enables read classification while no leader is healthy.
+func (r *Runtime) ReadFallbackRequired() bool {
+	source := pool.StandbySourceFor(r.selector.primary)
+	if source == nil {
+		return false
+	}
+	snapshot, _ := source.StandbyHealth()
+	for _, health := range snapshot.Health {
+		if health.Healthy {
+			return false
+		}
+	}
+	return true
+}
+
 // Checkout implements session.Backend by acquiring a pool connection,
 // constructing a link, and returning typed checkout metadata alongside it.
 func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (session.AcquiredLink, error) {
@@ -224,8 +233,7 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 
 	// Note that if dynamic routing acquires a replica conn for a qualified parse,
 	// then all subsequent queries in the tx will be forwarded to the replica
-	conn, replica, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
-	rerouted := replica >= 0
+	conn, selectedPool, replica, rerouted, err := r.acquireForCheckout(ctx, request)
 	// Emitting the metric before the error check to maintain existing behaviour
 	// and to have observability on the number of connections that are rerouted
 	// even if they fail
@@ -262,11 +270,17 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 	}
 	backendLink, err := r.linkFactory(conn, opts)
 	if err != nil {
+		if request.ForReadFallback && rerouted {
+			r.recordStandbyFallback("not_used", "link_setup_failed", err)
+		}
 		return session.AcquiredLink{}, err
+	}
+	if request.ForReadFallback && rerouted {
+		r.recordStandbyFallback("used", "eligible", nil)
 	}
 	meta := session.CheckoutMeta{
 		ClusterName:   r.clusterName,
-		Pool:          r.selector.pool(replica),
+		Pool:          selectedPool,
 		EffectiveRole: effectiveRoleForCheckout(request.PassthroughRoleName, opts.Role, conn),
 		Rerouted:      rerouted,
 		ForReadQuery:  request.ForReadQuery,
@@ -325,6 +339,26 @@ func (r *Runtime) AcquireConnection(ctx context.Context, replicaReroutingEligibl
 	return conn, replica >= 0, err
 }
 
+func (r *Runtime) acquireForCheckout(ctx context.Context, request session.LinkRequest) (*pgxpool.Conn, pool.Pool, int, bool, error) {
+	if request.ForReadFallback && request.ForReadQuery {
+		r.sessionsWaiting.Add(1)
+		conn, standby, reason, err := r.selector.acquireSyncStandby(ctx)
+		r.decrementSessionsWaiting()
+		if standby != nil && err == nil {
+			return conn, standby, -1, true, nil
+		}
+		r.recordStandbyFallback("not_used", reason, err)
+		if err != nil {
+			return conn, standby, -1, true, err
+		}
+		// Recovery between classification and checkout must return to the leader.
+		conn, replica, err := r.acquireConnection(ctx, false, request.SessionLastWrite)
+		return conn, r.selector.pool(replica), replica, false, err
+	}
+	conn, replica, err := r.acquireConnection(ctx, request.DynamicRoutingEnabled && request.ForReadQuery, request.SessionLastWrite)
+	return conn, r.selector.pool(replica), replica, replica >= 0, err
+}
+
 // acquireConnection returns a connection and, when it came from a replica, that
 // replica's index in the replicas. -1 means the primary, including a fallback
 // to it after a replica failed.
@@ -379,55 +413,6 @@ func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) 
 			"outcome:allowed",
 		}, 1)
 	return r.selector.primary.Acquire(ctx)
-}
-
-// shouldReroute returns true if we should re-route a query to a replica pool
-// only re-route when the query is deemed not to be a read-after-write and isn't part of the 10%
-// of reads we want to send to the primary
-func (p *PoolSelector) shouldReroute(sessionLastWrite time.Time) bool {
-	return len(p.replicas) > 0 && p.randomIntFn(100) >= percentageReadsToPrimary
-	//	&&	!isReadAfterWrite(sessionLastWrite)
-	// Commented until we enable a config flag to enable read-after-write consistency
-}
-
-// isReadAfterWrite determines if a read query sent from a session was within the readAfterWriteThreshold of the
-// last write query sent from that same session
-func isReadAfterWrite(sessionLastWrite time.Time) bool {
-	return !sessionLastWrite.IsZero() &&
-		time.Since(sessionLastWrite) < readAfterWriteThreshold
-}
-
-// roundRobinIndex returns the index of the next replica pool to query
-// p.replicas is guaranteed to be non-empty by the caller
-func (p *PoolSelector) roundRobinIndex() int {
-	if len(p.replicas) == 1 {
-		return 0
-	}
-	idx := p.roundRobin.Next(len(p.replicas))
-	// This should never happen since we check the length of the list before calling Next,
-	// but it's good to have the check here to ensure that we don't panic
-	if idx == pool.InvalidIndex {
-		pgproxy.Logger().Warn("round robin counter returned -1, returning first replica pool")
-		return 0
-	}
-	return idx
-}
-
-// selectReplica returns the index in p.replicas of the replica to reroute a
-// query to, or -1 to keep it on the primary.
-func (p *PoolSelector) selectReplica(sessionLastWrite time.Time) int {
-	if p.shouldReroute(sessionLastWrite) {
-		return p.roundRobinIndex()
-	}
-	return -1
-}
-
-// pool returns the replica at index replica, or the primary when it is negative.
-func (p *PoolSelector) pool(replica int) pool.Pool {
-	if replica < 0 {
-		return p.primary
-	}
-	return p.replicas[replica]
 }
 
 // StartStats starts exporting sessions-waiting and primary pool stats every two seconds.
@@ -498,4 +483,20 @@ type noopLoadShedder struct{}
 
 func (noopLoadShedder) Run(_ context.Context, fn func() error, _ session.Priority) (error, error) {
 	return fn(), nil
+}
+
+// MetricSyncStandbyFallback counts read checkouts that used or could not use a sync standby.
+const MetricSyncStandbyFallback = "pg_proxy.sessions.sync_standby_fallback"
+
+func (r *Runtime) recordStandbyFallback(outcome, reason string, err error) {
+	_ = pgproxy.Metrics().Count(MetricSyncStandbyFallback, 1, []string{
+		"database:" + r.primaryDatabaseName,
+		"database_cluster:" + r.clusterName,
+		"outcome:" + outcome,
+		"reason:" + reason,
+	}, 1)
+	if outcome == "not_used" && r.standbyLogLimiter.Allow() {
+		pgproxy.Logger().Warn("read could not fall back to synchronous standby",
+			"cluster", r.clusterName, "reason", reason, "error", err)
+	}
 }
