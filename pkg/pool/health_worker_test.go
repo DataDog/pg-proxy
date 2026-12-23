@@ -3292,7 +3292,7 @@ func TestDisableRestoresRawPatroniFromFilteredFallback(t *testing.T) {
 			require.True(t, health.IsHealthy(b))
 			w.RefreshSQL()
 			require.False(t, health.sqlRoutingActive)
-			require.Empty(t, healthyIPs(health.Snapshot().Health))
+			require.Empty(t, healthyIPs(health.Snapshot().healthStatuses()))
 			require.True(t, health.patroniHealthState.IsHealthy(a))
 			receivePoolHealth(t, patroniUpdates)
 
@@ -3388,7 +3388,7 @@ func TestPublishedRoutingPreservesRetentionExclusionsAndPatroniRecovery(t *testi
 	sql(SQLHealthCheckResult{IP: a, InRecovery: true}, SQLHealthCheckResult{IP: b, InRecovery: true}, SQLHealthCheckResult{IP: c, Err: context.DeadlineExceeded})
 	require.False(t, health.sqlRoutingActive)
 	patroni(a)
-	require.Empty(t, healthyIPs(health.Snapshot().Health))
+	require.Empty(t, healthyIPs(health.Snapshot().healthStatuses()))
 
 	// A newer eligible Patroni C publishes immediately without another SQL completion.
 	patroni(c)
@@ -3396,7 +3396,7 @@ func TestPublishedRoutingPreservesRetentionExclusionsAndPatroniRecovery(t *testi
 	require.False(t, health.IsHealthy(a))
 	require.False(t, health.IsHealthy(b))
 	patroni("")
-	assert.Empty(t, healthyIPs(health.Snapshot().Health), "Patroni recovery must also publish loss of its leader")
+	assert.Empty(t, healthyIPs(health.Snapshot().healthStatuses()), "Patroni recovery must also publish loss of its leader")
 }
 
 func TestSQLComparisonPrunesEvictedResultsAndRejectsLateCompletion(t *testing.T) {

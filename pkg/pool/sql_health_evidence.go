@@ -138,3 +138,47 @@ func (w *HealthWorker) recordSQLCompletePoll(target *sqlHealthTarget, generation
 	}
 	return snapshot != nil
 }
+
+// sqlMetadataResults keeps one complete successful observation per IP. Errors cannot
+// erase another credential's metadata, and conflicting roles supply no SQL result.
+func sqlMetadataResults(results []SQLHealthCheckResult, bans sqlRoutingBanlist) map[string]SQLHealthCheckResult {
+	roles, _ := aggregateSQLComparisonRoles(results)
+	var metadata map[string]SQLHealthCheckResult
+	for _, result := range filterSupersededSQLRoles(results) {
+		if _, known := roles[result.IP]; !known || result.Err != nil || !result.Metadata.Valid || bans.isBanned(result.IP) {
+			continue
+		}
+		previous, exists := metadata[result.IP]
+		if exists && (result.StartedAt.Before(previous.StartedAt) ||
+			result.StartedAt.Equal(previous.StartedAt) && !result.CompletedAt.After(previous.CompletedAt)) {
+			continue
+		}
+		if metadata == nil {
+			metadata = make(map[string]SQLHealthCheckResult)
+		}
+		metadata[result.IP] = result
+	}
+	return metadata
+}
+
+// refreshSQLMetadataLocked materializes metadata after evidence or lifecycle changes.
+// The caller holds sqlComparisonMu and routingMu, in that order.
+func (s *PoolHealth) refreshSQLMetadataLocked() {
+	if s.state != nil {
+		s.refreshSQLMetadataForIPsLocked(s.state.Snapshot().Resolved)
+	}
+}
+
+func (s *PoolHealth) refreshSQLMetadataForIPsLocked(resolved []string) {
+	var bans sqlRoutingBanlist
+	if s.hybridPolicy != nil {
+		bans = s.hybridPolicy.routingBanStateSnapshot()
+	}
+	var results []SQLHealthCheckResult
+	for _, credential := range s.sqlRoutingLatest {
+		if credential.routingGeneration == s.routingGeneration {
+			results = append(results, credential.routingOutcome(resolved, bans).Results...)
+		}
+	}
+	s.state.setSQLResults(sqlMetadataResults(results, bans))
+}

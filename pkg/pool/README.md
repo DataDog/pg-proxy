@@ -56,9 +56,13 @@ The policy chooses a result, and the worker publishes it for client routing.
 SQL checks are normally scheduled **every second** using `SQLHealthCheckInterval`.
 The application sets this through `HealthWorkerConfig.SQLInterval`; zero disables
 the periodic SQL loop. Each tick starts a new check for each ready credential.
-Each credential checks all retained IPs in parallel using
-`SELECT pg_is_in_recovery()`. Different credentials can check the same IP at the
-same time through separate pools. Subscribers with the same target share checks.
+Each credential checks all retained IPs in parallel. A read-only transaction reads
+`pg_is_in_recovery()`, `current_setting('synchronous_standby_names')`,
+`inet_server_addr()`, `current_setting('primary_slot_name')`, and
+`current_setting('synchronous_commit')` in one SELECT. It also reads the primary's
+`pg_current_wal_flush_lsn()` or a standby's `pg_last_wal_replay_lsn()`, using the same
+sampled recovery state to choose the source. Different credentials can
+check the same IP at the same time through separate pools. Subscribers with the same target share checks.
 
 One slow credential does not hold up the others. If its routing check is still
 running at the next tick, the worker skips starting another routing check for
@@ -86,6 +90,32 @@ These results feed SQL/Patroni comparison metrics and, when SQL routing is enabl
 routing decisions. Availability subscribers can hear about a successful primary
 earlier, as soon as that probe finishes. Routing still requires complete coverage
 of the eligible IPs and the decision rules below.
+
+`PoolHealth.Snapshot().Health[ip]` combines `Healthy` routing availability with a
+successful `SQLResult`, including for standbys. Each SQL result preserves one
+transaction's values and probe timestamps. The newest-started successful observation
+wins across credentials; errors do not erase another credential's successful result. Conflicting
+roles, banned IPs, retired credentials, and results outside the current routing
+period or retained address set are omitted. A credential's next poll replaces its
+previous result, so an older success from that credential is not kept after an error.
+`SQLResult.Metadata.Valid` distinguishes collected settings from role-only custom
+probers or missing metadata; empty settings remain valid values. Metadata is
+aggregated when evidence changes, so reading a snapshot only copies the cached map.
+These observations do not enable standby routing.
+
+### WAL positions
+
+`SQLResult.Metadata.WALPosition` stores the WAL position as an unsigned byte offset
+from `0/0`; `WALPositionValid` is false when PostgreSQL returns NULL.
+`standby.HasReplayedPrimaryWAL(primary)` checks whether a standby's replay position
+has reached a supplied primary observation's flush position. It rejects failed probes,
+missing metadata, unknown positions, and observations with the wrong roles. Equality
+passes. Callers supply the cached primary observation; the helper does not retain one.
+Actual standby-read routing remains deferred.
+
+Standby reassignment is a separate follow-up: reaching a cached position only
+establishes replay through that sample, not through later acknowledged writes.
+A routing implementation must also validate the WAL history.
 
 ### Combining results
 

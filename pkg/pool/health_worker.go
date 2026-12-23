@@ -370,6 +370,9 @@ func (s *PoolHealth) disableSQLComparisonTarget(target *sqlHealthTarget) {
 	s.resetSQLPotentialTargetLocked(target)
 	delete(s.sqlComparisonLatest, target)
 	delete(s.sqlRoutingLatest, target)
+	s.routingMu.Lock()
+	s.refreshSQLMetadataLocked()
+	s.routingMu.Unlock()
 }
 
 func (s *PoolHealth) retireSQLComparisonTarget(target *sqlHealthTarget) {
@@ -379,6 +382,9 @@ func (s *PoolHealth) retireSQLComparisonTarget(target *sqlHealthTarget) {
 	s.resetSQLPotentialTargetLocked(target)
 	delete(s.sqlComparisonLatest, target)
 	delete(s.sqlRoutingLatest, target)
+	s.routingMu.Lock()
+	s.refreshSQLMetadataLocked()
+	s.routingMu.Unlock()
 }
 
 func (s *PoolHealth) currentSQLComparisonGeneration(target *sqlHealthTarget) uint64 {
@@ -421,6 +427,7 @@ func (s *PoolHealth) reserveSQLComparisonPoll(
 			s.resetSQLPotentialTargetLocked(target)
 			delete(s.sqlComparisonLatest, target)
 			delete(s.sqlRoutingLatest, target)
+			s.refreshSQLMetadataLocked()
 		}
 	}
 	var decision hybridRoutingDecision
@@ -457,6 +464,9 @@ func (s *PoolHealth) refreshSQLResolved(trackPotential bool, resolved []string, 
 	if trackPotential && !s.isReadReplica {
 		s.potentialTiming.updateRetained(retained, time.Now())
 	}
+	s.routingMu.Lock()
+	s.refreshSQLMetadataLocked()
+	s.routingMu.Unlock()
 	return retained
 }
 
@@ -735,7 +745,7 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 			poolHealth.hybridPolicy = newHybridHealthPolicy(enabled)
 			poolHealth.routingEnabledFn = sql.RoutingEnabled
 			poolHealth.routingRequested = enabled
-			poolHealth.hybridPolicy.observePatroni(poolHealth.patroniHealthState.Snapshot().Health, time.Now())
+			poolHealth.hybridPolicy.observePatroni(poolHealth.patroniHealthState.Snapshot().healthStatuses(), time.Now())
 		} else if poolHealth.routingTargetsAbsent {
 			poolHealth.routingTargetsAbsent = false
 			poolHealth.sqlChecksDisabled = false
@@ -886,16 +896,17 @@ func (s *PoolHealth) publishRoutingBanExclusionsLocked(policy *hybridHealthPolic
 		return
 	}
 	current := s.state.Snapshot()
+	routingHealth := current.healthStatuses()
 	changed := false
 	for ip := range decision.routingBannedIPs {
-		if current.Health[ip] {
-			current.Health[ip] = false
+		if routingHealth[ip] {
+			routingHealth[ip] = false
 			changed = true
 		}
 	}
 	if changed {
-		publishedAt := s.publishRoutingSnapshot(current.Health, current.Resolved)
-		decision.routingComparison = policy.observePublishedRouting(current.Health, publishedAt, decision.routingResult)
+		publishedAt := s.publishRoutingSnapshot(routingHealth, current.Resolved)
+		decision.routingComparison = policy.observePublishedRouting(routingHealth, publishedAt, decision.routingResult)
 	}
 }
 
@@ -955,11 +966,12 @@ func (s *PoolHealth) reconcileSQLRoutingModeLocked() hybridRoutingDecision {
 	}
 	changes := policy.setRoutingEnabled(enabled)
 	s.routingGeneration++
+	s.state.setSQLResults(nil)
 	s.sqlRoutingActive = false
 	s.awaitingSQLDecision = enabled
 	if !enabled {
 		snapshot := s.patroniHealthState.Snapshot()
-		s.publishRoutingSnapshot(snapshot.Health, snapshot.Resolved)
+		s.publishRoutingSnapshot(snapshot.healthStatuses(), snapshot.Resolved)
 	}
 	return hybridRoutingDecision{routingEnabled: enabled, routingBanChanges: changes, routingGeneration: s.routingGeneration}
 }
@@ -989,9 +1001,9 @@ func (w *HealthWorker) applyPatroniHealth(s *PoolHealth, health map[string]bool,
 	s.patroniHealthState.Update(health, systemIDs, resolved, w.absenceThreshold, func(ip string) { evicted = append(evicted, ip) })
 	patroniHealth := s.patroniHealthState.Snapshot()
 	policy := s.hybridPolicy
-	routingHealth := patroniHealth.Health
+	routingHealth := patroniHealth.healthStatuses()
 	if policy != nil {
-		decision = policy.observePatroni(patroniHealth.Health, observedAt)
+		decision = policy.observePatroni(patroniHealth.healthStatuses(), observedAt)
 		if !s.awaitingSQLDecision {
 			routingHealth = decision.health
 		}
@@ -1318,6 +1330,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 		}
 		poolHealth.routingMu.Lock()
 		defer poolHealth.routingMu.Unlock()
+		defer poolHealth.refreshSQLMetadataLocked()
 		defer func() { decision.routingGeneration = poolHealth.routingGeneration }()
 		policy := poolHealth.hybridPolicy
 		if policy == nil || outcome.routingGeneration != poolHealth.routingGeneration {
@@ -1329,8 +1342,8 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			if poolHealth.sqlRoutingActive || decision.routingEnabled && len(decision.routingBanChanges) != 0 {
 				poolHealth.sqlRoutingActive = false
 				patroniHealth := poolHealth.patroniHealthState.Snapshot()
-				publishedAt := poolHealth.publishRoutingSnapshot(patroniHealth.Health, patroniHealth.Resolved)
-				decision.routingComparison = policy.observePublishedPatroniRouting(patroniHealth.Health, publishedAt)
+				publishedAt := poolHealth.publishRoutingSnapshot(patroniHealth.healthStatuses(), patroniHealth.Resolved)
+				decision.routingComparison = policy.observePublishedPatroniRouting(patroniHealth.healthStatuses(), publishedAt)
 			}
 			return false
 		}
@@ -1400,6 +1413,7 @@ func (w *HealthWorker) completeSQLHealthCheckMode(
 			if !poolHealth.sqlRoutingActive {
 				resolved = poolHealth.patroniHealthState.Snapshot().Resolved
 			}
+			poolHealth.refreshSQLMetadataForIPsLocked(resolved)
 			publishedAt := poolHealth.publishRoutingSnapshot(decision.health, resolved)
 			decision.routingComparison = policy.observePublishedRouting(decision.health, publishedAt, decision.routingResult)
 		}
@@ -1432,7 +1446,7 @@ func (w *HealthWorker) reportSQLPatroniComparison(
 		SQLConflictingIPs: slices.Clone(snapshot.conflictingIPs),
 		SQLRetainedIPs:    slices.Clone(snapshot.retainedIPs),
 		SQLResults:        slices.Clone(snapshot.results),
-		PatroniHealth:     poolHealth.patroniHealthState.Snapshot().Health,
+		PatroniHealth:     poolHealth.patroniHealthState.Snapshot().healthStatuses(),
 	}
 	w.hooks.SQLPatroniCompared(comparison, poolHealth.patroniTags)
 }
@@ -1541,7 +1555,7 @@ func (w *HealthWorker) checkSQLHealth(
 		if target.sqlClosed || target.checker == nil || target.connStringForIP == nil {
 			return SQLHealthObservation{}, false
 		}
-		patroniHealth := poolHealth.patroniHealthState.Snapshot().Health
+		patroniHealth := poolHealth.patroniHealthState.Snapshot().healthStatuses()
 		outcome = target.checker.Check(
 			ctx,
 			toProbe,
@@ -1614,6 +1628,7 @@ func (s *PoolHealth) removeSQLTarget(target *sqlHealthTarget, subscription Healt
 		delete(s.sqlRoutingLatest, target)
 		s.routingMu.Lock()
 		decision = s.reconcileSQLTargetsLocked()
+		s.refreshSQLMetadataLocked()
 		s.routingMu.Unlock()
 		s.sqlComparisonMu.Unlock()
 	}

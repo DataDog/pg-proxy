@@ -69,7 +69,7 @@ func (w *HealthWorker) checkSQLHealthWithRecovery(target *sqlHealthTarget, gener
 			return SQLHealthCheckOutcome{}, time.Time{}, false
 		}
 		target.checker.RetainIPs(ips)
-		outcome := target.checker.Check(context.Background(), candidates, target.connStringForIP, target.poolHealth.patroniHealthState.Snapshot().Health, target.tags, onResult)
+		outcome := target.checker.Check(context.Background(), candidates, target.connStringForIP, target.poolHealth.patroniHealthState.Snapshot().healthStatuses(), target.tags, onResult)
 		outcome.routingGeneration = routingGeneration
 		return outcome, time.Now(), true
 	}
