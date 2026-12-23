@@ -695,17 +695,24 @@ func TestPoolHealthSnapshotExposesIndependentSQLMetadata(t *testing.T) {
 	worker.completeSQLHealthCheck(target, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{result}})
 	worker.completeSQLHealthCheck(&sqlHealthTarget{poolHealth: health}, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{{IP: standby, Err: context.DeadlineExceeded}}})
 	snapshot := health.Snapshot()
-	require.Equal(t, map[string]SQLHealthCheckResult{standby: result}, snapshot.SQLResults)
-	require.Equal(t, map[string]bool{primary: true, standby: false}, snapshot.Health)
-	delete(snapshot.SQLResults, standby)
-	require.Contains(t, health.Snapshot().SQLResults, standby, "callers cannot mutate cached results")
+	require.Equal(t, map[string]InstanceHealth{
+		primary: {Healthy: true}, standby: {SQLResult: result},
+	}, snapshot.Health)
+	snapshot.Health[standby] = InstanceHealth{}
+	require.Equal(t, result, health.Snapshot().Health[standby].SQLResult, "callers cannot mutate cached results")
 
-	delete(health.sqlRoutingLatest, target)
-	require.Empty(t, health.Snapshot().SQLResults, "retiring the only successful credential removes its metadata")
-	health.sqlRoutingLatest[target] = SQLHealthResultsSnapshot{Results: []SQLHealthCheckResult{result}}
+	health.retireSQLComparisonTarget(target)
+	require.Zero(t, health.Snapshot().Health[standby].SQLResult, "retiring the only successful credential removes its metadata")
+	target = &sqlHealthTarget{poolHealth: health}
+	worker.completeSQLHealthCheck(target, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{result}})
 	health.state.ReplaceRoutingSnapshot(map[string]bool{primary: true}, []string{primary})
-	require.Empty(t, health.Snapshot().SQLResults, "unretained addresses supply no metadata")
+	require.NotContains(t, health.Snapshot().Health, standby, "unretained addresses supply no metadata")
 	health.state.Track([]string{standby})
-	health.routingGeneration++
-	require.Empty(t, health.Snapshot().SQLResults, "a routing-mode transition invalidates old metadata")
+	worker.completeSQLHealthCheck(target, 0, now, []string{primary, standby}, resolved, SQLHealthCheckOutcome{Results: []SQLHealthCheckResult{result}})
+	require.True(t, health.Snapshot().Health[standby].SQLResult.Metadata.Valid)
+	health.routingMu.Lock()
+	health.routingRequested = true
+	health.reconcileSQLRoutingModeLocked()
+	health.routingMu.Unlock()
+	require.Zero(t, health.Snapshot().Health[standby].SQLResult, "a routing-mode transition invalidates old metadata")
 }

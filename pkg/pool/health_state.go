@@ -18,7 +18,7 @@ type HealthState struct {
 	// resolved is the persistent tracked set. Newly discovered addresses are
 	// added immediately and retained through transient discovery failures.
 	resolved map[string]struct{}
-	health   map[string]bool
+	health   map[string]InstanceHealth
 	// lastKnownHealthy is updated only when at least one address is healthy.
 	// Retaining the previous set when all addresses become unhealthy prevents
 	// the last viable leader from being evicted during a simultaneous DNS and
@@ -37,7 +37,7 @@ type HealthState struct {
 func NewHealthState() *HealthState {
 	return &HealthState{
 		resolved:         make(map[string]struct{}),
-		health:           make(map[string]bool),
+		health:           make(map[string]InstanceHealth),
 		lastKnownHealthy: make(map[string]struct{}),
 		lookupAbsences:   make(map[string]int),
 	}
@@ -80,7 +80,7 @@ func (s *HealthState) recordHealthLocked(health map[string]bool) {
 	if len(healthyNow) > 0 {
 		s.lastKnownHealthy = healthyNow
 	}
-	s.health = maps.Clone(health)
+	s.setHealthLocked(health)
 }
 
 func healthyAddresses(health map[string]bool) map[string]struct{} {
@@ -155,7 +155,7 @@ func (s *HealthState) RecordHealthAt(round time.Time, health map[string]bool) {
 
 	if !round.Before(s.healthSnapshotTimestamp) {
 		s.healthSnapshotTimestamp = round
-		s.health = maps.Clone(health)
+		s.setHealthLocked(health)
 	}
 
 	healthyNow := healthyAddresses(health)
@@ -200,17 +200,21 @@ func foreignAddresses(systemIDs map[string]string, resolved map[string]struct{})
 func (s *HealthState) IsHealthy(ip string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.health[ip]
+	return s.health[ip].Healthy
+}
+
+// InstanceHealth combines routing availability with the latest successful SQL observation.
+// SQLResult.Metadata.Valid is false when no complete SQL metadata is available.
+type InstanceHealth struct {
+	Healthy   bool
+	SQLResult SQLHealthCheckResult
 }
 
 // HealthStateSnapshot contains health and retained addresses from the same state.
 // Its maps and slices are independent copies that callers may modify.
 type HealthStateSnapshot struct {
-	Health   map[string]bool
+	Health   map[string]InstanceHealth
 	Resolved []string
-	// SQLResults contains successful metadata observations for retained routing addresses.
-	// PoolHealth.Snapshot populates it; absence means no complete, unambiguous SQL result.
-	SQLResults map[string]SQLHealthCheckResult
 }
 
 // Snapshot copies health and retained addresses under one lock.
@@ -227,7 +231,7 @@ func (s *HealthState) Snapshot() HealthStateSnapshot {
 func (s *HealthState) SetHealth(health map[string]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.health = maps.Clone(health)
+	s.setHealthLocked(health)
 }
 
 // ReplaceRoutingSnapshot replaces the client-visible address and health snapshots with one
@@ -247,4 +251,46 @@ func (s *HealthState) ReplaceRoutingSnapshot(
 	s.resolved = nextResolved
 	s.lookupAbsences = make(map[string]int, len(nextResolved))
 	s.recordHealthLocked(health)
+}
+
+func (s *HealthState) setHealthLocked(health map[string]bool) {
+	next := make(map[string]InstanceHealth, len(health))
+	for ip, healthy := range health {
+		status := InstanceHealth{Healthy: healthy}
+		if _, retained := s.resolved[ip]; retained {
+			status.SQLResult = s.health[ip].SQLResult
+		}
+		next[ip] = status
+	}
+	for ip, previous := range s.health {
+		if _, retained := s.resolved[ip]; !retained || !previous.SQLResult.Metadata.Valid {
+			continue
+		}
+		if _, present := next[ip]; !present {
+			next[ip] = InstanceHealth{SQLResult: previous.SQLResult}
+		}
+	}
+	s.health = next
+}
+
+func (s *HealthState) setSQLResults(results map[string]SQLHealthCheckResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ip, health := range s.health {
+		health.SQLResult = results[ip]
+		s.health[ip] = health
+	}
+	for ip, result := range results {
+		health := s.health[ip]
+		health.SQLResult = result
+		s.health[ip] = health
+	}
+}
+
+func (s HealthStateSnapshot) healthStatuses() map[string]bool {
+	health := make(map[string]bool, len(s.Health))
+	for ip, status := range s.Health {
+		health[ip] = status.Healthy
+	}
+	return health
 }

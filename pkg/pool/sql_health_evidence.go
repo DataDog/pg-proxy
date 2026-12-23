@@ -160,3 +160,25 @@ func sqlMetadataResults(results []SQLHealthCheckResult, bans sqlRoutingBanlist) 
 	}
 	return metadata
 }
+
+// refreshSQLMetadataLocked materializes metadata after evidence or lifecycle changes.
+// The caller holds sqlComparisonMu and routingMu, in that order.
+func (s *PoolHealth) refreshSQLMetadataLocked() {
+	if s.state != nil {
+		s.refreshSQLMetadataForIPsLocked(s.state.Snapshot().Resolved)
+	}
+}
+
+func (s *PoolHealth) refreshSQLMetadataForIPsLocked(resolved []string) {
+	var bans sqlRoutingBanlist
+	if s.hybridPolicy != nil {
+		bans = s.hybridPolicy.routingBanStateSnapshot()
+	}
+	var results []SQLHealthCheckResult
+	for _, credential := range s.sqlRoutingLatest {
+		if credential.routingGeneration == s.routingGeneration {
+			results = append(results, credential.routingOutcome(resolved, bans).Results...)
+		}
+	}
+	s.state.setSQLResults(sqlMetadataResults(results, bans))
+}

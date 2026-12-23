@@ -89,15 +89,17 @@ routing decisions. Availability subscribers can hear about a successful primary
 earlier, as soon as that probe finishes. Routing still requires complete coverage
 of the eligible IPs and the decision rules below.
 
-`PoolHealth.Snapshot().SQLResults` exposes the successful observations by IP,
-including standbys, alongside routing health. Each entry preserves one transaction's
-values and probe timestamps. The newest-started successful observation wins across
-credentials; errors do not erase another credential's successful result. Conflicting
+`PoolHealth.Snapshot().Health[ip]` combines `Healthy` routing availability with a
+successful `SQLResult`, including for standbys. Each SQL result preserves one
+transaction's values and probe timestamps. The newest-started successful observation
+wins across credentials; errors do not erase another credential's successful result. Conflicting
 roles, banned IPs, retired credentials, and results outside the current routing
 period or retained address set are omitted. A credential's next poll replaces its
 previous result, so an older success from that credential is not kept after an error.
-`Metadata.Valid` distinguishes collected settings from role-only custom probers;
-empty settings remain valid values. These observations do not enable standby routing.
+`SQLResult.Metadata.Valid` distinguishes collected settings from role-only custom
+probers or missing metadata; empty settings remain valid values. Metadata is
+aggregated when evidence changes, so reading a snapshot only copies the cached map.
+These observations do not enable standby routing.
 
 ### Combining results
 
