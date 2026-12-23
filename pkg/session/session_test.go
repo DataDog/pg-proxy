@@ -70,12 +70,19 @@ func (o flushRecordingObserver) OnClientFlushSucceeded() {
 type funcObserver struct {
 	NoopObserver
 	onFrontend func(pgproto3.FrontendMessage)
+	onBackend  func(pgproto3.BackendMessage)
 	onClosed   func()
 }
 
 func (o funcObserver) OnFrontendMessage(msg pgproto3.FrontendMessage) {
 	if o.onFrontend != nil {
 		o.onFrontend(msg)
+	}
+}
+
+func (o funcObserver) OnBackendMessage(msg pgproto3.BackendMessage) {
+	if o.onBackend != nil {
+		o.onBackend(msg)
 	}
 }
 

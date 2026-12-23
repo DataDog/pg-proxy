@@ -244,7 +244,7 @@ func TestObserverCanCallAllSessionGettersWithoutDeadlock(t *testing.T) {
 				s.notifyCheckout(CheckoutMeta{ClusterName: "c1"})
 				s.notifyFrontendMessage(&pgproto3.Query{String: "select 1"})
 				s.notifyBackendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'})
-				s.handleStateRemapping()
+				s.ApplyStateRemapping()
 				s.releaseCurrentLink(false)
 				s.notifyClientFlushSucceeded()
 			},
