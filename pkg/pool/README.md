@@ -142,9 +142,10 @@ a standby while **no leader is healthy**, only when:
   accepts replacement of `-` and `.` by `_` in the slot name.
 
 `DirectOnlyPool` and `FallbackPool` forward this optional capability to
-`backend.Runtime`. Before a new checkout, the session invokes the existing SQL
-classifier only when this fallback is offered. It checks simple queries, Parse
-messages, and stored SQL for prepared statement Bind/Describe messages. Unclassified
+`backend.Runtime`. Before a new checkout, the shared actions classification path
+invokes the SQL classifier only while no leader is healthy and standby support
+is configured. It checks simple queries, Parse messages, and stored SQL for
+prepared statement Bind/Describe messages. Unclassified
 or rejected SQL uses the normal primary checkout. The experiment does not require
 enabling the separate dynamic replica-routing option.
 
@@ -160,6 +161,13 @@ link implementation. Checkout metadata identifies the selected standby pool.
 This is a lag check against a cached sample, with the WAL history and membership
 limitations described above. It does not prove consistency through a standby
 reassignment or account for writes acknowledged after the saved primary sample.
+
+Read checkout outcomes emit `pg_proxy.sessions.sync_standby_fallback`, tagged
+`outcome:used|not_used` and a bounded reason such as `standby_wal_behind` or
+`standby_metadata_missing`. Failed fallback selection, acquisition, and link setup
+also log the reason, at most once per second per backend. Parser-confirmed reads
+are counted even when no standby qualifies. See the [metric reference](../../docs/site/src/content/docs/reference/observability/metrics.md#synchronous-standby-read-fallback).
+
 The embedding application remains responsible for the synchronous strict-mode
 configuration. This experiment does not query the cluster manager to verify it.
 

@@ -27,58 +27,107 @@ type PoolSelector struct {
 }
 
 // selectSyncStandby chooses an eligible standby only while no leader is healthy.
-func (p *PoolSelector) selectSyncStandby() (pool.Pool, uint64) {
+func (p *PoolSelector) selectSyncStandby() (pool.Pool, uint64, string) {
 	source := pool.StandbySourceFor(p.primary)
 	if source == nil {
-		return nil, 0
+		return nil, 0, "disabled"
 	}
 	snapshot, primary := source.StandbyHealth()
-	return source.StandbyPool(syncStandbyAddress(snapshot, primary))
+	address, reason := syncStandbyAddress(snapshot, primary)
+	standby, generation := source.StandbyPool(address)
+	if standby == nil && reason == "" {
+		reason = "pool_unavailable"
+	}
+	return standby, generation, reason
 }
 
-func (p *PoolSelector) acquireSyncStandby(ctx context.Context) (*pgxpool.Conn, pool.Pool, error) {
-	standby, generation := p.selectSyncStandby()
+func (p *PoolSelector) acquireSyncStandby(ctx context.Context) (*pgxpool.Conn, pool.Pool, string, error) {
+	standby, generation, reason := p.selectSyncStandby()
 	if standby == nil {
-		return nil, nil, nil
+		return nil, nil, reason, nil
 	}
 	conn, err := standby.Acquire(ctx)
-	if _, current := p.selectSyncStandby(); current != generation {
+	if _, current, currentReason := p.selectSyncStandby(); current != generation {
 		if conn != nil {
 			conn.Release()
 		}
-		return nil, nil, nil
+		if currentReason == "" {
+			currentReason = "pool_replaced"
+		}
+		return nil, nil, currentReason, nil
 	}
-	return conn, standby, err
-}
-
-func syncStandbyAddress(snapshot pool.HealthStateSnapshot, primary pool.SQLHealthCheckResult) string {
-	for _, health := range snapshot.Health {
-		if health.Healthy {
-			return ""
+	if err != nil {
+		reason = "acquire_failed"
+		if ctx.Err() != nil {
+			reason = "acquire_canceled"
 		}
 	}
-	if !primary.Metadata.Valid || !primary.HealthyPrimary() || primary.Metadata.SynchronousCommit != "remote_apply" ||
-		!slices.Contains(snapshot.Resolved, primary.IP) {
-		return ""
+	return conn, standby, reason, err
+}
+
+func syncStandbyAddress(snapshot pool.HealthStateSnapshot, primary pool.SQLHealthCheckResult) (string, string) {
+	for _, health := range snapshot.Health {
+		if health.Healthy {
+			return "", "leader_healthy"
+		}
+	}
+	if !primary.Metadata.Valid || !primary.HealthyPrimary() || primary.Metadata.ServerAddr == "" {
+		return "", "primary_metadata_missing"
+	}
+	if !slices.Contains(snapshot.Resolved, primary.IP) {
+		return "", "primary_not_retained"
+	}
+	if primary.Metadata.SynchronousCommit != "remote_apply" {
+		return "", "primary_not_remote_apply"
+	}
+	if !primary.Metadata.WALPositionValid {
+		return "", "primary_wal_missing"
 	}
 	name := singleSyncStandbyName(primary.Metadata.SynchronousStandbyNames)
 	if name == "" {
-		return ""
+		return "", "sync_standby_names_unsupported"
 	}
-	address := ""
+	address, reason := "", "no_matching_standby"
+	matching := 0
+	missingMetadata := false
 	for ip, health := range snapshot.Health {
-		result := health.SQLResult
-		if ip == primary.IP || result.IP != ip || !slices.Contains(snapshot.Resolved, ip) ||
-			result.Metadata.ServerAddr == "" || !result.HasReplayedPrimaryWAL(primary) ||
-			result.Metadata.SynchronousCommit != "remote_apply" || !matchesSyncStandbySlot(name, result.Metadata.PrimarySlotName) {
+		if ip == primary.IP || !slices.Contains(snapshot.Resolved, ip) {
 			continue
 		}
-		if address != "" {
-			return ""
+		result := health.SQLResult
+		if result.IP != ip || result.Err != nil || !result.Metadata.Valid || result.Metadata.ServerAddr == "" {
+			missingMetadata = true
+			continue
 		}
-		address = ip
+		if !matchesSyncStandbySlot(name, result.Metadata.PrimarySlotName) {
+			continue
+		}
+		matching++
+		switch {
+		case !result.InRecovery:
+			reason = "standby_not_in_recovery"
+		case result.Metadata.SynchronousCommit != "remote_apply":
+			reason = "standby_not_remote_apply"
+		case !result.Metadata.WALPositionValid:
+			reason = "standby_wal_missing"
+		case !result.HasReplayedPrimaryWAL(primary):
+			reason = "standby_wal_behind"
+		default:
+			if address != "" {
+				return "", "ambiguous_standby"
+			}
+			address = ip
+		}
 	}
-	return address
+	if address != "" {
+		return address, ""
+	}
+	if matching > 1 {
+		reason = "no_eligible_standby"
+	} else if matching == 0 && missingMetadata {
+		reason = "standby_metadata_missing"
+	}
+	return "", reason
 }
 
 var singleSyncStandbyPattern = regexp.MustCompile(`(?i)^\s*(?:(?:FIRST\s+)?1\s*\(\s*("(?:[^"]|"")+"|[a-z_][a-z0-9_.-]*)\s*\)|("(?:[^"]|"")+"|[a-z_][a-z0-9_.-]*))\s*$`)

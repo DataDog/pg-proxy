@@ -93,6 +93,7 @@ type Runtime struct {
 	startStatsOnce      sync.Once
 	closeOnce           sync.Once
 	fallbackRateLimiter *rate.Limiter
+	standbyLogLimiter   *rate.Limiter
 	loadShedder         session.LoadShedder
 	roleSessionFactory  RoleSessionFactory
 	linkFactory         LinkFactory
@@ -152,6 +153,7 @@ func New(cfg Config) *Runtime {
 		primaryDatabaseName: cfg.PrimaryDatabaseName,
 		stopExportStats:     make(chan struct{}),
 		fallbackRateLimiter: rate.NewLimiter(rate.Limit(replicaFallbackRateLimit), replicaFallbackRateBurst),
+		standbyLogLimiter:   rate.NewLimiter(rate.Every(time.Second), 1),
 		loadShedder:         loadShedder,
 		roleSessionFactory:  cfg.RoleSessionFactory,
 		linkFactory:         linkFactory,
@@ -205,10 +207,19 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 	return false
 }
 
-// ReadFallbackRequired reports whether the primary offers a standby during an outage.
+// ReadFallbackRequired enables read classification while no leader is healthy.
 func (r *Runtime) ReadFallbackRequired() bool {
-	standby, _ := r.selector.selectSyncStandby()
-	return standby != nil
+	source := pool.StandbySourceFor(r.selector.primary)
+	if source == nil {
+		return false
+	}
+	snapshot, _ := source.StandbyHealth()
+	for _, health := range snapshot.Health {
+		if health.Healthy {
+			return false
+		}
+	}
+	return true
 }
 
 // Checkout implements session.Backend by acquiring a pool connection,
@@ -259,7 +270,13 @@ func (r *Runtime) Checkout(ctx context.Context, request session.LinkRequest) (se
 	}
 	backendLink, err := r.linkFactory(conn, opts)
 	if err != nil {
+		if request.ForReadFallback && rerouted {
+			r.recordStandbyFallback("not_used", "link_setup_failed", err)
+		}
 		return session.AcquiredLink{}, err
+	}
+	if request.ForReadFallback && rerouted {
+		r.recordStandbyFallback("used", "eligible", nil)
 	}
 	meta := session.CheckoutMeta{
 		ClusterName:   r.clusterName,
@@ -325,9 +342,13 @@ func (r *Runtime) AcquireConnection(ctx context.Context, replicaReroutingEligibl
 func (r *Runtime) acquireForCheckout(ctx context.Context, request session.LinkRequest) (*pgxpool.Conn, pool.Pool, int, bool, error) {
 	if request.ForReadFallback && request.ForReadQuery {
 		r.sessionsWaiting.Add(1)
-		conn, standby, err := r.selector.acquireSyncStandby(ctx)
+		conn, standby, reason, err := r.selector.acquireSyncStandby(ctx)
 		r.decrementSessionsWaiting()
-		if standby != nil {
+		if standby != nil && err == nil {
+			return conn, standby, -1, true, nil
+		}
+		r.recordStandbyFallback("not_used", reason, err)
+		if err != nil {
 			return conn, standby, -1, true, err
 		}
 		// Recovery between classification and checkout must return to the leader.
@@ -462,4 +483,20 @@ type noopLoadShedder struct{}
 
 func (noopLoadShedder) Run(_ context.Context, fn func() error, _ session.Priority) (error, error) {
 	return fn(), nil
+}
+
+// MetricSyncStandbyFallback counts read checkouts that used or could not use a sync standby.
+const MetricSyncStandbyFallback = "pg_proxy.sessions.sync_standby_fallback"
+
+func (r *Runtime) recordStandbyFallback(outcome, reason string, err error) {
+	_ = pgproxy.Metrics().Count(MetricSyncStandbyFallback, 1, []string{
+		"database:" + r.primaryDatabaseName,
+		"database_cluster:" + r.clusterName,
+		"outcome:" + outcome,
+		"reason:" + reason,
+	}, 1)
+	if outcome == "not_used" && r.standbyLogLimiter.Allow() {
+		pgproxy.Logger().Warn("read could not fall back to synchronous standby",
+			"cluster", r.clusterName, "reason", reason, "error", err)
+	}
 }

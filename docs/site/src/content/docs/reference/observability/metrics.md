@@ -79,6 +79,7 @@ These names use the prefix `datadog.pg_proxy.` and are emitted through the proce
 | Name after prefix | Type | Meaning |
 | --- | --- | --- |
 | `sessions.waiting` | Gauge | Sessions currently waiting for backend checkout, exported every 2 seconds with the [connection-pool gauges](#connection-pool-gauges). |
+| `sessions.sync_standby_fallback` | Count | Parser-confirmed read checkouts using or unable to use the experimental synchronous standby, with `outcome` and `reason` tags; see below. |
 | `sessions.connect_wait_us` | Distribution | Time through a successful backend acquisition, in microseconds. Failed acquisitions are not included. |
 | `sessions.connections.destroyed.release_non_idle` | Count | Backend connections closed because release found a state unsafe for reuse (including `state:unhealthy` after an unexpected `NotificationResponse` from an indirect `LISTEN`); includes a `state` tag. |
 | `sessions.connections.guc_reset_failure` | Count | Failed resets before connection reuse. The reset runs `RESET ALL`; without role management it first runs `RESET SESSION AUTHORIZATION` and `RESET ROLE`. |
@@ -103,6 +104,39 @@ The three reset metrics depend on the database's [`reset_mode`](../../explanatio
 A high waiting count together with an acquired count near the pool maximum suggests pool pressure. Low PostgreSQL CPU alone does not rule it out: open transactions can retain connections between statements.
 
 Backend pool metrics use `database` for the configured backend name and `database_cluster` for the cluster key. Session metrics describe the client-facing logical database. Account for proxy instances and `direct_pool` when aggregating pool gauges.
+
+## Synchronous standby read fallback
+
+The opt-in library fallback emits `datadog.pg_proxy.sessions.sync_standby_fallback`
+through the process-wide client, tagged with `database`, `database_cluster`,
+`outcome:used` or `outcome:not_used`, and a bounded `reason`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `eligible` | The read acquired a standby connection and successfully constructed its session link (`outcome:used`). This does not assert that SQL execution succeeded. |
+| `leader_healthy` | The leader recovered before standby checkout finished. |
+| `primary_metadata_missing`, `primary_wal_missing` | No complete cached primary observation or flush position is available. |
+| `primary_not_retained`, `primary_not_remote_apply` | The cached primary is outside retained discovery or does not use `remote_apply`. |
+| `sync_standby_names_unsupported` | Synchronous membership is empty, ambiguous, or outside the experiment's supported single-name syntax. |
+| `standby_metadata_missing`, `no_matching_standby` | Candidate observations are incomplete, or no retained candidate matches the configured synchronous slot name. |
+| `standby_not_in_recovery`, `standby_not_remote_apply` | A matching candidate has the wrong recovery state or commit setting. |
+| `standby_wal_missing`, `standby_wal_behind` | Replay position is unknown or behind the cached primary flush position. |
+| `ambiguous_standby`, `no_eligible_standby` | Multiple candidates qualify, or multiple matching candidates fail eligibility checks. |
+| `pool_unavailable`, `pool_replaced` | The pool could not be created, was closed, or was replaced during acquisition. |
+| `acquire_failed`, `acquire_canceled`, `link_setup_failed` | Connection acquisition failed or was canceled, or session link construction failed. |
+| `disabled` | The standby source became unavailable before checkout. |
+
+The counter records one outcome for each parser-confirmed read requesting a new
+fallback checkout while the leader is unhealthy. Writes, unclassified SQL,
+already-held links, and ordinary healthy-leader checkouts are excluded. Reads
+are classified during an outage even when no standby qualifies, so rejected
+fallbacks remain observable. The normal primary path may still serve a read
+counted as `not_used`.
+
+For `not_used`, a warning includes the cluster, reason, and any acquisition or
+link-setup error. Warnings are limited to one per second per backend; every
+checkout still increments the counter. SQL and parameter values are not added
+to the fallback metric or warning.
 
 ## Traffic mirroring
 

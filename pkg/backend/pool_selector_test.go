@@ -307,7 +307,7 @@ func TestSyncStandbyDisabledForReplicaPools(t *testing.T) {
 
 func selectStandby(p *pool.PGKPool) pool.Pool {
 	selector := PoolSelector{primary: &pool.DirectOnlyPool{Direct: p}}
-	standby, _ := selector.selectSyncStandby()
+	standby, _, _ := selector.selectSyncStandby()
 	return standby
 }
 

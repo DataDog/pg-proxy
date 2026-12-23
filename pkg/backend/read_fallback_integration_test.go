@@ -140,7 +140,10 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	mu.Lock()
 	snapshot.Health[leader.IP] = pool.InstanceHealth{}
 	mu.Unlock()
-	require.False(t, runtime.ReadFallbackRequired(), "lagging standby cannot serve reads")
+	require.True(t, runtime.ReadFallbackRequired(), "reads still need classification when the standby is lagging")
+	selected, _, reason := runtime.selector.selectSyncStandby()
+	require.Nil(t, selected)
+	require.Equal(t, "standby_wal_behind", reason)
 	_, err = standbyAdmin.Exec(ctx, "SELECT pg_wal_replay_resume()")
 	require.NoError(t, err)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -189,6 +192,69 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, racing.Link, "SHOW in_hot_standby"))
 	require.NoError(t, racing.Link.Release())
 	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	for _, test := range []struct {
+		name, statement string
+		autoCached      bool
+	}{
+		{name: "named", statement: "client_stmt"},
+		{name: "unnamed"},
+		{name: "auto cached unnamed", autoCached: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			frontend := pgproto3.NewFrontend(client, client)
+			s := session.New(session.Config{
+				Context: ctx, User: "postgres", Database: "postgres", Client: pgproto3.NewBackend(server, server),
+				ClientConn: server, Backend: runtime, AutoPreparedStmtsEnabled: test.autoCached, PostgresMsgBufferSize: 8192,
+			})
+			done := make(chan error, 1)
+			go func() { done <- s.Run() }()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("session did not stop")
+				}
+			})
+			cycle := func(messages ...pgproto3.FrontendMessage) []string {
+				t.Helper()
+				require.NoError(t, client.SetDeadline(time.Now().Add(10*time.Second)))
+				for _, message := range messages {
+					frontend.Send(message)
+				}
+				require.NoError(t, frontend.Flush())
+				var values []string
+				for {
+					message, err := frontend.Receive()
+					require.NoError(t, err)
+					switch m := message.(type) {
+					case *pgproto3.ErrorResponse:
+						t.Fatalf("prepared statement failed: %s", m.Message)
+					case *pgproto3.DataRow:
+						for _, value := range m.Values {
+							values = append(values, string(value))
+						}
+					case *pgproto3.ReadyForQuery:
+						require.Equal(t, byte('I'), m.TxStatus)
+						return values
+					}
+				}
+			}
+			cycle(&pgproto3.Parse{Name: test.statement, Query: "SELECT id FROM fallback_records WHERE id = $1", ParameterOIDs: []uint32{23}}, &pgproto3.Sync{})
+			mu.Lock()
+			snapshot.Health[leader.IP] = pool.InstanceHealth{}
+			mu.Unlock()
+			require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
+			mu.Lock()
+			snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
+			mu.Unlock()
+			_ = pgk.Setup()
+			require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
+		})
+	}
 }
 
 type standbyAcquireHookPool struct {
