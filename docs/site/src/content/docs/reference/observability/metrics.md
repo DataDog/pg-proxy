@@ -45,6 +45,7 @@ All names below have the prefix `datadog.pg_proxy.`. This is a selected inventor
 | `messages.queries` | Count | Queries observed. |
 | `messages.parse.latency_us` | Distribution | Query-classification time in microseconds. |
 | `messages.load_shedding_rejected` | Count | Requests rejected by load shedding. |
+| `messages.checkout_rejected` | Count | Requests that a `session.Backend` refused by returning a `session.RejectError` from `Checkout`. Not counted in `messages.load_shedding_rejected`. |
 | `client_messages.body_length_bytes` | Distribution | Client-message body size estimated from decoded fields, in bytes, excluding the protocol header. |
 | `flush_postgres.latency_us` | Distribution | Backend-buffer flush time in microseconds. |
 | `sessions.buffer_flush.count` | Distribution | Client-buffer flush count recorded when the reply loop performs its final flush. |

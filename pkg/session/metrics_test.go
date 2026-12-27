@@ -93,6 +93,7 @@ func TestSessionTelemetryUsesBootstrappedMetrics(t *testing.T) {
 	s.recordFlushPostgresFinished(25 * time.Microsecond)
 	s.recordBufferFlushFinished(3)
 	s.recordLoadSheddingRejected()
+	s.recordCheckoutRejected()
 	s.recordDrained()
 	s.recordBackendDestroyed("force_close")
 	s.recordCloseError(assert.AnError)
@@ -102,6 +103,7 @@ func TestSessionTelemetryUsesBootstrappedMetrics(t *testing.T) {
 		{name: "datadog.pg_proxy.messages.queries", value: 1, tags: baseTags},
 		{name: "datadog.pg_proxy.messages.queries.multiple_statements", value: 1, tags: baseTags},
 		{name: "datadog.pg_proxy.messages.load_shedding_rejected", value: 1, tags: baseTags},
+		{name: "datadog.pg_proxy.messages.checkout_rejected", value: 1, tags: baseTags},
 		{name: "datadog.pg_proxy.sessions.drained_connections", value: 1, tags: baseTags},
 		{name: "datadog.pg_proxy.sessions.connections.destroyed", value: 1, tags: []string{"user:foo", "database:bar", "reason:client_disconnect", "path:force_close"}},
 		{name: "datadog.pg_proxy.sessions.close_errors", value: 1, tags: baseTags},

@@ -27,6 +27,7 @@ const (
 	MetricQueries                 = "pg_proxy.messages.queries"
 	MetricQueryParseLatency       = pgproxy.MetricQueryParseLatency
 	MetricLoadSheddingRejected    = "pg_proxy.messages.load_shedding_rejected"
+	MetricCheckoutRejected        = "pg_proxy.messages.checkout_rejected"
 	MetricObserverPanic           = "pg_proxy.session.observer_panic"
 )
 
@@ -195,6 +196,14 @@ func (s *Session) recordBufferFlushFinished(count int) {
 func (s *Session) recordLoadSheddingRejected() {
 	s.metrics.Count(
 		MetricLoadSheddingRejected,
+		1,
+		s.obsVals.baseMetricTags(),
+	)
+}
+
+func (s *Session) recordCheckoutRejected() {
+	s.metrics.Count(
+		MetricCheckoutRejected,
 		1,
 		s.obsVals.baseMetricTags(),
 	)

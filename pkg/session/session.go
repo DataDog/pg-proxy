@@ -464,6 +464,45 @@ func NewClientDisconnectedError(err error) error {
 
 type clientDisconnectedError = ClientDisconnectedError
 
+// RejectError, returned by a Backend's Checkout, refuses the request that
+// needed the checkout without closing the session. The client receives an
+// ERROR with Code and Message, and the session carries on: for the extended
+// query protocol it discards the client's messages until Sync. Nothing was
+// sent to PostgreSQL for the request, so the client can send it again on the
+// same connection.
+//
+// Checkout may wrap it. Any other error from Checkout closes the session.
+type RejectError struct {
+	// Code is the SQLSTATE sent to the client. Empty means XX000 (internal_error).
+	Code string
+	// Message is the error message sent to the client.
+	Message string
+	// Cause is the reason for the rejection. It is logged and never sent to the client.
+	Cause error
+}
+
+// Error returns Message without Cause: the text of an error that closes a
+// session is sent to the client.
+func (e *RejectError) Error() string {
+	return e.Message
+}
+
+// Unwrap exposes Cause to errors.Is and errors.As.
+func (e *RejectError) Unwrap() error {
+	return e.Cause
+}
+
+// checkoutRejection carries a RejectError from the Checkout call in
+// handleProxyMsgToPg to handleOneMessage. Only that call creates it, so a
+// RejectError from anywhere else closes the session like any other error.
+type checkoutRejection struct {
+	reject *RejectError
+	err    error // what Checkout returned
+}
+
+func (e *checkoutRejection) Error() string { return e.err.Error() }
+func (e *checkoutRejection) Unwrap() error { return e.err }
+
 // SessionObservabilityValues is a struct that holds session values helpful for o11y
 type SessionObservabilityValues struct {
 	traceState          *query.TraceState
@@ -755,6 +794,14 @@ func (s *Session) handleOneMessage(msg pgproto3.FrontendMessage) error {
 
 	handleErr := s.handleClientMessage(msg)
 	if handleErr != nil {
+		// A rejected checkout is answered here, where msg is the message that
+		// needed the checkout: after local LISTEN/UNLISTEN handling it may not be
+		// the first message of the batch. The session goes on unless the reply fails.
+		if rejection, ok := errors.AsType[*checkoutRejection](handleErr); ok {
+			handleErr = s.rejectCheckout(msg, rejection)
+		}
+	}
+	if handleErr != nil {
 		// Safety net: if the client monitor detected a disconnect and the error
 		// wasn't already classified (e.g. from Flush rather than Receive), wrap
 		// it so close() treats it as a benign disconnect.
@@ -885,6 +932,54 @@ func (s *Session) rejectWithLoadShedding(msg pgproto3.FrontendMessage) error {
 	_ = s.clientConn.Flush()
 	s.clientWriteMu.Unlock()
 	return nil
+}
+
+// rejectCheckout answers msg, whose checkout the backend refused with a
+// RejectError, with an ERROR and keeps the session open. No link is held and
+// nothing was sent to PostgreSQL for msg. For the extended query protocol the
+// rest of the batch is discarded until the client's Sync. It returns an error
+// only when the session can no longer continue.
+func (s *Session) rejectCheckout(msg pgproto3.FrontendMessage, rejection *checkoutRejection) error {
+	code := rejection.reject.Code
+	if code == "" {
+		code = pgerrcode.InternalError
+	}
+	// Message goes to the client; the cause stays in the log.
+	pgproxy.Logger().Debug("request rejected by backend checkout",
+		"session_id", s.pid, "code", code, "err", rejection.err, "cause", rejection.reject.Cause)
+	s.recordCheckoutRejected()
+	// LISTEN/UNLISTEN staged earlier in the same batch belong to the rejected
+	// implicit transaction. Drop them, or the next query would apply them.
+	s.resetPendingPubSubTxState()
+	s.pubsubExtendedActive = false
+	s.clearPubSubPortals()
+	s.obsVals.traceState.FinishRootTrace(rejection)
+
+	errResp := &pgproto3.ErrorResponse{
+		Severity: "ERROR",
+		Code:     code,
+		Message:  rejection.reject.Message,
+	}
+	if !discardsUntilSyncAfterError(msg) {
+		return s.sendLocalPubSubReply(errResp, &pgproto3.ReadyForQuery{TxStatus: 'I'})
+	}
+	s.setDiscardUntilSync(true)
+	if err := s.sendLocalPubSubReply(errResp); err != nil {
+		return err
+	}
+	// Drain here, as rejectWithLoadShedding does: the discarded messages must
+	// not be admitted, and possibly shed, one by one.
+	return s.drainUntilSync()
+}
+
+// discardsUntilSyncAfterError reports whether an error reply to msg is
+// followed by discarding messages until Sync, as PostgreSQL does for the
+// extended query protocol. Sync ends the batch itself, so it does not.
+func discardsUntilSyncAfterError(msg pgproto3.FrontendMessage) bool {
+	if _, ok := msg.(*pgproto3.Flush); ok {
+		return true
+	}
+	return isExtendedQueryMessage(msg)
 }
 
 func (s *Session) queryLoadShedder() LoadShedder {
@@ -1373,6 +1468,9 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 		if err != nil {
 			if s.clientDisconnected.Load() {
 				return &clientDisconnectedError{cause: err}
+			}
+			if reject, ok := errors.AsType[*RejectError](err); ok {
+				return &checkoutRejection{reject: reject, err: err}
 			}
 			return fmt.Errorf("error linking session to a postgres conn: %w", err)
 		}

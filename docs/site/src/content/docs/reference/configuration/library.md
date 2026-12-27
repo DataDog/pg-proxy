@@ -64,6 +64,28 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 
 `ReplyBufferPool` is the library form of the `reply_buffer_pool` proxy setting, and it is off by default. With `true`, a reply of 512 bytes or more continues in a buffer from a pool that all sessions share, and the buffer goes back to the pool after the reply's last write to the client. Thus the client connection must not keep the slice that `Write` receives, as `io.Writer` requires.
 
+## Rejecting a request from `Checkout`
+
+When `session.Backend.Checkout` returns an error, the session closes: the client receives a `FATAL` error and must reconnect. A backend that knows the failure is brief can refuse the request and keep the session by returning a `*session.RejectError`, which `Checkout` may wrap:
+
+```go
+return session.AcquiredLink{}, &session.RejectError{
+	Code:    "40001",
+	Message: "routing is briefly unavailable, retry the transaction",
+	Cause:   err,
+}
+```
+
+| `session.RejectError` field | Purpose |
+| --- | --- |
+| `Code` | SQLSTATE sent to the client. Empty means `XX000`. |
+| `Message` | Error message sent to the client. |
+| `Cause` | Reason for the rejection. The session logs it at debug level and never sends it to the client. |
+
+The client receives an `ERROR` with `Code` and `Message` in reply to the message that needed the checkout, followed by `ReadyForQuery`. With the extended query protocol the session discards the client's messages until `Sync`, as PostgreSQL does after an error. A `LISTEN` or `UNLISTEN` that the session staged earlier in the same batch is dropped with it. Nothing was sent to PostgreSQL for the request, so the client can send it again on the same connection. Choose a `Code` that the application's drivers retry, such as `40001`.
+
+Only an error returned by `Checkout` is treated this way, with query load shedding on or off. Any other error from `Checkout`, and a `RejectError` from any other call, closes the session. A checkout happens only when the session holds no backend connection, so a rejection never interrupts a transaction in progress. `messages.checkout_rejected` counts rejections; see [Metrics](../observability/metrics.md).
+
 ## Session observers and checkout metadata
 
 Embedders that need to observe protocol traffic or attach per-checkout metadata (such as the exact pool selected after replica fallback and the effective PostgreSQL role) configure two complementary hooks:
