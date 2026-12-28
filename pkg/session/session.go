@@ -1470,6 +1470,12 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 				return &clientDisconnectedError{cause: err}
 			}
 			if reject, ok := errors.AsType[*RejectError](err); ok {
+				// Postgres drops the previous unnamed statement when it receives
+				// an unnamed Parse, even one that fails. This one fails here,
+				// before handleRecordNewPreparedStmt does that.
+				if stmt := action.RecordNewPreparedStmt; stmt != nil && !stmt.IsProxyNamedPreparedStmt() {
+					s.invalidateUnnamedStmt()
+				}
 				return &checkoutRejection{reject: reject, err: err}
 			}
 			return fmt.Errorf("error linking session to a postgres conn: %w", err)
@@ -2206,8 +2212,11 @@ func (s *Session) recordBackendDestroyedOnClientDisconnect(path string) {
 }
 
 func closeErrorResponse(err error) *pgproto3.ErrorResponse {
+	// A RejectError's Cause is never sent to the client, so a switchover error
+	// is not looked for behind one.
+	_, rejected := errors.AsType[*RejectError](err)
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && query.IsSwitchoverSignature(pgErr.Code, pgErr.Message) {
+	if !rejected && errors.As(err, &pgErr) && query.IsSwitchoverSignature(pgErr.Code, pgErr.Message) {
 		return &pgproto3.ErrorResponse{
 			Severity: "FATAL",
 			Code:     pgErr.Code,

@@ -15,20 +15,25 @@ import (
 	"time"
 
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/pg-proxy/pkg/link"
 	"github.com/DataDog/pg-proxy/pkg/listennotify"
+	"github.com/DataDog/pg-proxy/pkg/query"
 )
 
 // rejectingBackend fails Checkout with checkoutErr while one is set, then
-// behaves like the Backend it wraps.
+// behaves like the Backend it wraps. With second set, the checkouts after the
+// first one it serves return that link: the test Backend has only one.
 type rejectingBackend struct {
 	Backend
 	checkoutErr atomic.Pointer[error]
 	rejections  atomic.Int32
+	second      link.Link
+	served      atomic.Int32
 }
 
 func (b *rejectingBackend) rejectWith(err error) {
@@ -43,6 +48,9 @@ func (b *rejectingBackend) Checkout(ctx context.Context, req LinkRequest) (Acqui
 	if err := b.checkoutErr.Load(); err != nil {
 		b.rejections.Add(1)
 		return AcquiredLink{}, *err
+	}
+	if b.served.Add(1) > 1 && b.second != nil {
+		return AcquiredLink{Link: b.second}, nil
 	}
 	return b.Backend.Checkout(ctx, req)
 }
@@ -382,4 +390,110 @@ func TestSessionRejectErrorRollsBackStagedListen(t *testing.T) {
 			require.Empty(t, fc.Queries(), "the rolled-back LISTEN must not take effect on the next query")
 		})
 	}
+}
+
+// TestSessionRejectErrorDropsUnnamedStatement: PostgreSQL drops the unnamed
+// statement when it receives a simple Query or an unnamed Parse, before it
+// parses, so a failed one leaves none. A rejected one must leave none either:
+// a later Bind must not make the proxy re-create the old statement on the new
+// link, where its SQL would run instead of the client getting 26000.
+func TestSessionRejectErrorDropsUnnamedStatement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		send func(c *pgproto3.Frontend)
+	}{
+		{"simple query", func(c *pgproto3.Frontend) { c.Send(&pgproto3.Query{String: "SELECT 2"}) }},
+		{"unnamed parse", func(c *pgproto3.Frontend) {
+			c.Send(&pgproto3.Parse{Query: "SELECT 2"})
+			c.Send(&pgproto3.Sync{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var backend *rejectingBackend
+			pg2, postgres2, _ := newFrontendBackendPair()
+			_, client, postgres, closeSession := newRunningTestSession(t, func(cfg *Config) {
+				backend = &rejectingBackend{Backend: cfg.Backend, second: link.NewFrontendLink(pg2)}
+				cfg.Backend = backend
+			})
+			defer closeSession()
+			untilReady := func() {
+				t.Helper()
+				for {
+					msg, err := client.Receive()
+					require.NoError(t, err)
+					if _, ready := msg.(*pgproto3.ReadyForQuery); ready {
+						return
+					}
+				}
+			}
+			untilSync := func(postgres *pgproto3.Backend) (parses []string) {
+				t.Helper()
+				for {
+					msg, err := postgres.Receive()
+					require.NoError(t, err)
+					switch m := msg.(type) {
+					case *pgproto3.Parse:
+						parses = append(parses, m.Query)
+					case *pgproto3.Sync:
+						return parses
+					}
+				}
+			}
+
+			// The unnamed statement is confirmed and the link released.
+			client.Send(&pgproto3.Parse{Query: "SELECT 1"})
+			client.Send(&pgproto3.Bind{})
+			client.Send(&pgproto3.Execute{})
+			client.Send(&pgproto3.Sync{})
+			require.NoError(t, client.Flush())
+			require.Equal(t, []string{"SELECT 1"}, untilSync(postgres))
+			postgres.Send(&pgproto3.ParseComplete{})
+			postgres.Send(&pgproto3.BindComplete{})
+			postgres.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+			postgres.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			require.NoError(t, postgres.Flush())
+			untilReady()
+
+			backend.rejectWith(&RejectError{Code: pgerrcode.SerializationFailure, Message: "try again"})
+			tc.send(client)
+			require.NoError(t, client.Flush())
+			msg, err := client.Receive()
+			require.NoError(t, err)
+			require.IsType(t, &pgproto3.ErrorResponse{}, msg)
+			untilReady()
+			require.Equal(t, int32(1), backend.rejections.Load())
+
+			// A Bind without a new Parse, served by another link: the old statement
+			// is not re-created there.
+			backend.rejectWith(nil)
+			client.Send(&pgproto3.Bind{})
+			client.Send(&pgproto3.Execute{})
+			client.Send(&pgproto3.Sync{})
+			require.NoError(t, client.Flush())
+			assert.Empty(t, untilSync(postgres2), "the statement dropped by the rejected message was re-created")
+			postgres2.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InvalidSQLStatementName, Message: `unnamed prepared statement does not exist`})
+			postgres2.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			require.NoError(t, postgres2.Flush())
+			msg, err = client.Receive()
+			require.NoError(t, err)
+			errResp, ok := msg.(*pgproto3.ErrorResponse)
+			require.Truef(t, ok, "expected *pgproto3.ErrorResponse, got %#v", msg)
+			assert.Equal(t, pgerrcode.InvalidSQLStatementName, errResp.Code)
+			untilReady()
+		})
+	}
+}
+
+// TestRejectErrorCauseStaysOutOfFatalReply: a RejectError that closes the
+// session (it did not come from Checkout) must not have a switchover Cause
+// sent to the client in its place.
+func TestRejectErrorCauseStaysOutOfFatalReply(t *testing.T) {
+	cause := &pgconn.PgError{Code: pgerrcode.ReadOnlySQLTransaction, Message: "cannot execute INSERT in a read-only transaction"}
+	require.True(t, query.IsSwitchoverSignature(cause.Code, cause.Message), "the cause must be one closeErrorResponse would use")
+	require.Equal(t, cause.Code, closeErrorResponse(fmt.Errorf("flush: %w", cause)).Code)
+
+	resp := closeErrorResponse(fmt.Errorf("link: %w", &RejectError{Code: pgerrcode.SerializationFailure, Message: "try again", Cause: cause}))
+	assert.Equal(t, pgerrcode.ConnectionFailure, resp.Code)
+	assert.Contains(t, resp.Message, "try again")
+	assert.NotContains(t, resp.Message, "read-only")
 }
