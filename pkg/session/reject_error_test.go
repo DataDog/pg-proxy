@@ -497,3 +497,55 @@ func TestRejectErrorCauseStaysOutOfFatalReply(t *testing.T) {
 	assert.Contains(t, resp.Message, "try again")
 	assert.NotContains(t, resp.Message, "read-only")
 }
+
+// slotShedder counts the callbacks it is running, as a shedder that admits a
+// limited number at a time would.
+type slotShedder struct{ held atomic.Int32 }
+
+func (l *slotShedder) Run(_ context.Context, fn func() error, _ Priority) (error, error) {
+	l.held.Add(1)
+	defer l.held.Add(-1)
+	return fn(), nil
+}
+
+type shedderBackend struct {
+	Backend
+	shedder LoadShedder
+}
+
+func (b *shedderBackend) LoadShedder() LoadShedder { return b.shedder }
+func (b *shedderBackend) Unwrap() Backend          { return b.Backend }
+
+// TestSessionRejectErrorFreesLoadSheddingSlot: a rejected extended-query
+// request holds no link, so it must not hold the load shedder's slot while the
+// client has yet to send Sync. The rest of the batch is still discarded.
+func TestSessionRejectErrorFreesLoadSheddingSlot(t *testing.T) {
+	shedder := &slotShedder{}
+	var backend *rejectingBackend
+	_, client, _, closeSession := newRunningTestSession(t, func(cfg *Config) {
+		backend = &rejectingBackend{Backend: &shedderBackend{Backend: cfg.Backend, shedder: shedder}}
+		cfg.Backend = backend
+		cfg.QueryLoadShedding = true
+	})
+	defer closeSession()
+	backend.rejectWith(&RejectError{Code: pgerrcode.SerializationFailure, Message: "try again"})
+
+	client.Send(&pgproto3.Parse{Name: "s1", Query: "SELECT 1"})
+	require.NoError(t, client.Flush())
+	msg, err := client.Receive()
+	require.NoError(t, err)
+	require.IsType(t, &pgproto3.ErrorResponse{}, msg)
+	// No Sync yet: the session is waiting for the client.
+	require.Eventually(t, func() bool { return shedder.held.Load() == 0 }, 2*time.Second, 5*time.Millisecond,
+		"the rejected request still holds the load shedder's slot")
+
+	client.Send(&pgproto3.Bind{PreparedStatement: "s1"})
+	client.Send(&pgproto3.Execute{})
+	client.Send(&pgproto3.Sync{})
+	require.NoError(t, client.Flush())
+	msg, err = client.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &pgproto3.ReadyForQuery{TxStatus: 'I'}, msg)
+	require.Equal(t, int32(1), backend.rejections.Load(), "the discarded messages asked for no checkout")
+	require.Zero(t, shedder.held.Load())
+}

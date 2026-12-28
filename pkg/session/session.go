@@ -171,6 +171,7 @@ type Session struct {
 	priority                     Priority
 	queryLoadShedding            bool
 	discardUntilSync             bool // whether the Session should discard all messages it receives until it gets a Sync message
+	drainAfterReject             bool // a rejected checkout left a batch to discard once the load shedder has returned
 	pStmtState                   prepared.PreparedStatementState
 	AutoPreparedStmtsEnabled     bool
 	autoPreparedStmtsEnabledFunc func() bool
@@ -937,8 +938,8 @@ func (s *Session) rejectWithLoadShedding(msg pgproto3.FrontendMessage) error {
 // rejectCheckout answers msg, whose checkout the backend refused with a
 // RejectError, with an ERROR and keeps the session open. No link is held and
 // nothing was sent to PostgreSQL for msg. For the extended query protocol the
-// rest of the batch is discarded until the client's Sync. It returns an error
-// only when the session can no longer continue.
+// rest of the batch is discarded until the client's Sync, by drainRejectedBatch.
+// It returns an error only when the session can no longer continue.
 func (s *Session) rejectCheckout(msg pgproto3.FrontendMessage, rejection *checkoutRejection) error {
 	code := rejection.reject.Code
 	if code == "" {
@@ -964,11 +965,25 @@ func (s *Session) rejectCheckout(msg pgproto3.FrontendMessage, rejection *checko
 		return s.sendLocalPubSubReply(errResp, &pgproto3.ReadyForQuery{TxStatus: 'I'})
 	}
 	s.setDiscardUntilSync(true)
-	if err := s.sendLocalPubSubReply(errResp); err != nil {
+	// The rest of the batch is drained by drainRejectedBatch, once the load
+	// shedder's callback has returned: this request holds no link, so it must
+	// not hold an admission slot while the client takes its time to send Sync.
+	s.drainAfterReject = true
+	return s.sendLocalPubSubReply(errResp)
+}
+
+// drainRejectedBatch discards the rest of a batch whose checkout was rejected,
+// until the client's Sync. Like rejectWithLoadShedding it runs outside the load
+// shedder, in one go: the discarded messages must not be admitted, and possibly
+// shed, one by one. err is what handling the batch so far returned.
+func (s *Session) drainRejectedBatch(err error) error {
+	if !s.drainAfterReject {
 		return err
 	}
-	// Drain here, as rejectWithLoadShedding does: the discarded messages must
-	// not be admitted, and possibly shed, one by one.
+	s.drainAfterReject = false
+	if err != nil {
+		return err
+	}
 	return s.drainUntilSync()
 }
 
@@ -1092,7 +1107,7 @@ func (s *Session) receiveAndHandleMessage() error {
 	}
 
 	if !s.queryLoadShedding {
-		return s.handleTransaction(msg)
+		return s.drainRejectedBatch(s.handleTransaction(msg))
 	}
 
 	for {
@@ -1108,7 +1123,7 @@ func (s *Session) receiveAndHandleMessage() error {
 			return s.rejectWithLoadShedding(msg)
 		}
 		if !errors.Is(fnErr, errBackendReplaced) {
-			return fnErr
+			return s.drainRejectedBatch(fnErr)
 		}
 	}
 }
