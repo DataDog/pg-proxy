@@ -33,6 +33,7 @@ import (
 )
 
 const loadSheddingStartupPeekTimeout = time.Second
+const shutdownStartupWriteGrace = time.Second
 
 // clientPIDOffset places proxy-assigned client BackendKeyData PIDs above
 // Linux's maximum process ID (2^22) and below 2^31 (signed int32 drivers),
@@ -212,29 +213,35 @@ func (l *Listener[T]) Run() error {
 	// observe cancellation. Closing the socket wakes Accept with an error.
 	stop := context.AfterFunc(l.ctx, func() { _ = l.ln.Close() })
 	defer stop()
+	var starting sync.WaitGroup
 	for {
 		conn, err := l.ln.Accept()
 		if err != nil {
 			if l.ctx.Err() == nil {
 				return err
 			}
-			// The listener is now closed but some sessions might still be running.
-			// We need to wait for them here, as the process will halt after exiting this function.
+			// An accepted connection can still register after Accept has stopped.
+			starting.Wait()
 			if l.cfg.Hooks.Lifecycle.WaitAll != nil {
 				l.cfg.Hooks.Lifecycle.WaitAll()
 			}
 			return nil
 		}
-		releaseStartup := func() {}
 		if l.pending != nil {
 			select {
 			case l.pending <- struct{}{}:
-				releaseStartup = sync.OnceFunc(func() { <-l.pending })
 			default:
 				_ = conn.Close()
 				continue
 			}
 		}
+		starting.Add(1)
+		releaseStartup := sync.OnceFunc(func() {
+			if l.pending != nil {
+				<-l.pending
+			}
+			starting.Done()
+		})
 		configureKeepalive(conn)
 		go l.handleConnWithLoadShedding(conn, releaseStartup)
 	}
@@ -290,10 +297,8 @@ func (l *Listener[T]) handleConnWithLoadShedding(conn net.Conn, releaseStartup f
 // handleConn accepts a network connection and adds it to the listener for tracking.
 func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	ctx := pgproxy.ContextWithLogger(l.ctx, pgproxy.LoggerFromContext(l.ctx).With("connection_id", crypto_rand.Text()))
-	// Startup can block in TLS negotiation or an authentication exchange before
-	// there is a session/drain watcher. Interrupt reads on shutdown while keeping
-	// writes available for the existing terminal-error and session-drain paths;
-	// capturing it separately avoids racing with the TLS wrapper assignment.
+	// Capture the underlying connection before TLS wraps it. Give pending error
+	// responses a bounded write window on listener shutdown.
 	startupConn := conn
 	startupCtx := ctx
 	cancelStartup := func() {}
@@ -307,9 +312,18 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 		}
 	}
 	defer cancelStartup()
+	startupDeadline, hasStartupDeadline := startupCtx.Deadline()
 	startupStopped := make(chan struct{})
 	stopStartup := context.AfterFunc(startupCtx, func() {
-		_ = startupConn.SetReadDeadline(time.Now())
+		now := time.Now()
+		_ = startupConn.SetReadDeadline(now)
+		if l.ctx.Err() != nil {
+			writeDeadline := now.Add(shutdownStartupWriteGrace)
+			if hasStartupDeadline && startupDeadline.Before(writeDeadline) {
+				writeDeadline = startupDeadline
+			}
+			_ = startupConn.SetWriteDeadline(writeDeadline)
+		}
 		close(startupStopped)
 	})
 	finishStartup := sync.OnceFunc(func() {
@@ -340,18 +354,17 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	}
 	startupCtx = pgproxy.ContextWithLogger(startupCtx, pgproxy.LoggerFromContext(ctx))
 	session, err := l.handleFirstMessage(ctx, startupCtx, conn, first)
-	finishStartup()
-	cancelStartup()
-	if err == nil && l.cfg.StartupTimeout > 0 {
-		_ = conn.SetDeadline(time.Time{})
-	}
-	// Established sessions use the existing drain watcher below.
 	if err != nil {
 		handleConnError(ctx, conn, err, "first_message_failure")
 		return
 	}
+	// Established sessions use the existing drain watcher below.
+	finishStartup()
+	cancelStartup()
+	if l.cfg.StartupTimeout > 0 || l.ctx.Err() != nil {
+		_ = conn.SetDeadline(time.Time{})
+	}
 
-	releaseStartup()
 	pgproxy.Logger().Debug("Opened connection", "remote", conn.RemoteAddr().String(), "user", session.User(), "database", session.Database())
 	tags := append(session.MetricTags(), "outcome:successful",
 		fmt.Sprintf("with_dynamic_routing:%t", session.DynamicRoutingEnabled()))
@@ -359,6 +372,7 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	if l.cfg.Hooks.Lifecycle.Register != nil {
 		l.cfg.Hooks.Lifecycle.Register(session)
 	}
+	releaseStartup()
 	defer func() {
 		if l.cfg.Hooks.Lifecycle.Delete != nil {
 			l.cfg.Hooks.Lifecycle.Delete(session)
