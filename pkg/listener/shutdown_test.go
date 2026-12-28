@@ -16,8 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Prototype: force cancellation between accepting a connection and registering its session.
-func TestPrototypeShutdownWaitsForStartup(t *testing.T) {
+func TestShutdownWaitsForAcceptedStartupToRegister(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -26,7 +25,7 @@ func TestPrototypeShutdownWaitsForStartup(t *testing.T) {
 		require.NoError(t, engine.Close())
 		server, client := net.Pipe()
 		defer client.Close()
-		ln := &prototypeListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+		ln := &shutdownTestListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
 		ln.conns <- server
 		engine.ln = ln
 
@@ -71,7 +70,7 @@ func TestPrototypeShutdownWaitsForStartup(t *testing.T) {
 	})
 }
 
-func TestPrototypeShutdownUnblocksStartupWrite(t *testing.T) {
+func TestShutdownUnblocksStartupWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -80,9 +79,9 @@ func TestPrototypeShutdownUnblocksStartupWrite(t *testing.T) {
 		require.NoError(t, engine.Close())
 		server, client := net.Pipe()
 		defer client.Close()
-		ln := &prototypeListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+		ln := &shutdownTestListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
 		serverClosed := make(chan struct{})
-		ln.conns <- &prototypeCloseConn{Conn: server, closed: serverClosed}
+		ln.conns <- &shutdownTestConn{Conn: server, closed: serverClosed}
 		engine.ln = ln
 		registered := false
 		engine.cfg.Hooks.Lifecycle.Register = func(Session) { registered = true }
@@ -113,23 +112,23 @@ func TestPrototypeShutdownUnblocksStartupWrite(t *testing.T) {
 	})
 }
 
-type prototypeCloseConn struct {
+type shutdownTestConn struct {
 	net.Conn
 	closed chan struct{}
 }
 
-func (c *prototypeCloseConn) Close() error {
+func (c *shutdownTestConn) Close() error {
 	err := c.Conn.Close()
 	close(c.closed)
 	return err
 }
 
-type prototypeListener struct {
+type shutdownTestListener struct {
 	conns chan net.Conn
 	done  chan struct{}
 }
 
-func (l *prototypeListener) Accept() (net.Conn, error) {
+func (l *shutdownTestListener) Accept() (net.Conn, error) {
 	select {
 	case conn := <-l.conns:
 		return conn, nil
@@ -138,9 +137,9 @@ func (l *prototypeListener) Accept() (net.Conn, error) {
 	}
 }
 
-func (l *prototypeListener) Close() error {
+func (l *shutdownTestListener) Close() error {
 	close(l.done)
 	return nil
 }
 
-func (l *prototypeListener) Addr() net.Addr { return nil }
+func (l *shutdownTestListener) Addr() net.Addr { return nil }
