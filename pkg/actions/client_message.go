@@ -116,7 +116,6 @@ type State struct {
 	ReadFallbackEnabled      bool
 	AutoPreparedStmtsEnabled bool
 	PreparedStatements       prepared.PreparedStatementState
-	UnnamedPreparedStmt      prepared.PreparedStatement
 }
 
 // UsesUnnamedStmt reports whether name denotes the session's plain unnamed
@@ -142,7 +141,7 @@ type Hooks struct {
 
 // DecideClientMessageAction returns the set of actions to take to handle a message received
 // from a client to their Session. (See ClientMessageAction docs for the set of actions.)
-func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks Hooks) (ClientMessageAction, error) {
+func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, unnamedStmt prepared.PreparedStatement, hooks Hooks) (ClientMessageAction, error) {
 	if ShouldDiscardUntilSync(state.DiscardUntilSync, msg) {
 		return ClientMessageAction{DiscardUntilSync: state.DiscardUntilSync}, nil
 	}
@@ -237,7 +236,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
-			return classifyPreparedQuery(state.UnnamedPreparedStmt, action, state, hooks), nil
+			return classifyPreparedQuery(unnamedStmt, action, state, hooks), nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
 		if errorAction != nil {
@@ -273,7 +272,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		clientName := m.PreparedStatement
 		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
-			return classifyPreparedQuery(state.UnnamedPreparedStmt, action, state, hooks), nil
+			return classifyPreparedQuery(unnamedStmt, action, state, hooks), nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
 		if errorAction != nil {

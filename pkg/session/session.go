@@ -279,6 +279,9 @@ type LoadShedder interface {
 type Backend interface {
 	Checkout(context.Context, LinkRequest) (AcquiredLink, error)
 	LoadShedder() LoadShedder
+	// ReadFallbackRequired reports whether outage-time read classification is needed.
+	// Checkout rechecks health and standby eligibility before selecting a connection.
+	ReadFallbackRequired() bool
 }
 
 // ReplaceableBackend is a Backend that forwards to a backend that can be replaced.

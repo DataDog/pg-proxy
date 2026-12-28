@@ -24,7 +24,7 @@ func TestDecideClientMessageAction(t *testing.T) {
 		PreparedStatements:    prepared.CreateProxyPreparedStmtsState(nil),
 	}
 	queryMessage := &pgproto3.Query{String: "SELECT 1"}
-	action, err := DecideClientMessageAction(queryMessage, state, Hooks{})
+	action, err := DecideClientMessageAction(queryMessage, state, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestDecideClientMessageActionDiscardSyncWithoutLink(t *testing.T) {
 	action, err := DecideClientMessageAction(&pgproto3.Sync{}, State{
 		DiscardUntilSync:   true,
 		PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil),
-	}, Hooks{})
+	}, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestDecideClientMessageActionDiscardSyncWithoutLink(t *testing.T) {
 func TestDecideClientMessageActionRewritesNamedPreparedStatement(t *testing.T) {
 	message := &pgproto3.Parse{Name: "client-name", Query: "SELECT $1", ParameterOIDs: []uint32{23}}
 	state := State{PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil)}
-	action, err := DecideClientMessageAction(message, state, Hooks{})
+	action, err := DecideClientMessageAction(message, state, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestDecideClientMessageActionReportsPortableHooks(t *testing.T) {
 	_, err := DecideClientMessageAction(message, State{
 		DynamicRoutingEnabled: true,
 		PreparedStatements:    prepared.CreateProxyPreparedStmtsState(nil),
-	}, Hooks{
+	}, nil, Hooks{
 		MessageObserved: func(msg pgproto3.FrontendMessage) { observedMessage = msg },
 		QueryObserved: func(sql string, protocol PGQueryProtocolType) {
 			observedSQL, observedProtocol = sql, protocol
@@ -312,7 +312,7 @@ func TestClientMessageActions(t *testing.T) {
 			PreparedStatements:       pStmtState,
 		}
 
-		action, err := DecideClientMessageAction(test.msg, state, Hooks{})
+		action, err := DecideClientMessageAction(test.msg, state, nil, Hooks{})
 		if test.wantErrContains != "" {
 			assert.Empty(action, "for test %s", test.name)
 			assert.ErrorContains(err, test.wantErrContains, "for test %s", test.name)
@@ -359,7 +359,7 @@ func TestSyncAfterLoadSheddingDiscard(t *testing.T) {
 		PreparedStatements: prepared.CreateProxyPreparedStmtsState([]string{}),
 	}
 
-	action, err := DecideClientMessageAction(&pgproto3.Sync{}, state, Hooks{
+	action, err := DecideClientMessageAction(&pgproto3.Sync{}, state, nil, Hooks{
 		MessageObserved: func(pgproto3.FrontendMessage) {
 			messageObserved = true
 		},
@@ -552,7 +552,7 @@ func TestPingShortcutBoundaries(t *testing.T) {
 				HasLink: tc.hasLink, DiscardUntilSync: tc.discard,
 				AutoPreparedStmtsEnabled: tc.autoCache,
 				PreparedStatements:       prepared.CreateProxyPreparedStmtsState(nil),
-			}, Hooks{})
+			}, nil, Hooks{})
 			assert.NoError(t, err)
 			// The session's shedder bypass must agree with the local-reply decision.
 			repliedLocally := !tc.discard && tc.wantExpectation == query.NoReply
@@ -610,16 +610,17 @@ func TestSharedReadClassification(t *testing.T) {
 		} {
 			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
 				state := State{DynamicRoutingEnabled: mode.dynamic, ReadFallbackEnabled: mode.fallback, AutoPreparedStmtsEnabled: test.autoCached, PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil)}
+				var unnamedStmt prepared.PreparedStatement
 				if test.stmtSQL != "" {
 					stmt := CreateProxyPreparedStmt(test.stmtName, test.stmtSQL, nil, test.autoCached)
 					if stmt.IsProxyNamedPreparedStmt() {
 						assert.NoError(t, state.PreparedStatements.AddConfirmedNamedStmt(stmt))
 					} else {
-						state.UnnamedPreparedStmt = stmt
+						unnamedStmt = stmt
 					}
 				}
 				parses, failed := 0, 0
-				action, err := DecideClientMessageAction(test.message(), state, Hooks{
+				action, err := DecideClientMessageAction(test.message(), state, unnamedStmt, Hooks{
 					QueryParseFinished:        func(string, PGQueryProtocolType, time.Duration) { parses++ },
 					QueryClassificationFailed: func(string, PGQueryProtocolType, error) { failed++ },
 				})

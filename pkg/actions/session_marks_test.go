@@ -25,7 +25,7 @@ func TestQuerySessionMarks(t *testing.T) {
 		"SELECT currval('s')":             0,
 		"SET LOCAL statement_timeout = 0": 0,
 	} {
-		action, err := DecideClientMessageAction(&pgproto3.Query{String: sql}, state, Hooks{})
+		action, err := DecideClientMessageAction(&pgproto3.Query{String: sql}, state, nil, Hooks{})
 		require.NoError(t, err)
 		assert.Equal(t, want, action.SessionMarks(state.PreparedStatements, nil), "%q", sql)
 	}
@@ -43,7 +43,7 @@ func TestBindSessionMarks(t *testing.T) {
 		"clean":  0,
 		"setter": link.MarkPreparedStmt,
 	} {
-		action, err := DecideClientMessageAction(&pgproto3.Bind{PreparedStatement: name}, state, Hooks{})
+		action, err := DecideClientMessageAction(&pgproto3.Bind{PreparedStatement: name}, state, nil, Hooks{})
 		require.NoError(t, err)
 		assert.Equal(t, want, action.SessionMarks(pStmts, nil), "Bind of %s", name)
 	}
@@ -52,7 +52,7 @@ func TestBindSessionMarks(t *testing.T) {
 	// Bind runs it, so its own verdict applies, not "unmatched".
 	pending := prepared.CreateProxyPreparedStmtsState(nil)
 	pending.EnqueuePendingStmt(CreateProxyPreparedStmt("fresh", "SET search_path = app", nil, false), false)
-	action, err := DecideClientMessageAction(&pgproto3.Bind{PreparedStatement: "fresh"}, State{PreparedStatements: pending}, Hooks{})
+	action, err := DecideClientMessageAction(&pgproto3.Bind{PreparedStatement: "fresh"}, State{PreparedStatements: pending}, nil, Hooks{})
 	require.NoError(t, err)
 	assert.Equal(t, link.MarkPreparedStmt, action.SessionMarks(pending, nil))
 }
@@ -63,7 +63,7 @@ func TestUnnamedBindSessionMarks(t *testing.T) {
 	stmts := prepared.CreateProxyPreparedStmtsState(nil)
 	state := State{PreparedStatements: stmts}
 
-	action, err := DecideClientMessageAction(&pgproto3.Bind{}, state, Hooks{})
+	action, err := DecideClientMessageAction(&pgproto3.Bind{}, state, nil, Hooks{})
 	require.NoError(t, err)
 	assert.True(t, action.EnsureUnnamedPreparedStmt)
 	assert.Equal(t, link.MarkPreparedStmt, action.SessionMarks(stmts, setter),
@@ -94,7 +94,7 @@ func TestSessionMarksOfOtherMessages(t *testing.T) {
 		&pgproto3.Execute{},
 		&pgproto3.Sync{},
 	} {
-		action, err := DecideClientMessageAction(msg, state, Hooks{})
+		action, err := DecideClientMessageAction(msg, state, nil, Hooks{})
 		require.NoError(t, err)
 		assert.Zero(t, action.SessionMarks(state.PreparedStatements, nil), "%T runs nothing new", msg)
 	}

@@ -59,7 +59,7 @@ func TestReadFallbackClassifiesOnlyDuringOutage(t *testing.T) {
 				}}}
 				b.required.Store(unhealthy)
 				metrics := &recordingSessionMetrics{}
-				s := New(Config{Context: context.Background(), Client: &testClient{}, Backend: unwrapTestBackend{inner: b}, Metrics: metrics})
+				s := New(Config{Context: context.Background(), Client: &testClient{}, Backend: struct{ Backend }{b}, Metrics: metrics})
 				t.Cleanup(func() { s.Close(nil) })
 				if test.stmtSQL != "" {
 					stmt := actions.CreateProxyPreparedStmt("client_stmt", test.stmtSQL, nil, false)

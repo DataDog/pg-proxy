@@ -2967,3 +2967,7 @@ func TestSessionPubSubDuplicateStmtPortalAndClosePortal(t *testing.T) {
 	require.IsType(t, &pgproto3.CloseComplete{}, r[1])
 	require.Empty(t, s.pubsubPortals)
 }
+
+func (*pubsubTestBackend) ReadFallbackRequired() bool  { return false }
+func (w unwrapTestBackend) ReadFallbackRequired() bool { return w.inner.ReadFallbackRequired() }
+func (*selfRefTestBackend) ReadFallbackRequired() bool { return false }

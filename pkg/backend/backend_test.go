@@ -856,3 +856,5 @@ func TestWrappedRuntimeDiscoversListenNotifyBroker(t *testing.T) {
 	require.Zero(t, poolAcquires.Load())
 	require.True(t, fc.closed.Load())
 }
+
+func (w *backendUnwrapLayer) ReadFallbackRequired() bool { return w.inner.ReadFallbackRequired() }

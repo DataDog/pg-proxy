@@ -713,3 +713,5 @@ func testClientMonitorConcurrentLinkAccess(t *testing.T, timer bool) {
 		assert.True(t, s.ClientDisconnected())
 	})
 }
+
+func (*fixedBackend) ReadFallbackRequired() bool { return false }
