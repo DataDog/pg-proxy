@@ -60,14 +60,13 @@ type PGKPool struct {
 	lastLeader  string
 	lastHealthy []string
 
-	standbyMu         sync.Mutex
-	syncStandby       *SyncStandbyConfig
-	cachedPrimary     SQLHealthCheckResult
-	leaderHealthy     bool
-	standbyPool       Pool
-	standbyAddress    string
-	standbyGeneration uint64
-	standbyClosed     bool
+	standbyMu      sync.Mutex
+	syncStandby    *SyncStandbyConfig
+	cachedPrimary  SQLHealthCheckResult
+	leaderHealthy  bool
+	standbyPool    Pool
+	standbyAddress string
+	standbyClosed  bool
 }
 
 // NewPGKPool creates and initializes a discovered direct pool.
@@ -213,8 +212,8 @@ func (p *PGKPool) ClosePools() {
 // SyncStandbyConfig enables experimental read fallback on a primary PGK pool.
 type SyncStandbyConfig struct {
 	Health func() HealthStateSnapshot
-	// NewPool constructs a fresh pool for this address using the primary's
-	// database and credentials. It must return promptly and allow standby connections.
+	// NewPool returns a fresh pool pointer for this address and the primary's
+	// database/credentials. It must return promptly and allow standby connections.
 	NewPool func(string) Pool
 }
 
@@ -222,9 +221,9 @@ type SyncStandbyConfig struct {
 // Pool selection and acquisition checks belong to the backend's PoolSelector.
 type StandbySource interface {
 	StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult)
-	// StandbyPool returns a pool and its nonzero generation. An empty address
-	// retires the pool; a later pool has a different generation, even at the same IP.
-	StandbyPool(address string) (Pool, uint64)
+	// StandbyPool returns an eligible pool pointer. An empty address stops fallback
+	// selection without closing the cached pool.
+	StandbyPool(address string) Pool
 }
 
 // StandbySourceFor finds the optional standby source behind a composed pool.
@@ -269,30 +268,31 @@ func (p *PGKPool) StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult) {
 		if healthy == 1 {
 			p.cachedPrimary = primary
 		}
-		p.retireStandbyLocked()
 	}
 	return snapshot, p.cachedPrimary
 }
 
 // StandbyPool manages the dedicated pool for an address selected from StandbyHealth.
-func (p *PGKPool) StandbyPool(address string) (Pool, uint64) {
+func (p *PGKPool) StandbyPool(address string) Pool {
 	p.standbyMu.Lock()
 	defer p.standbyMu.Unlock()
-	if p.standbyClosed || p.StandbySource() == nil || p.leaderHealthy || address == "" {
+	if p.standbyClosed || p.StandbySource() == nil {
 		p.retireStandbyLocked()
-		return nil, 0
+		return nil
+	}
+	if p.leaderHealthy || address == "" {
+		return nil
 	}
 	if p.standbyPool != nil && p.standbyAddress == address {
-		return p.standbyPool, p.standbyGeneration
+		return p.standbyPool
 	}
 	p.retireStandbyLocked()
 	if standby := p.syncStandby.NewPool(address); standby != nil {
 		p.standbyPool = standby
 		p.standbyAddress = address
-		p.standbyGeneration++
-		return standby, p.standbyGeneration
+		return standby
 	}
-	return nil, 0
+	return nil
 }
 
 func (p *PGKPool) retireStandbyLocked() {

@@ -32,6 +32,12 @@ A client session can remain open longer than a transaction. Transaction pooling 
 
 An unfinished transaction also matters during shutdown because it can prevent a session and its backend connection from closing within `proxy.shutdown_grace_period`.
 
+## Synchronous standby fallback pools
+
+For library integrations that enable synchronous standby read fallback, leader recovery or standby promotion keeps the dedicated fallback pool open. New checkouts follow the healthy leader, while existing fallback links finish their transactions normally. Idle and lifetime limits continue to age out connections in the retained pool. The regular leader pool and the dedicated fallback pool remain separate.
+
+The retained pool can serve a later outage after standby eligibility is checked again. A different selected standby replaces it; an explicit pool reset or backend shutdown closes it.
+
 ## Session state belongs to the backend
 
 When a backend connection goes back to the pool, the proxy can reset it with `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL`, so settings from one client do not leak to the next. By default it does so on every release; [session reset modes](#session-reset-modes) can skip it. If the reset fails or takes longer than 5 seconds, the proxy closes that connection instead of reusing it. A connection released in the middle of a protocol exchange, such as an unfinished `COPY`, is also closed.

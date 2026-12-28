@@ -141,7 +141,7 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	snapshot.Health[leader.IP] = pool.InstanceHealth{}
 	mu.Unlock()
 	require.True(t, runtime.ReadFallbackRequired(), "reads still need classification when the standby is lagging")
-	selected, _, reason := runtime.selector.selectSyncStandby()
+	selected, reason := runtime.selector.selectSyncStandby()
 	require.Nil(t, selected)
 	require.Equal(t, "standby_wal_behind", reason)
 	_, err = standbyAdmin.Exec(ctx, "SELECT pg_wal_replay_resume()")
@@ -172,10 +172,12 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	mu.Unlock()
 	_ = pgk.Setup()
 	require.False(t, runtime.ReadFallbackRequired())
-	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"), "retiring the pool keeps the active transaction alive")
+	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"), "recovery keeps the active transaction alive")
 	queryFallbackLink(t, acquired.Link, "COMMIT")
 	require.NoError(t, acquired.Link.Release())
-	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
+	retained, err := physicalStandby.Acquire(ctx)
+	require.NoError(t, err, "leader recovery keeps the standby pool open")
+	retained.Release()
 	recovered, err := runtime.Checkout(ctx, readRequest)
 	require.NoError(t, err)
 	require.False(t, recovered.Meta.Rerouted)
@@ -191,7 +193,9 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	require.False(t, racing.Meta.Rerouted, "recovery during physical acquisition returns the connection and uses primary")
 	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, racing.Link, "SHOW in_hot_standby"))
 	require.NoError(t, racing.Link.Release())
-	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
+	retained, err = physicalStandby.Acquire(ctx)
+	require.NoError(t, err, "recovery during acquisition keeps the standby pool open")
+	retained.Release()
 
 	for _, test := range []struct {
 		name, statement string
@@ -255,6 +259,29 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 			require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
 		})
 	}
+	retained, err = physicalStandby.Acquire(ctx)
+	require.NoError(t, err)
+	pid := retained.Conn().PgConn().PID()
+	_, err = standbyAdmin.Exec(ctx, "SELECT pg_promote()")
+	require.NoError(t, err)
+	promoted := probe(standby.IP, standbyURL.String())
+	require.False(t, promoted.InRecovery)
+	mu.Lock()
+	snapshot.Health[leader.IP] = pool.InstanceHealth{}
+	snapshot.Health[standby.IP] = pool.InstanceHealth{Healthy: true, SQLResult: promoted}
+	mu.Unlock()
+	_ = pgk.Setup()
+	require.False(t, runtime.ReadFallbackRequired())
+	var inRecovery bool
+	require.NoError(t, retained.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&inRecovery))
+	require.False(t, inRecovery)
+	retained.Release()
+	retained, err = physicalStandby.Acquire(ctx)
+	require.NoError(t, err, "promotion keeps the standby pool open")
+	require.Equal(t, pid, retained.Conn().PgConn().PID(), "promotion retains the physical connection")
+	retained.Release()
+	pgk.ClosePools()
+	require.Eventually(t, func() bool { return physicalStandby.Stat().TotalConns() == 0 }, 5*time.Second, 10*time.Millisecond)
 }
 
 type standbyAcquireHookPool struct {

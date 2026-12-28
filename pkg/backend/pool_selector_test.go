@@ -113,14 +113,54 @@ func TestSyncStandbyFallbackAndRecovery(t *testing.T) {
 	require.Nil(t, selectStandby(p))
 	select {
 	case <-pools[0].closed:
-	case <-time.After(time.Second):
-		t.Fatal("standby pool was not retired")
+		t.Fatal("leader recovery closed the standby pool")
+	default:
 	}
 	h.loseLeader()
-	require.NotSame(t, standby, selectStandby(p), "a later outage creates fresh connections")
-	require.Len(t, pools, 2)
+	require.Same(t, standby, selectStandby(p), "a later outage reuses the retained pool")
+	require.Len(t, pools, 1)
 	p.ClosePools()
 	require.Nil(t, selectStandby(p))
+	select {
+	case <-pools[0].closed:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not close the standby pool")
+	}
+}
+
+func TestSyncStandbyPoolSurvivesPromotion(t *testing.T) {
+	h := &standbyHealthFixture{snapshot: standbyTestHealth()}
+	physical := &standbyTestPool{closed: make(chan struct{})}
+	created := 0
+	p := newStandbyTestPGK(t, h, func(string) pool.Pool {
+		created++
+		return physical
+	})
+	h.loseLeader()
+	require.Same(t, physical, selectStandby(p))
+	h.update(func(s *pool.HealthStateSnapshot) {
+		b := s.Health["192.0.2.2"]
+		b.SQLResult.InRecovery = false
+		s.Health["192.0.2.2"] = b
+	})
+	require.Nil(t, selectStandby(p), "a promoting server no longer qualifies as a standby")
+	h.update(func(s *pool.HealthStateSnapshot) {
+		b := s.Health["192.0.2.2"]
+		b.Healthy = true
+		s.Health["192.0.2.2"] = b
+	})
+	_ = p.Setup()
+	require.Nil(t, selectStandby(p), "the promoted leader uses the normal leader path")
+	select {
+	case <-physical.closed:
+		t.Fatal("promotion closed the standby pool")
+	default:
+	}
+	h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
+	_ = p.Setup()
+	h.loseLeader()
+	require.Same(t, physical, selectStandby(p), "the retained pool remains reusable")
+	require.Equal(t, 1, created)
 }
 
 func TestSyncStandbyRejectsIncompleteOrAmbiguousEvidence(t *testing.T) {
@@ -307,23 +347,38 @@ func TestSyncStandbyDisabledForReplicaPools(t *testing.T) {
 
 func selectStandby(p *pool.PGKPool) pool.Pool {
 	selector := PoolSelector{primary: &pool.DirectOnlyPool{Direct: p}}
-	standby, _, _ := selector.selectSyncStandby()
+	standby, _ := selector.selectSyncStandby()
 	return standby
 }
 
-func TestSyncStandbyRejectsConnectionFromRetiredPoolAtSameAddress(t *testing.T) {
-	for _, reset := range []bool{false, true} {
-		t.Run(map[bool]string{false: "recovery and second outage", true: "pool reset"}[reset], func(t *testing.T) {
+func TestSyncStandbyRechecksEligibilityAfterAcquire(t *testing.T) {
+	for _, change := range []string{"recovery and second outage", "standby temporarily ineligible", "pool reset"} {
+		t.Run(change, func(t *testing.T) {
 			h := &standbyHealthFixture{snapshot: standbyTestHealth()}
 			var pgk *pool.PGKPool
 			var physical []*standbyTestPool
+			var changed atomic.Bool
 			pgk = newStandbyTestPGK(t, h, func(string) pool.Pool {
 				p := &standbyTestPool{closed: make(chan struct{})}
 				if len(physical) == 0 {
 					p.acquire = func(context.Context) (*pgxpool.Conn, error) {
-						if reset {
+						if changed.Swap(true) {
+							return nil, nil
+						}
+						switch change {
+						case "pool reset":
 							pgk.Reset()
-						} else {
+						case "standby temporarily ineligible":
+							h.update(func(s *pool.HealthStateSnapshot) {
+								b := s.Health["192.0.2.2"]
+								b.SQLResult.Metadata.Valid = false
+								s.Health["192.0.2.2"] = b
+							})
+							require.Nil(t, selectStandby(pgk))
+							h.update(func(s *pool.HealthStateSnapshot) {
+								s.Health["192.0.2.2"] = standbyTestHealth().Health["192.0.2.2"]
+							})
+						default:
 							h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
 							_ = pgk.Setup()
 							h.loseLeader()
@@ -341,13 +396,20 @@ func TestSyncStandbyRejectsConnectionFromRetiredPoolAtSameAddress(t *testing.T) 
 			request := session.LinkRequest{ForReadQuery: true, ForReadFallback: true}
 			_, selected, _, rerouted, err := r.acquireForCheckout(context.Background(), request)
 			require.NoError(t, err)
-			require.False(t, rerouted, "the acquired connection belongs to the retired pool")
-			require.Same(t, primary, selected)
-			require.Len(t, physical, 2)
+			expectedPools := 1
+			if change == "pool reset" {
+				expectedPools = 2
+				require.False(t, rerouted, "a reset replaces the acquired connection's pool")
+				require.Same(t, primary, selected)
+			} else {
+				require.True(t, rerouted, "the retained pool still qualifies after acquisition")
+				require.Same(t, physical[0], selected)
+			}
+			require.Len(t, physical, expectedPools)
 			_, selected, _, rerouted, err = r.acquireForCheckout(context.Background(), request)
 			require.NoError(t, err)
 			require.True(t, rerouted)
-			require.Same(t, physical[1], selected)
+			require.Same(t, physical[expectedPools-1], selected)
 		})
 	}
 }

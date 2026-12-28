@@ -27,27 +27,27 @@ type PoolSelector struct {
 }
 
 // selectSyncStandby chooses an eligible standby only while no leader is healthy.
-func (p *PoolSelector) selectSyncStandby() (pool.Pool, uint64, string) {
+func (p *PoolSelector) selectSyncStandby() (pool.Pool, string) {
 	source := pool.StandbySourceFor(p.primary)
 	if source == nil {
-		return nil, 0, "disabled"
+		return nil, "disabled"
 	}
 	snapshot, primary := source.StandbyHealth()
 	address, reason := syncStandbyAddress(snapshot, primary)
-	standby, generation := source.StandbyPool(address)
+	standby := source.StandbyPool(address)
 	if standby == nil && reason == "" {
 		reason = "pool_unavailable"
 	}
-	return standby, generation, reason
+	return standby, reason
 }
 
 func (p *PoolSelector) acquireSyncStandby(ctx context.Context) (*pgxpool.Conn, pool.Pool, string, error) {
-	standby, generation, reason := p.selectSyncStandby()
+	standby, reason := p.selectSyncStandby()
 	if standby == nil {
 		return nil, nil, reason, nil
 	}
 	conn, err := standby.Acquire(ctx)
-	if _, current, currentReason := p.selectSyncStandby(); current != generation {
+	if current, currentReason := p.selectSyncStandby(); current != standby {
 		if conn != nil {
 			conn.Release()
 		}
