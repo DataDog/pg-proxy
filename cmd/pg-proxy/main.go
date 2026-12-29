@@ -52,6 +52,7 @@ type config struct {
 	telemetryWarnings   []string
 	listenAddress       string
 	messageBufferSize   int
+	clientMessageLimit  int
 	replyBufferPool     bool // see pgconfig.ProxySettings.ReplyBufferPool
 	shutdownGracePeriod time.Duration
 	sessionLimits       limiter.Params
@@ -126,6 +127,9 @@ func (c config) validateSettings() error {
 	}
 	if c.shutdownGracePeriod < 0 {
 		issues = append(issues, errors.New("proxy.shutdown_grace_period must be positive"))
+	}
+	if c.clientMessageLimit < 0 {
+		issues = append(issues, errors.New("proxy.client_message_limit must not be negative"))
 	}
 	if c.messageBufferSize < 0 {
 		issues = append(issues, errors.New("postgres_msg_buffer_size must not be negative"))
@@ -332,6 +336,7 @@ func newProxy(ctx context.Context, cfg config) (*localProxy, error) {
 		TLSConfig:                  cfg.tlsConfig,
 		RequireTLS:                 cfg.requireTLS,
 		AuthenticationMessageLimit: 16 << 10,
+		ClientMessageLimit:         cfg.clientMessageLimit,
 		StartupTimeout:             10 * time.Second,
 		MaxPendingConnections:      100,
 		Admission:                  limiter.New(cfg.sessionLimitParams()),

@@ -35,6 +35,7 @@ type Config struct {
 	TLSConfig                  *tls.Config
 	RequireTLS                 bool
 	AuthenticationMessageLimit int
+	ClientMessageLimit         int
 	StartupTimeout             time.Duration
 	MaxPendingConnections      int
 	Admission                  listener.Admission
@@ -64,6 +65,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		TLSConfig:                  cfg.TLSConfig,
 		RequireTLS:                 cfg.RequireTLS,
 		AuthenticationMessageLimit: cfg.AuthenticationMessageLimit,
+		ClientMessageLimit:         cfg.ClientMessageLimit,
 		StartupTimeout:             cfg.StartupTimeout,
 		MaxPendingConnections:      cfg.MaxPendingConnections,
 		Admission:                  cfg.Admission,

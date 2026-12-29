@@ -125,6 +125,9 @@ type Config[T any] struct {
 	// AuthenticationMessageLimit bounds message bodies before authentication
 	// payloads are allocated. Zero retains the library's unbounded default.
 	AuthenticationMessageLimit int
+	// ClientMessageLimit bounds each post-authentication message body in bytes
+	// before allocating it. Zero disables the limit.
+	ClientMessageLimit int
 	// StartupTimeout bounds TLS, startup, and authentication, including provider
 	// callbacks that respect their context. Zero disables this timeout.
 	StartupTimeout time.Duration
@@ -171,6 +174,9 @@ func New[T any](ctx context.Context, cfg Config[T]) (*Listener[T], error) {
 	}
 	if cfg.StartupTimeout < 0 {
 		return nil, errors.New("startup timeout must not be negative")
+	}
+	if cfg.ClientMessageLimit < 0 {
+		return nil, errors.New("client message limit must not be negative")
 	}
 	if cfg.AuthenticationMessageLimit < 0 {
 		return nil, errors.New("authentication message limit must not be negative")
@@ -510,7 +516,6 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	if l.cfg.Hooks.Authenticate != nil {
 		client.SetMaxBodyLen(l.cfg.AuthenticationMessageLimit)
 		auth, err = l.cfg.Hooks.Authenticate(startupCtx, request, resolved, protocol.NewConnExchange(conn, client))
-		client.SetMaxBodyLen(0) // Authentication limits do not constrain SQL messages.
 		if err != nil {
 			return nil, startupErrorAt("authenticate", err)
 		}
@@ -521,6 +526,7 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	if err := startupCtx.Err(); err != nil {
 		return nil, startupErrorAt("authenticate", err)
 	}
+	client.SetMaxBodyLen(l.cfg.ClientMessageLimit)
 	if l.cfg.Hooks.Authenticate != nil {
 		pgproxy.LoggerFromContext(ctx).Debug("client authenticated",
 			"authenticated_user", fmt.Sprintf("%.256s", user),
