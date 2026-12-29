@@ -16,6 +16,7 @@ import (
 
 // PGXHooks adapt single-pool events to host telemetry.
 type PGXHooks struct {
+	// Acquired observes each physical acquisition, including replacement attempts.
 	Acquired func(error)
 }
 
@@ -105,16 +106,23 @@ type FallbackPool struct {
 
 // Acquire tries the direct pool before the primary pool.
 func (p *FallbackPool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	// Discard stale connections before deciding whether to fall back.
+	// Each route has its own retry budget.
 	if p.Direct != nil {
-		conn, err := p.Direct.AcquireConnection(ctx)
+		conn, err := AcquireLive(ctx, &DirectOnlyPool{Direct: p.Direct})
 		if err == nil {
 			return conn, nil
 		}
-		if p.Hooks.DirectAcquireFailed != nil {
+		// Report timeouts, but do not attribute caller cancellation to
+		// the direct pool. Neither case should start another checkout.
+		if ctx.Err() != context.Canceled && p.Hooks.DirectAcquireFailed != nil {
 			p.Hooks.DirectAcquireFailed(err)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return p.Primary.Acquire(ctx)
+	return AcquireLive(ctx, p.Primary)
 }
 
 // ExportStats exports both underlying pools.

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -224,4 +225,23 @@ func TestDialConfigResolver(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "custom", cfg.ConnConfig.Host)
 	})
+}
+
+func TestFallbackPoolReportsExpiredDirectCheckout(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	primary := &stubPool{}
+	var failures int
+	p := &FallbackPool{
+		Primary: primary,
+		Direct:  &stubDirectPool{err: context.DeadlineExceeded},
+		Hooks: FallbackHooks{DirectAcquireFailed: func(err error) {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			failures++
+		}},
+	}
+	_, err := p.Acquire(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, failures)
+	require.False(t, primary.acquired)
 }

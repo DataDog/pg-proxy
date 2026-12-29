@@ -336,7 +336,7 @@ func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligibl
 		if replica := r.selector.selectReplica(sessionLastWrite); replica >= 0 {
 			replicaCtx, cancel := context.WithTimeout(ctx, replicaAcquireConnectionTimeout)
 			defer cancel()
-			conn, err := r.selector.replicas[replica].Acquire(replicaCtx)
+			conn, err := pool.AcquireLive(replicaCtx, r.selector.replicas[replica])
 			if err != nil {
 				pgproxy.Logger().Error(fmt.Sprintf("failed to acquire connection from replica pool: %v", err))
 				conn, err = r.fallbackToPrimary(ctx)
@@ -346,7 +346,7 @@ func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligibl
 		}
 	}
 
-	conn, err := r.selector.primary.Acquire(ctx)
+	conn, err := pool.AcquireLive(ctx, r.selector.primary)
 	return conn, -1, err
 }
 
@@ -378,7 +378,7 @@ func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) 
 			fmt.Sprintf("database_cluster:%s", r.clusterName),
 			"outcome:allowed",
 		}, 1)
-	return r.selector.primary.Acquire(ctx)
+	return pool.AcquireLive(ctx, r.selector.primary)
 }
 
 // shouldReroute returns true if we should re-route a query to a replica pool
