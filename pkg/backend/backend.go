@@ -336,7 +336,7 @@ func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligibl
 		if replica := r.selector.selectReplica(sessionLastWrite); replica >= 0 {
 			replicaCtx, cancel := context.WithTimeout(ctx, replicaAcquireConnectionTimeout)
 			defer cancel()
-			conn, err := r.selector.replicas[replica].Acquire(replicaCtx)
+			conn, err := acquireLive(replicaCtx, r.selector.replicas[replica])
 			if err != nil {
 				pgproxy.Logger().Error(fmt.Sprintf("failed to acquire connection from replica pool: %v", err))
 				conn, err = r.fallbackToPrimary(ctx)
@@ -346,8 +346,47 @@ func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligibl
 		}
 	}
 
-	conn, err := r.selector.primary.Acquire(ctx)
+	conn, err := acquireLive(ctx, r.selector.primary)
 	return conn, -1, err
+}
+
+// acquireLive checks for a peer shutdown that arrived while a connection was
+// idle. pgx normally skips its ping for short idle intervals. A shutdown can
+// already be visible to the kernel while pgx still considers the link open.
+// Retry only checkout, before sending any client messages. As in pgxpool,
+// allow a full pool of stale connections plus one replacement attempt.
+// A pool without an advertised capacity gets one retry.
+func acquireLive(ctx context.Context, p pool.Pool) (*pgxpool.Conn, error) {
+	var retries int32
+	for attempt := int32(0); ; attempt++ {
+		conn, err := p.Acquire(ctx)
+		if err != nil || conn == nil {
+			return conn, err
+		}
+		probe := session.NewTCPLivenessProbe(conn.Conn().PgConn().Conn())
+		if probe == nil || !probe.IsDisconnected() {
+			return conn, nil
+		}
+		// Closing before Release makes pgxpool destroy the resource and
+		// preserves release accounting on pools with custom hooks.
+		pgproxy.Logger().Debug("discarding disconnected backend at checkout")
+		_ = conn.Conn().Close(ctx)
+		conn.Release()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if attempt == 0 {
+			retries = 1
+			if cfg := pool.PGXPoolConfig(p); cfg != nil {
+				retries = cfg.MaxConns
+			} else if sized, ok := p.(interface{ MaxConns() int32 }); ok {
+				retries = max(1, sized.MaxConns())
+			}
+		}
+		if attempt >= retries {
+			return nil, fmt.Errorf("backend disconnected during checkout")
+		}
+	}
 }
 
 func (r *Runtime) decrementSessionsWaiting() {
@@ -378,7 +417,7 @@ func (r *Runtime) fallbackToPrimary(ctx context.Context) (*pgxpool.Conn, error) 
 			fmt.Sprintf("database_cluster:%s", r.clusterName),
 			"outcome:allowed",
 		}, 1)
-	return r.selector.primary.Acquire(ctx)
+	return acquireLive(ctx, r.selector.primary)
 }
 
 // shouldReroute returns true if we should re-route a query to a replica pool

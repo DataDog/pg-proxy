@@ -54,7 +54,7 @@ func (p *tcpLivenessProbe) IsDisconnected() bool {
 				// Signal interrupted the call, not a disconnect.
 				return
 			}
-			pgproxy.Logger().Warn("unexpected poll error on client socket", "fd", fd, "err", err)
+			pgproxy.Logger().Warn("unexpected poll error on TCP socket", "fd", fd, "err", err)
 			disconnected = true
 			return
 		}
@@ -63,7 +63,7 @@ func (p *tcpLivenessProbe) IsDisconnected() bool {
 		}
 	})
 	if err != nil {
-		pgproxy.Logger().Warn("client liveness raw connection control failed", "err", err)
+		pgproxy.Logger().Warn("TCP liveness raw connection control failed", "err", err)
 		disconnected = true
 	}
 	return disconnected
@@ -90,7 +90,7 @@ func NewTCPLivenessProbe(conn net.Conn) ClientLivenessProbe {
 
 	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
-		pgproxy.Logger().Warn("failed to get syscall connection for client monitor", "err", err)
+		pgproxy.Logger().Warn("failed to get syscall connection for TCP liveness probe", "err", err)
 		return nil
 	}
 
