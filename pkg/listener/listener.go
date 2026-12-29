@@ -33,7 +33,6 @@ import (
 )
 
 const loadSheddingStartupPeekTimeout = time.Second
-const shutdownStartupWriteGrace = time.Second
 
 // clientPIDOffset places proxy-assigned client BackendKeyData PIDs above
 // Linux's maximum process ID (2^22) and below 2^31 (signed int32 drivers),
@@ -299,9 +298,15 @@ func (l *Listener[T]) handleConnWithLoadShedding(conn net.Conn, releaseStartup f
 // handleConn accepts a network connection and adds it to the listener for tracking.
 func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	ctx := pgproxy.ContextWithLogger(l.ctx, pgproxy.LoggerFromContext(l.ctx).With("connection_id", crypto_rand.Text()))
-	// Capture the underlying connection before TLS wraps it. Give pending error
-	// responses a bounded write window on listener shutdown.
+	// Close the underlying socket on shutdown without waiting for TLS or PostgreSQL writes.
 	startupConn := conn
+	startupClosed := make(chan struct{})
+	stopStartup := context.AfterFunc(l.ctx, func() {
+		_ = startupConn.Close()
+		close(startupClosed)
+	})
+	defer stopStartup()
+
 	startupCtx := ctx
 	cancelStartup := func() {}
 	if l.cfg.StartupTimeout > 0 {
@@ -314,26 +319,6 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 		}
 	}
 	defer cancelStartup()
-	startupDeadline, hasStartupDeadline := startupCtx.Deadline()
-	startupStopped := make(chan struct{})
-	stopStartup := context.AfterFunc(startupCtx, func() {
-		now := time.Now()
-		_ = startupConn.SetReadDeadline(now)
-		if l.ctx.Err() != nil {
-			writeDeadline := now.Add(shutdownStartupWriteGrace)
-			if hasStartupDeadline && startupDeadline.Before(writeDeadline) {
-				writeDeadline = startupDeadline
-			}
-			_ = startupConn.SetWriteDeadline(writeDeadline)
-		}
-		close(startupStopped)
-	})
-	finishStartup := sync.OnceFunc(func() {
-		if !stopStartup() {
-			<-startupStopped
-		}
-	})
-	defer finishStartup()
 	processed, first, err := l.attemptTLSUpgrade(conn)
 	// If it is non-nil, processed is the connection that should be used for the rest
 	// of the session. It may be unchanged or TLS-wrapped. Override conn before
@@ -357,14 +342,15 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	startupCtx = pgproxy.ContextWithLogger(startupCtx, pgproxy.LoggerFromContext(ctx))
 	session, err := l.handleFirstMessage(ctx, startupCtx, conn, first)
 	if err != nil {
-		// Keep the startup deadline callback armed while writing a terminal error.
 		handleConnError(ctx, conn, err, "first_message_failure")
 		return
 	}
-	// Stop the startup callback before clearing deadlines for the established session.
-	finishStartup()
+	// If shutdown already started closing the socket, finish before handing it off.
+	if !stopStartup() {
+		<-startupClosed
+	}
 	cancelStartup()
-	if l.cfg.StartupTimeout > 0 || l.ctx.Err() != nil {
+	if l.cfg.StartupTimeout > 0 {
 		_ = conn.SetDeadline(time.Time{})
 	}
 
@@ -716,7 +702,7 @@ func handleSessionLimitExceeded(conn net.Conn, err error) error {
 // because of a dependency outage rather than rejected credentials. Neither the
 // response nor the log may include arbitrary hook errors or client payloads.
 func handleConnError(ctx context.Context, conn net.Conn, err error, placement string) {
-	if !shouldReportError(err) {
+	if ctx.Err() != nil || !shouldReportError(err) {
 		return
 	}
 	stage, reason, message, diagnostic := startupFailureDetails(err, placement)

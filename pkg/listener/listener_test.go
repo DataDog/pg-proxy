@@ -397,11 +397,11 @@ func TestConnectionDrainingWatcherUnblocksIdleSession(t *testing.T) {
 	defer engine.Close()
 	server, client := net.Pipe()
 	handleDone := make(chan struct{})
+	registered := make(chan struct{})
 	go func() {
 		defer close(handleDone)
-		engine.handleConn(server, func() {})
+		engine.handleConn(server, func() { close(registered) })
 	}()
-	ready := make(chan struct{}, 1)
 	errorResponse := make(chan *pgproto3.ErrorResponse, 1)
 	go func() {
 		defer client.Close()
@@ -416,18 +416,15 @@ func TestConnectionDrainingWatcherUnblocksIdleSession(t *testing.T) {
 			if receiveErr != nil {
 				return
 			}
-			switch message := message.(type) {
-			case *pgproto3.ReadyForQuery:
-				ready <- struct{}{}
-			case *pgproto3.ErrorResponse:
-				errorResponse <- message
+			if response, ok := message.(*pgproto3.ErrorResponse); ok {
+				errorResponse <- response
 			}
 		}
 	}()
 	select {
-	case <-ready:
+	case <-registered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("session did not reach idle")
+		t.Fatal("session did not register")
 	}
 	cancel()
 	select {

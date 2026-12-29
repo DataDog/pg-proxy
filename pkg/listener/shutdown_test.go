@@ -7,10 +7,10 @@ package listener
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
@@ -70,57 +70,45 @@ func TestShutdownWaitsForAcceptedStartupToRegister(t *testing.T) {
 	})
 }
 
-func TestShutdownUnblocksStartupWrite(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		engine, _, _, err := newTestListener(ctx)
-		require.NoError(t, err)
-		require.NoError(t, engine.Close())
-		server, client := net.Pipe()
-		defer client.Close()
-		ln := &shutdownTestListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
-		serverClosed := make(chan struct{})
-		ln.conns <- &shutdownTestConn{Conn: server, closed: serverClosed}
-		engine.ln = ln
-		registered := false
-		engine.cfg.Hooks.Lifecycle.Register = func(Session) { registered = true }
-		done := make(chan error, 1)
-		go func() { done <- engine.Run() }()
+func TestShutdownClosesBlockedStartupImmediately(t *testing.T) {
+	for _, phase := range []string{"read", "write"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				engine, admission, _, err := newTestListener(ctx)
+				require.NoError(t, err)
+				require.NoError(t, engine.Close())
+				server, client := net.Pipe()
+				defer client.Close()
+				ln := &shutdownTestListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+				ln.conns <- server
+				engine.ln = ln
+				engine.cfg.Hooks.Lifecycle.Register = func(Session) { t.Error("blocked startup registered a session") }
+				done := make(chan error, 1)
+				go func() { done <- engine.Run() }()
 
-		frontend := pgproto3.NewFrontend(client, client)
-		frontend.Send(&pgproto3.StartupMessage{
-			ProtocolVersion: pgproto3.ProtocolVersionNumber,
-			Parameters:      map[string]string{"user": "testuser", "database": "testdb"},
+				if phase == "write" {
+					// Send startup but leave the server blocked writing its response.
+					_, err = client.Write(startupPacket(t))
+					require.NoError(t, err)
+				}
+				synctest.Wait()
+				cancel()
+				// Wait for runnable work without advancing the fake clock.
+				synctest.Wait()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				default:
+					t.Fatal("shutdown is still waiting on blocked startup I/O")
+				}
+				_, err = client.Read(make([]byte, 1))
+				require.ErrorIs(t, err, io.EOF)
+				require.Zero(t, admission.GetGlobalCount())
+			})
 		})
-		require.NoError(t, frontend.Flush())
-		// The client sends startup but does not read the server's response.
-		synctest.Wait()
-		cancel()
-		select {
-		case err := <-done:
-			require.NoError(t, err)
-			require.False(t, registered)
-			select {
-			case <-serverClosed:
-			default:
-				t.Fatal("shutdown returned with a startup write still blocked")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("shutdown blocked on a startup write")
-		}
-	})
-}
-
-type shutdownTestConn struct {
-	net.Conn
-	closed chan struct{}
-}
-
-func (c *shutdownTestConn) Close() error {
-	err := c.Conn.Close()
-	close(c.closed)
-	return err
+	}
 }
 
 type shutdownTestListener struct {
