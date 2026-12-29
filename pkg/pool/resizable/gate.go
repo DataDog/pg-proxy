@@ -10,19 +10,26 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const acquireRetryInterval = 10 * time.Millisecond
 
 // resizableGate is a dynamically resizable semaphore for all physical
-// connections belonging to one physical pgx instance. A slot remains reserved while
-// a connection is being constructed, is idle or acquired, and is cleaning up.
+// connections belonging to one physical pgx instance. A slot remains reserved
+// while a connection is being constructed, is idle or acquired, and is
+// cleaning up. Slots are released by the exact socket a dial produced, so a
+// closed transport frees capacity once, whatever hook reports the closure.
 type resizableGate struct {
 	mu             sync.Mutex
 	limit          int32
 	totalOpenConns int32
 	// numConnsRetiring prevents concurrent releases from selecting more than the excess.
 	numConnsRetiring int32
+	// sockets maps each backend to the socket that reserved its slot.
+	sockets map[*pgconn.PgConn]*budgetConn
 	// availabilitySignal is the channel each blocked acquisition waits on.
 	availabilitySignal chan struct{}
 }
@@ -33,24 +40,25 @@ func newResizableGate(limit int32) (*resizableGate, error) {
 	}
 	return &resizableGate{
 		limit:              limit,
+		sockets:            make(map[*pgconn.PgConn]*budgetConn),
 		availabilitySignal: make(chan struct{}),
 	}, nil
 }
 
-// tryReserve reserves capacity for a physical connection before construction
-// begins. Holding the lock across the check and increment prevents concurrent
+// reserve accounts for one backend socket immediately before its transport is
+// dialed. Holding the lock across the check and increment prevents concurrent
 // constructors from exceeding the limit.
-func (g *resizableGate) tryReserve() bool {
+func (g *resizableGate) reserve() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.totalOpenConns >= g.limit {
-		return false
+		return errVirtualConnectionLimit
 	}
 	g.totalOpenConns++
-	return true
+	return nil
 }
 
-// hasCapacity is only an acquisition hint. BeforeConnect still reserves capacity
+// hasCapacity is only an acquisition hint. The dialer still reserves capacity
 // atomically, since another caller can consume it before construction starts.
 func (g *resizableGate) hasCapacity() bool {
 	g.mu.Lock()
@@ -58,63 +66,25 @@ func (g *resizableGate) hasCapacity() bool {
 	return g.totalOpenConns < g.limit
 }
 
-// connConstructionFailed removes capacity reserved for a connection
-// that failed to finish construction.
-func (g *resizableGate) connConstructionFailed() {
-	g.decrementTotalOpenConns(false)
-}
-
-// connClosed records that a physical connection has finished closing.
-func (g *resizableGate) connClosed() {
-	g.decrementTotalOpenConns(false)
-}
-
-// retiringConnClosed records that a connection selected for retirement
-// has finished closing.
-func (g *resizableGate) retiringConnClosed() {
-	g.decrementTotalOpenConns(true)
-}
-
-func (g *resizableGate) decrementTotalOpenConns(retiring bool) {
+// register maps a finished dial to its backend so release and close hooks can
+// settle that socket's slot.
+func (g *resizableGate) register(backend *pgconn.PgConn, socket *budgetConn) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.totalOpenConns == 0 {
-		return
-	}
-	g.totalOpenConns--
-	if retiring && g.numConnsRetiring > 0 {
-		g.numConnsRetiring--
-	}
-	if g.totalOpenConns < g.limit {
-		g.wakeWaiters()
+	if !socket.closed {
+		socket.backend = backend
+		g.sockets[backend] = socket
 	}
 }
 
-// trackClosingConnection records a closure selected by pgx or a caller hook
-// so downsizing excludes it while physical cleanup is pending.
-func (g *resizableGate) trackClosingConnection() {
+// retireBackend selects a connection's socket for retirement. It reports
+// whether the connection must be destroyed; forced selection happens when the
+// caller already decided to close, so the slot stays reserved until the socket
+// actually closes.
+func (g *resizableGate) retireBackend(c *pgx.Conn, force bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.numConnsRetiring++
-}
-
-// tryRetireExcessConnection selects one released connection for closure when
-// the connections not already retiring still exceed the current limit.
-func (g *resizableGate) tryRetireExcessConnection() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.totalOpenConns-g.numConnsRetiring <= g.limit {
-		return false
-	}
-	g.numConnsRetiring++
-	return true
-}
-
-// needsRetirement excludes connections whose cleanup is already pending.
-func (g *resizableGate) needsRetirement() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.totalOpenConns-g.numConnsRetiring > g.limit
+	return g.sockets[c.PgConn()].retireLocked(force)
 }
 
 // resize changes the maximum number of physical connections. Existing
@@ -139,6 +109,13 @@ func (g *resizableGate) notifyIdleConnAvailability() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.wakeWaiters()
+}
+
+// needsRetirement excludes connections whose cleanup is already pending.
+func (g *resizableGate) needsRetirement() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.totalOpenConns-g.numConnsRetiring > g.limit
 }
 
 // wait returns on an availability hint or a bounded retry. The retry covers
