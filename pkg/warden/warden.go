@@ -149,6 +149,12 @@ func (b clusterSessionBackend) LoadShedder() session.LoadShedder {
 	return backend.LoadShedder()
 }
 
+// ReadFallbackRequired forwards the current backend's classification requirement.
+func (b clusterSessionBackend) ReadFallbackRequired() bool {
+	backend, err := b.current()
+	return err == nil && backend.ReadFallbackRequired()
+}
+
 // Generation changes when the cluster's backend is replaced or becomes ready.
 func (b clusterSessionBackend) Generation() any {
 	pending, _ := b.routes.Get(b.name)

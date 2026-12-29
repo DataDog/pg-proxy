@@ -177,3 +177,5 @@ func TestWardenDoesNotRemapUnchangedReadClusters(t *testing.T) {
 	assert.Nil(t, active.readStates)
 	runtime.Sessions().Delete(active.Identifier())
 }
+
+func (testBackend) ReadFallbackRequired() bool { return false }

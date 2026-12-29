@@ -8,6 +8,7 @@ package actions
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
@@ -23,7 +24,7 @@ func TestDecideClientMessageAction(t *testing.T) {
 		PreparedStatements:    prepared.CreateProxyPreparedStmtsState(nil),
 	}
 	queryMessage := &pgproto3.Query{String: "SELECT 1"}
-	action, err := DecideClientMessageAction(queryMessage, state, Hooks{})
+	action, err := DecideClientMessageAction(queryMessage, state, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,7 @@ func TestDecideClientMessageActionDiscardSyncWithoutLink(t *testing.T) {
 	action, err := DecideClientMessageAction(&pgproto3.Sync{}, State{
 		DiscardUntilSync:   true,
 		PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil),
-	}, Hooks{})
+	}, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestDecideClientMessageActionDiscardSyncWithoutLink(t *testing.T) {
 func TestDecideClientMessageActionRewritesNamedPreparedStatement(t *testing.T) {
 	message := &pgproto3.Parse{Name: "client-name", Query: "SELECT $1", ParameterOIDs: []uint32{23}}
 	state := State{PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil)}
-	action, err := DecideClientMessageAction(message, state, Hooks{})
+	action, err := DecideClientMessageAction(message, state, nil, Hooks{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestDecideClientMessageActionReportsPortableHooks(t *testing.T) {
 	_, err := DecideClientMessageAction(message, State{
 		DynamicRoutingEnabled: true,
 		PreparedStatements:    prepared.CreateProxyPreparedStmtsState(nil),
-	}, Hooks{
+	}, nil, Hooks{
 		MessageObserved: func(msg pgproto3.FrontendMessage) { observedMessage = msg },
 		QueryObserved: func(sql string, protocol PGQueryProtocolType) {
 			observedSQL, observedProtocol = sql, protocol
@@ -311,7 +312,7 @@ func TestClientMessageActions(t *testing.T) {
 			PreparedStatements:       pStmtState,
 		}
 
-		action, err := DecideClientMessageAction(test.msg, state, Hooks{})
+		action, err := DecideClientMessageAction(test.msg, state, nil, Hooks{})
 		if test.wantErrContains != "" {
 			assert.Empty(action, "for test %s", test.name)
 			assert.ErrorContains(err, test.wantErrContains, "for test %s", test.name)
@@ -358,7 +359,7 @@ func TestSyncAfterLoadSheddingDiscard(t *testing.T) {
 		PreparedStatements: prepared.CreateProxyPreparedStmtsState([]string{}),
 	}
 
-	action, err := DecideClientMessageAction(&pgproto3.Sync{}, state, Hooks{
+	action, err := DecideClientMessageAction(&pgproto3.Sync{}, state, nil, Hooks{
 		MessageObserved: func(pgproto3.FrontendMessage) {
 			messageObserved = true
 		},
@@ -551,7 +552,7 @@ func TestPingShortcutBoundaries(t *testing.T) {
 				HasLink: tc.hasLink, DiscardUntilSync: tc.discard,
 				AutoPreparedStmtsEnabled: tc.autoCache,
 				PreparedStatements:       prepared.CreateProxyPreparedStmtsState(nil),
-			}, Hooks{})
+			}, nil, Hooks{})
 			assert.NoError(t, err)
 			// The session's shedder bypass must agree with the local-reply decision.
 			repliedLocally := !tc.discard && tc.wantExpectation == query.NoReply
@@ -573,5 +574,67 @@ func TestPingShortcutBoundaries(t *testing.T) {
 				}, InvalidateUnnamedPreparedStmt: true}, action)
 			}
 		})
+	}
+}
+
+func TestSharedReadClassification(t *testing.T) {
+	for _, mode := range []struct {
+		name              string
+		dynamic, fallback bool
+	}{
+		{name: "disabled"}, {name: "dynamic", dynamic: true},
+		{name: "fallback", fallback: true}, {name: "both", dynamic: true, fallback: true},
+	} {
+		for _, test := range []struct {
+			name                                         string
+			message                                      func() pgproto3.FrontendMessage
+			stmtName, stmtSQL                            string
+			prepared, autoCached, read, unknown, invalid bool
+		}{
+			{name: "query", message: func() pgproto3.FrontendMessage { return &pgproto3.Query{String: "SELECT 1"} }, read: true},
+			{name: "write", message: func() pgproto3.FrontendMessage { return &pgproto3.Query{String: "DELETE FROM users"} }},
+			{name: "invalid", message: func() pgproto3.FrontendMessage { return &pgproto3.Query{String: "SELECT ("} }, invalid: true},
+			{name: "unnamed parse", message: func() pgproto3.FrontendMessage { return &pgproto3.Parse{Query: "SELECT $1::int"} }, read: true},
+			{name: "named parse", message: func() pgproto3.FrontendMessage { return &pgproto3.Parse{Name: "stmt", Query: "SELECT $1::int"} }, prepared: true, read: true},
+			{name: "auto cached parse", message: func() pgproto3.FrontendMessage { return &pgproto3.Parse{Query: "SELECT $1::int"} }, prepared: true, autoCached: true, read: true},
+			{name: "named bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{PreparedStatement: "stmt"} }, stmtName: "stmt", stmtSQL: "SELECT 1", prepared: true, read: true},
+			{name: "named write bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{PreparedStatement: "stmt"} }, stmtName: "stmt", stmtSQL: "DELETE FROM users", prepared: true},
+			{name: "unnamed bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{} }, stmtSQL: "SELECT 1", prepared: true, read: true},
+			{name: "unnamed write bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{} }, stmtSQL: "DELETE FROM users", prepared: true},
+			{name: "auto cached bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{} }, stmtSQL: "SELECT 1", prepared: true, autoCached: true, read: true},
+			{name: "named describe", message: func() pgproto3.FrontendMessage { return &pgproto3.Describe{ObjectType: 'S', Name: "stmt"} }, stmtName: "stmt", stmtSQL: "SELECT 1", prepared: true, read: true},
+			{name: "unnamed describe", message: func() pgproto3.FrontendMessage { return &pgproto3.Describe{ObjectType: 'S'} }, stmtSQL: "SELECT 1", prepared: true, read: true},
+			{name: "unknown named bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{PreparedStatement: "missing"} }, prepared: true, unknown: true},
+			{name: "unknown unnamed bind", message: func() pgproto3.FrontendMessage { return &pgproto3.Bind{} }, prepared: true, unknown: true},
+			{name: "portal describe", message: func() pgproto3.FrontendMessage { return &pgproto3.Describe{ObjectType: 'P'} }, prepared: true, unknown: true},
+		} {
+			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
+				state := State{DynamicRoutingEnabled: mode.dynamic, ReadFallbackEnabled: mode.fallback, AutoPreparedStmtsEnabled: test.autoCached, PreparedStatements: prepared.CreateProxyPreparedStmtsState(nil)}
+				var unnamedStmt prepared.PreparedStatement
+				if test.stmtSQL != "" {
+					stmt := CreateProxyPreparedStmt(test.stmtName, test.stmtSQL, nil, test.autoCached)
+					if stmt.IsProxyNamedPreparedStmt() {
+						assert.NoError(t, state.PreparedStatements.AddConfirmedNamedStmt(stmt))
+					} else {
+						unnamedStmt = stmt
+					}
+				}
+				parses, failed := 0, 0
+				action, err := DecideClientMessageAction(test.message(), state, unnamedStmt, Hooks{
+					QueryParseFinished:        func(string, PGQueryProtocolType, time.Duration) { parses++ },
+					QueryClassificationFailed: func(string, PGQueryProtocolType, error) { failed++ },
+				})
+				assert.NoError(t, err)
+				classify := !test.unknown && (mode.fallback || (mode.dynamic && !test.prepared))
+				wantParses := 0
+				if classify {
+					wantParses = 1
+				}
+				assert.Equal(t, wantParses, parses, "both modes must share one classifier call")
+				assert.Equal(t, classify && mode.dynamic && test.read, action.HandleReadQuery)
+				assert.Equal(t, classify && mode.fallback && test.read, action.HandleReadFallback)
+				assert.Equal(t, classify && test.invalid, failed == 1)
+			})
+		}
 	}
 }

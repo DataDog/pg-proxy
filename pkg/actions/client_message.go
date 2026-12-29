@@ -43,6 +43,8 @@ type ClientMessageAction struct {
 	// If HandleReadQuery is true, the SessionLink may acquire a connection with either a state
 	// with which read traffic is distributed or a replica pool of a state's cluster
 	HandleReadQuery bool
+	// HandleReadFallback permits a classified read to use the synchronous standby.
+	HandleReadFallback bool
 	// If AfterFlushAction is not nil and FlushPostgres is true, it will first flush all buffered messages to PG and then execute this action.
 	// This is useful for sending ReplyMsgsToClient after processing all previously received messages.
 	AfterFlushAction *ClientMessageAction
@@ -111,6 +113,7 @@ type State struct {
 	DiscardUntilSync         bool
 	HasLink                  bool
 	DynamicRoutingEnabled    bool
+	ReadFallbackEnabled      bool
 	AutoPreparedStmtsEnabled bool
 	PreparedStatements       prepared.PreparedStatementState
 }
@@ -138,7 +141,7 @@ type Hooks struct {
 
 // DecideClientMessageAction returns the set of actions to take to handle a message received
 // from a client to their Session. (See ClientMessageAction docs for the set of actions.)
-func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks Hooks) (ClientMessageAction, error) {
+func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, unnamedStmt prepared.PreparedStatement, hooks Hooks) (ClientMessageAction, error) {
 	if ShouldDiscardUntilSync(state.DiscardUntilSync, msg) {
 		return ClientMessageAction{DiscardUntilSync: state.DiscardUntilSync}, nil
 	}
@@ -212,6 +215,10 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 			if proxyPreparedStmt.IsAutoCachedStmt() {
 				action.AfterFlushAction.UpdateAutoCachedUnnamedPreparedStmt = proxyPreparedStmt
 			}
+			return action, nil
+		}
+		if state.ReadFallbackEnabled {
+			action = classifyClientQuery(m.Query, ExtendedQueryProtocol, action, state, hooks)
 		}
 		return action, nil
 
@@ -229,7 +236,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
-			return action, nil
+			return classifyPreparedQuery(unnamedStmt, action, state, hooks), nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
 		if errorAction != nil {
@@ -238,7 +245,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 		m.Name = proxyName
 		action.CheckExistingPreparedStmt = stmt
-		return action, nil
+		return classifyPreparedQuery(stmt, action, state, hooks), nil
 
 	case *pgproto3.Close:
 		// It is not an error to issue Close against a nonexistent statement or portal name, so do not need to check
@@ -265,7 +272,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		clientName := m.PreparedStatement
 		if state.UsesUnnamedStmt(clientName) {
 			action.EnsureUnnamedPreparedStmt = true
-			return action, nil
+			return classifyPreparedQuery(unnamedStmt, action, state, hooks), nil
 		}
 		proxyName, stmt, errorAction := FindPotentiallyExistingPreparedStatement(clientName, state.PreparedStatements)
 		if errorAction != nil {
@@ -274,7 +281,7 @@ func DecideClientMessageAction(msg pgproto3.FrontendMessage, state State, hooks 
 		}
 		m.PreparedStatement = proxyName
 		action.CheckExistingPreparedStmt = stmt
-		return action, nil
+		return classifyPreparedQuery(stmt, action, state, hooks), nil
 
 	case *pgproto3.Execute:
 		// TODO: in theory, we could validate that the SessionLink actually has the expected portal bind setup
@@ -319,10 +326,19 @@ func handleClientQuery(msg pgproto3.FrontendMessage, sql string, protocol PGQuer
 			&pgproto3.ReadyForQuery{TxStatus: 'I'},
 		}}, nil
 	}
-	// Only parse the query if dynamic routing is enabled, as we only use the parsing result
-	// to determine if it's a read query for routing purposes
-	if !state.DynamicRoutingEnabled {
-		return action, nil
+	return classifyClientQuery(sql, protocol, action, state, hooks), nil
+}
+
+func classifyPreparedQuery(stmt prepared.PreparedStatement, action ClientMessageAction, state State, hooks Hooks) ClientMessageAction {
+	if !state.ReadFallbackEnabled || stmt == nil {
+		return action
+	}
+	return classifyClientQuery(stmt.GetSQLQuery(), ExtendedQueryProtocol, action, state, hooks)
+}
+
+func classifyClientQuery(sql string, protocol PGQueryProtocolType, action ClientMessageAction, state State, hooks Hooks) ClientMessageAction {
+	if !state.DynamicRoutingEnabled && !state.ReadFallbackEnabled {
+		return action
 	}
 
 	start := time.Now()
@@ -338,13 +354,14 @@ func handleClientQuery(msg pgproto3.FrontendMessage, sql string, protocol PGQuer
 		} else {
 			pgproxy.Logger().Warn("query classification failed", "error", err, "query", sql)
 		}
-		return action, nil
+		return action
 	}
 	if hooks.QueryClassified != nil {
 		hooks.QueryClassified(sql, protocol, classification)
 	}
-	action.HandleReadQuery = classification.ReadOnly
-	return action, nil
+	action.HandleReadQuery = state.DynamicRoutingEnabled && classification.ReadOnly
+	action.HandleReadFallback = state.ReadFallbackEnabled && classification.ReadOnly
+	return action
 }
 
 // sessionMarks converts a scanner verdict to the marks a link records. source is

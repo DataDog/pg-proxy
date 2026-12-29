@@ -802,3 +802,10 @@ func TestQueuedAdmissionFollowsBackendReplacement(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, buildReadyForQueryIdleMessage(), ready)
 }
+
+func (*namedBackend) ReadFallbackRequired() bool { return false }
+
+func (b *replaceableBackend) ReadFallbackRequired() bool {
+	current, _ := b.get()
+	return current.ReadFallbackRequired()
+}

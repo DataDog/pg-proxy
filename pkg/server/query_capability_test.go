@@ -128,3 +128,5 @@ func (b *queryCapabilityBackend) Checkout(context.Context, session.LinkRequest) 
 	}()
 	return session.AcquiredLink{Link: link.NewFrontendLink(pgproto3.NewFrontend(proxy, proxy))}, nil
 }
+
+func (*queryCapabilityBackend) ReadFallbackRequired() bool { return false }

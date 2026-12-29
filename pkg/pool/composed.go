@@ -255,3 +255,9 @@ func DialConfigResolver(p Pool) func() (*pgxpool.Config, error) {
 		return nil
 	}
 }
+
+// StandbySource exposes standby support from the direct pool.
+func (p *FallbackPool) StandbySource() StandbySource { return StandbySourceFor(p.Direct) }
+
+// StandbySource exposes standby support from the direct pool.
+func (p *DirectOnlyPool) StandbySource() StandbySource { return StandbySourceFor(p.Direct) }

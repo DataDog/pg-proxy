@@ -32,6 +32,16 @@ A client session can remain open longer than a transaction. Transaction pooling 
 
 An unfinished transaction also matters during shutdown because it can prevent a session and its backend connection from closing within `proxy.shutdown_grace_period`.
 
+## Synchronous standby read pools
+
+For library integrations that enable `PGKPoolConfig.SyncStandby`, parser-confirmed read-only queries use the eligible synchronous standby even while the primary is healthy. This classification is independent of dynamic routing and runs before acquiring a new link. Writes, unclassified SQL, and ordinary read-write transactions use the primary. Already-held links remain pinned through their normal transaction boundary. If no standby qualifies, the read uses the primary path.
+
+Selection requires a single named synchronous standby, complete SQL metadata, `remote_apply` on both instances, and standby replay at or beyond the sampled primary flush position. The primary baseline refreshes while a unique leader is healthy and is retained through an outage. These sampled checks do not prove current membership or consistency through every failover race.
+
+Primary recovery keeps eligible reads on the standby. When the standby promotes, new checkouts use the current primary until another standby qualifies. Recovery and promotion keep the dedicated standby pool open, and existing links finish their transactions normally. Idle and lifetime limits continue to age out retained connections. The regular primary pool and the dedicated standby pool remain separate. A different selected standby replaces the retained pool; an explicit pool reset or backend shutdown closes it.
+
+Continuous standby reads compete with WAL replay for resources and can encounter replay conflicts. With `remote_apply`, slower replay can also delay write acknowledgements on the primary. This option uses the embedding application's pool limits; it adds no separate read-concurrency cap or timeout and does not change PostgreSQL's replay-conflict settings.
+
 ## Session state belongs to the backend
 
 When a backend connection goes back to the pool, the proxy can reset it with `RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL`, so settings from one client do not leak to the next. By default it does so on every release; [session reset modes](#session-reset-modes) can skip it. If the reset fails or takes longer than 5 seconds, the proxy closes that connection instead of reusing it. A connection released in the middle of a protocol exchange, such as an unfinished `COPY`, is also closed.

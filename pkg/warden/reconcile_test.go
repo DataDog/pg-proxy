@@ -959,3 +959,5 @@ func TestReconcilerRebuildKeepsClusterChangeRemap(t *testing.T) {
 
 	assert.Equal(t, sessionBackend(t, runtime, "reads"), active.current())
 }
+
+func (*rebuildBackend) ReadFallbackRequired() bool { return false }
