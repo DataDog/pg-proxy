@@ -284,7 +284,7 @@ func TestAttemptTLSUpgrade(t *testing.T) {
 			errChan := make(chan error, 1)
 			go func() {
 				defer client.Close()
-				_, message, upgradeErr := engine.attemptTLSUpgrade(client)
+				_, message, upgradeErr := engine.attemptTLSUpgrade(ctx, client)
 				messageChan <- message
 				errChan <- upgradeErr
 			}()
@@ -371,7 +371,7 @@ func TestLoadSheddingConnectionRejectionSSL(t *testing.T) {
 		reply, _ := io.ReadAll(client)
 		replyChan <- reply
 	}()
-	handleLoadSheddingRejection(server)
+	handleLoadSheddingRejection(t.Context(), server)
 	assert.Equal(t, []byte("N"), <-replyChan)
 }
 
@@ -381,7 +381,7 @@ func TestLoadSheddingConnectionRejectionDoesNotBlockWithoutStartupBytes(t *testi
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleLoadSheddingRejection(server)
+		handleLoadSheddingRejection(t.Context(), server)
 	}()
 	select {
 	case <-done:

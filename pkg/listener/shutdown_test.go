@@ -7,6 +7,7 @@ package listener
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"testing"
@@ -70,14 +71,56 @@ func TestShutdownWaitsForAcceptedStartupToRegister(t *testing.T) {
 	})
 }
 
+func TestShutdownCancelsTLSCertificateLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		engine, _, _, err := newTestListener(ctx)
+		require.NoError(t, err)
+		require.NoError(t, engine.Close())
+		server, client := net.Pipe()
+		defer client.Close()
+		ln := &shutdownTestListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+		ln.conns <- server
+		engine.ln = ln
+
+		started := make(chan struct{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+		engine.cfg.TLSConfig = &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			close(started)
+			select {
+			case <-hello.Context().Done():
+				return nil, hello.Context().Err()
+			case <-unblock:
+				return nil, context.Canceled
+			}
+		}}
+		done := make(chan error, 1)
+		go func() { done <- engine.Run() }()
+		requestSSL(t, client, 'S')
+		go func() { _ = tls.Client(client, &tls.Config{ServerName: "localhost"}).HandshakeContext(t.Context()) }()
+		<-started
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("shutdown is still waiting on the TLS certificate lookup")
+		}
+	})
+}
+
 func TestShutdownClosesBlockedStartupImmediately(t *testing.T) {
-	for _, phase := range []string{"read", "write"} {
+	for _, phase := range []string{"read", "write", "load-shed read"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				engine, admission, _, err := newTestListener(ctx)
+				engine, admission, shedder, err := newTestListener(ctx)
 				require.NoError(t, err)
+				shedder.active.Store(phase == "load-shed read")
 				require.NoError(t, engine.Close())
 				server, client := net.Pipe()
 				defer client.Close()

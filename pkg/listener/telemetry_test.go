@@ -84,7 +84,7 @@ func TestListenerConnectionAttemptMetrics(t *testing.T) {
 
 	ssl, err := (&pgproto3.SSLRequest{}).Encode(nil)
 	require.NoError(t, err)
-	handleLoadSheddingRejection(newBufferConn(ssl))
+	handleLoadSheddingRejection(t.Context(), newBufferConn(ssl))
 
 	admission.RegisterService("limited", 0)
 	rejected := newBufferConn(nil)
