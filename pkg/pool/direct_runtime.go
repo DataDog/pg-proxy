@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -66,6 +67,25 @@ func (r *DirectRuntime) State() *DirectState { return r.state }
 
 // Done closes when ClosePools completes.
 func (r *DirectRuntime) Done() <-chan struct{} { return r.done }
+
+// PhysicalMaxConns sums the capacities eligible for round-robin checkout.
+// Snapshot the healthy addresses without advancing the selection cursor.
+func (r *DirectRuntime) PhysicalMaxConns() int32 {
+	var total int64
+	for _, address := range r.state.HealthyAddresses() {
+		instance, ok := r.state.Load(address)
+		if !ok {
+			continue
+		}
+		if stat := instance.Stat(); stat != nil {
+			total += int64(stat.MaxConns())
+			if total >= math.MaxInt32 {
+				return math.MaxInt32
+			}
+		}
+	}
+	return int32(total)
+}
 
 // AcquireConnection selects a healthy instance and checks out a connection.
 func (r *DirectRuntime) AcquireConnection(ctx context.Context) (*pgxpool.Conn, error) {

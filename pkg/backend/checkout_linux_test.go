@@ -9,8 +9,11 @@ package backend
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -31,12 +34,35 @@ func TestAcquireReplacesDisconnectedIdleBackend(t *testing.T) {
 
 func disconnectedPool(t *testing.T, size int32) *pgxpool.Pool {
 	t.Helper()
+	return disconnectedPoolWithTLS(t, size, false)
+}
+
+func TestCheckoutReplacesDisconnectedTLSBackend(t *testing.T) {
+	physical := disconnectedPoolWithTLS(t, 1, true)
+	next, err := pool.AcquireLive(t.Context(), pool.NewPGXPool(physical, pool.PGXHooks{}))
+	require.NoError(t, err)
+	defer next.Release()
+	require.IsType(t, (*tls.Conn)(nil), next.Conn().PgConn().Conn())
+	require.EqualValues(t, 2, physical.Stat().NewConnsCount())
+}
+
+func disconnectedPoolWithTLS(t *testing.T, size int32, useTLS bool) *pgxpool.Pool {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	cfg, err := pgxpool.ParseConfig("postgres://test@" + ln.Addr().String() + "/test?sslmode=disable")
 	if err != nil {
 		_ = ln.Close()
 		t.Fatal(err)
+	}
+	var serverTLS *tls.Config
+	if useTLS {
+		// Reuse the standard library's loopback certificate and trust roots.
+		server := httptest.NewTLSServer(nil)
+		serverTLS = server.TLS.Clone()
+		cfg.ConnConfig.TLSConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		cfg.ConnConfig.TLSConfig.ServerName = "127.0.0.1"
+		server.Close()
 	}
 	cfg.MaxConns = size
 	// Keep the test independent of pgx's one-second idle ping threshold.
@@ -59,6 +85,20 @@ func disconnectedPool(t *testing.T, size int32) *pgxpool.Pool {
 			defer peer.Close()
 			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
 			be := pgproto3.NewBackend(peer, peer)
+			if useTLS {
+				msg, err := be.ReceiveStartupMessage()
+				if err != nil {
+					return
+				}
+				if _, ok := msg.(*pgproto3.SSLRequest); !ok {
+					return
+				}
+				if _, err = peer.Write([]byte{'S'}); err != nil {
+					return
+				}
+				peer = tls.Server(peer, serverTLS)
+				be = pgproto3.NewBackend(peer, peer)
+			}
 			if _, err = be.ReceiveStartupMessage(); err != nil {
 				return
 			}
@@ -99,6 +139,9 @@ func disconnectedPool(t *testing.T, size int32) *pgxpool.Pool {
 		be := pgproto3.NewBackend(peer, peer)
 		be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "57P01", Message: "terminating connection"})
 		require.NoError(t, be.Flush())
+		if encrypted, ok := peer.(*tls.Conn); ok {
+			peer = encrypted.NetConn()
+		}
 		require.NoError(t, peer.(*net.TCPConn).CloseWrite())
 		require.Eventually(t, probe.IsDisconnected, time.Second, time.Millisecond)
 	}
@@ -147,7 +190,7 @@ func checkDisconnectedBackend(t *testing.T, route string) {
 	require.EqualValues(t, size+1, p.Stat().NewConnsCount())
 	healthy := next.Conn()
 	next.Release()
-	reused, err := acquireLive(ctx, target)
+	reused, err := pool.AcquireLive(ctx, target)
 	require.NoError(t, err)
 	defer reused.Release()
 	require.Same(t, healthy, reused.Conn())
@@ -194,7 +237,7 @@ func TestDisconnectedDirectCheckoutFallsBackToHealthyPrimary(t *testing.T) {
 			failures++
 		}},
 	}
-	next, err := acquireLive(ctx, wrappedFallback{p})
+	next, err := pool.AcquireLive(ctx, wrappedFallback{p})
 	if next != nil {
 		defer next.Release()
 	}
@@ -219,7 +262,7 @@ func TestDirectRetryUsesOwnCapacity(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	next, err := acquireLive(ctx, p)
+	next, err := pool.AcquireLive(ctx, p)
 	require.NoError(t, err)
 	defer next.Release()
 	require.EqualValues(t, 3, direct.Stat().NewConnsCount())
@@ -234,7 +277,7 @@ func TestDirectExhaustionLeavesPrimaryRetryBudgetIntact(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	next, err := acquireLive(ctx, p)
+	next, err := pool.AcquireLive(ctx, p)
 	require.NoError(t, err)
 	defer next.Release()
 	require.EqualValues(t, 2, primary.Stat().NewConnsCount())
@@ -250,16 +293,79 @@ func TestCanceledDirectRetrySkipsPrimary(t *testing.T) {
 			t.Fatal("primary used after cancellation")
 			return nil, nil
 		}},
+		Hooks: pool.FallbackHooks{DirectAcquireFailed: func(error) { t.Fatal("reported caller cancellation as a direct failure") }},
 		Direct: checkoutDirect{acquire: func(ctx context.Context) (*pgxpool.Conn, error) {
 			c, err := direct.Acquire(ctx)
 			cancel()
 			return c, err
 		}},
 	}
-	next, err := acquireLive(ctx, p)
+	next, err := pool.AcquireLive(ctx, p)
 	if next != nil {
 		defer next.Release()
 	}
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, next)
+}
+
+type guardedFallback struct {
+	*pool.FallbackPool
+	denied error
+}
+
+func (p guardedFallback) Acquire(context.Context) (*pgxpool.Conn, error) {
+	return nil, p.denied
+}
+
+func TestCheckoutPreservesWrapperAdmission(t *testing.T) {
+	denied := errors.New("denied by wrapper")
+	fallback := &pool.FallbackPool{Primary: &fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) {
+		return nil, errors.New("unexpected primary checkout")
+	}}}
+	runtime := newTestRuntimeWithPools(guardedFallback{fallback, denied}, nil)
+	_, _, err := runtime.AcquireConnection(t.Context(), false, time.Time{})
+	require.ErrorIs(t, err, denied)
+}
+
+type checkoutInstance struct {
+	pool.PostgresInstance
+	physical *pgxpool.Pool
+}
+
+func (i checkoutInstance) AcquireConnection(ctx context.Context) (*pgxpool.Conn, error) {
+	return i.physical.Acquire(ctx)
+}
+func (i checkoutInstance) Stat() *pgxpool.Stat { return i.physical.Stat() }
+
+func TestCheckoutFixedReplicaCapacity(t *testing.T) {
+	physical := disconnectedPool(t, 3)
+	replica, err := pool.NewReplicaPool(pool.ReplicaPoolConfig{
+		PhysicalMaxConns: 3,
+		NewBasePool:      func() (pool.ConnectionPool, error) { return physical, nil },
+	})
+	require.NoError(t, err)
+	defer replica.ClosePools()
+	p := &pool.FallbackPool{Direct: replica, Primary: &fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) {
+		return nil, errors.New("premature primary fallback")
+	}}}
+	next, err := pool.AcquireLive(t.Context(), p)
+	require.NoError(t, err)
+	defer next.Release()
+	require.EqualValues(t, 4, physical.Stat().NewConnsCount())
+}
+
+func TestCheckoutDirectRuntimeCapacity(t *testing.T) {
+	physical := disconnectedPool(t, 3)
+	direct := pool.NewDirectRuntime(pool.DirectRuntimeConfig{})
+	other := disconnectedPool(t, 3)
+	direct.State().Store("db", checkoutInstance{physical: physical})
+	direct.State().Store("other", checkoutInstance{physical: other})
+	direct.State().Store("unhealthy", checkoutInstance{physical: other})
+	direct.State().SetHealthyAddresses([]string{"db", "other"})
+	require.EqualValues(t, 6, direct.PhysicalMaxConns())
+	p := &pool.DirectOnlyPool{Direct: direct}
+	next, err := pool.AcquireLive(t.Context(), p)
+	require.NoError(t, err)
+	defer next.Release()
+	require.EqualValues(t, 7, physical.Stat().NewConnsCount()+other.Stat().NewConnsCount())
 }

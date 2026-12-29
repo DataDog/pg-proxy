@@ -16,6 +16,7 @@ import (
 
 // PGXHooks adapt single-pool events to host telemetry.
 type PGXHooks struct {
+	// Acquired observes each physical acquisition, including replacement attempts.
 	Acquired func(error)
 }
 
@@ -105,28 +106,23 @@ type FallbackPool struct {
 
 // Acquire tries the direct pool before the primary pool.
 func (p *FallbackPool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	return p.AcquireWith(ctx, func(ctx context.Context, candidate Pool) (*pgxpool.Conn, error) {
-		return candidate.Acquire(ctx)
-	})
-}
-
-// AcquireWith applies the checkout policy independently to each route. A
-// rejected direct checkout must reach the fallback decision before returning
-// to the caller, even if the underlying pool reported success.
-func (p *FallbackPool) AcquireWith(ctx context.Context, acquire func(context.Context, Pool) (*pgxpool.Conn, error)) (*pgxpool.Conn, error) {
+	// Discard stale connections before deciding whether to fall back.
+	// Each route has its own retry budget.
 	if p.Direct != nil {
-		conn, err := acquire(ctx, &DirectOnlyPool{Direct: p.Direct})
+		conn, err := AcquireLive(ctx, &DirectOnlyPool{Direct: p.Direct})
 		if err == nil {
 			return conn, nil
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if p.Hooks.DirectAcquireFailed != nil {
+		// Report timeouts, but do not attribute caller cancellation to
+		// the direct pool. Neither case should start another checkout.
+		if ctx.Err() != context.Canceled && p.Hooks.DirectAcquireFailed != nil {
 			p.Hooks.DirectAcquireFailed(err)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
-	return acquire(ctx, p.Primary)
+	return AcquireLive(ctx, p.Primary)
 }
 
 // ExportStats exports both underlying pools.
