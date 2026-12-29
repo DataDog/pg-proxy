@@ -95,11 +95,9 @@ func TestSyncStandbyFallbackAndRecovery(t *testing.T) {
 		pools = append(pools, physical)
 		return physical
 	})
-	require.Nil(t, selectStandby(p), "healthy leader always wins")
-	require.Empty(t, pools, "healthy traffic creates no standby pool")
-	h.loseLeader()
 	standby := selectStandby(p)
-	require.NotNil(t, standby)
+	require.NotNil(t, standby, "healthy-primary reads also select the standby")
+	h.loseLeader()
 	require.Same(t, standby, selectStandby(p))
 	_, err := standby.Acquire(context.Background())
 	require.NoError(t, err)
@@ -110,7 +108,7 @@ func TestSyncStandbyFallbackAndRecovery(t *testing.T) {
 
 	h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
 	_ = p.Setup()
-	require.Nil(t, selectStandby(p))
+	require.Same(t, standby, selectStandby(p), "primary recovery keeps reads on the standby")
 	select {
 	case <-pools[0].closed:
 		t.Fatal("leader recovery closed the standby pool")
@@ -213,9 +211,10 @@ func TestSyncStandbyRejectsIncompleteOrAmbiguousEvidence(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := &standbyHealthFixture{snapshot: standbyTestHealth()}
 			p := newStandbyTestPGK(t, h, func(string) pool.Pool { t.Fatal("created ineligible standby pool"); return nil })
-			h.loseLeader()
 			h.update(change)
-			require.Nil(t, selectStandby(p))
+			require.Nil(t, selectStandby(p), "incomplete standby evidence prevents healthy-primary routing")
+			h.loseLeader()
+			require.Nil(t, selectStandby(p), "incomplete standby evidence also prevents outage routing")
 		})
 	}
 }
@@ -251,6 +250,7 @@ func TestSyncStandbyRequiresValidPrimaryBaseline(t *testing.T) {
 			h := &standbyHealthFixture{snapshot: standbyTestHealth()}
 			h.update(test.change)
 			p := newStandbyTestPGK(t, h, func(string) pool.Pool { t.Fatal("created ineligible standby pool"); return nil })
+			require.Nil(t, selectStandby(p), "invalid primary evidence also prevents healthy-primary routing")
 			h.loseLeader()
 			h.update(func(s *pool.HealthStateSnapshot) {
 				x := s.Health["192.0.2.2"]
@@ -272,21 +272,37 @@ func TestSingleSyncStandbyName(t *testing.T) {
 	}
 }
 
-func TestSyncStandbyRecoveryDuringAcquire(t *testing.T) {
-	h := &standbyHealthFixture{snapshot: standbyTestHealth()}
-	physical := &standbyTestPool{closed: make(chan struct{}), acquire: func(context.Context) (*pgxpool.Conn, error) {
-		h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
-		return nil, nil
-	}}
-	p := newStandbyTestPGK(t, h, func(string) pool.Pool { return physical })
-	primary := &pool.FallbackPool{Direct: p, Primary: &fakePool{}}
-	r := New(Config{Primary: primary})
-	h.loseLeader()
-	_, selected, _, rerouted, err := r.acquireForCheckout(context.Background(), session.LinkRequest{ForReadQuery: true, ForReadFallback: true})
-	require.NoError(t, err)
-	require.False(t, rerouted)
-	require.Same(t, primary, selected)
-	require.False(t, r.ReadFallbackRequired())
+func TestSyncStandbyRoleChangeDuringAcquire(t *testing.T) {
+	for _, promoted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "primary recovers", true: "standby promotes"}[promoted], func(t *testing.T) {
+			h := &standbyHealthFixture{snapshot: standbyTestHealth()}
+			physical := &standbyTestPool{closed: make(chan struct{}), acquire: func(context.Context) (*pgxpool.Conn, error) {
+				h.update(func(s *pool.HealthStateSnapshot) {
+					if promoted {
+						b := s.Health["192.0.2.2"]
+						b.Healthy, b.SQLResult.InRecovery = true, false
+						s.Health["192.0.2.2"] = b
+					} else {
+						s.Health = standbyTestHealth().Health
+					}
+				})
+				return nil, nil
+			}}
+			p := newStandbyTestPGK(t, h, func(string) pool.Pool { return physical })
+			primary := &pool.FallbackPool{Direct: p, Primary: &fakePool{}}
+			r := New(Config{Primary: primary})
+			h.loseLeader()
+			_, selected, _, rerouted, err := r.acquireForCheckout(context.Background(), session.LinkRequest{ForReadQuery: true, ForReadFallback: true})
+			require.NoError(t, err)
+			require.Equal(t, !promoted, rerouted)
+			if promoted {
+				require.Same(t, primary, selected)
+			} else {
+				require.Same(t, physical, selected)
+			}
+			require.True(t, r.ReadFallbackRequired())
+		})
+	}
 }
 
 func TestSyncStandbyConcurrentRecovery(t *testing.T) {
@@ -309,7 +325,7 @@ func TestSyncStandbyConcurrentRecovery(t *testing.T) {
 	}
 	h.update(func(s *pool.HealthStateSnapshot) { s.Health = standbyTestHealth().Health })
 	wg.Wait()
-	require.False(t, r.ReadFallbackRequired())
+	require.True(t, r.ReadFallbackRequired())
 	assert.LessOrEqual(t, created.Load(), int32(1))
 }
 
@@ -328,7 +344,7 @@ func TestSyncStandbyRecoveryReplacesPrimaryBaseline(t *testing.T) {
 		b.SQLResult.Metadata.SynchronousStandbyNames = `"leader-a"`
 		s.Health["192.0.2.1"], s.Health["192.0.2.2"] = a, b
 	})
-	require.Nil(t, selectStandby(p))
+	require.NotNil(t, selectStandby(p), "healthy-primary routing uses the replacement primary's settings")
 	h.update(func(s *pool.HealthStateSnapshot) { s.Health["192.0.2.2"] = pool.InstanceHealth{} })
 	require.NotNil(t, selectStandby(p), "a new outage uses the replacement primary's settings")
 }

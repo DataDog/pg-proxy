@@ -105,16 +105,15 @@ A high waiting count together with an acquired count near the pool maximum sugge
 
 Backend pool metrics use `database` for the configured backend name and `database_cluster` for the cluster key. Session metrics describe the client-facing logical database. Account for proxy instances and `direct_pool` when aggregating pool gauges.
 
-## Synchronous standby read fallback
+## Synchronous standby reads
 
-The opt-in library fallback emits `datadog.pg_proxy.sessions.sync_standby_fallback`
+The opt-in library routing emits `datadog.pg_proxy.sessions.sync_standby_fallback`
 through the process-wide client, tagged with `database`, `database_cluster`,
 `outcome:used` or `outcome:not_used`, and a bounded `reason`:
 
 | `reason` | Meaning |
 | --- | --- |
 | `eligible` | The read acquired a standby connection and successfully constructed its session link (`outcome:used`). This does not assert that SQL execution succeeded. |
-| `leader_healthy` | The leader recovered before standby checkout finished. |
 | `primary_metadata_missing`, `primary_wal_missing` | No complete cached primary observation or flush position is available. |
 | `primary_not_retained`, `primary_not_remote_apply` | The cached primary is outside retained discovery or does not use `remote_apply`. |
 | `sync_standby_names_unsupported` | Synchronous membership is empty, ambiguous, or outside the experiment's supported single-name syntax. |
@@ -127,11 +126,11 @@ through the process-wide client, tagged with `database`, `database_cluster`,
 | `disabled` | The standby source became unavailable before checkout. |
 
 The counter records one outcome for each parser-confirmed read requesting a new
-fallback checkout while the leader is unhealthy. Writes, unclassified SQL,
-already-held links, and ordinary healthy-leader checkouts are excluded. Reads
-are classified during an outage even when no standby qualifies, so rejected
-fallbacks remain observable. The normal primary path may still serve a read
-counted as `not_used`.
+synchronous standby checkout, including while the primary is healthy. Writes,
+unclassified SQL, and already-held links are excluded. Reads are classified even
+when no standby qualifies, so rejected standby routes remain observable. The
+normal primary path may still serve a read counted as `not_used`. The metric's
+`sync_standby_fallback` name is retained for compatibility.
 
 For `not_used`, a warning includes the cluster, reason, and any acquisition or
 link-setup error. Warnings are limited to one per second per backend; every

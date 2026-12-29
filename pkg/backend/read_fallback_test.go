@@ -35,12 +35,15 @@ func TestCheckoutReadFallback(t *testing.T) {
 	for _, test := range []struct {
 		name                        string
 		eligible, recovered, racing bool
+		disabled                    bool
 		standby                     bool
 	}{
 		{name: "read during outage", eligible: true, standby: true},
+		{name: "read while primary healthy", eligible: true, recovered: true, standby: true},
 		{name: "writes stay primary"},
-		{name: "recovered before checkout", eligible: true, recovered: true},
-		{name: "recovered during acquire", eligible: true, racing: true},
+		{name: "writes while primary healthy", recovered: true},
+		{name: "recovered during acquire", eligible: true, racing: true, standby: true},
+		{name: "disabled", eligible: true, disabled: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			primaryCalls, standbyCalls := 0, 0
@@ -54,11 +57,14 @@ func TestCheckoutReadFallback(t *testing.T) {
 			}}
 			pgk := newStandbyTestPGK(t, h, func(string) pool.Pool { return standby })
 			primary := &readFallbackTestPool{fakePool: fakePool{acquire: func(context.Context) (*pgxpool.Conn, error) { primaryCalls++; return nil, nil }}, source: pgk}
+			if test.disabled {
+				primary.source = nil
+			}
 			if !test.recovered {
 				h.loseLeader()
 			}
 			r := New(Config{Primary: primary, LinkFactory: func(*pgxpool.Conn, link.Options) (link.Link, error) { return nil, nil }})
-			assert.Equal(t, !test.recovered, r.ReadFallbackRequired())
+			assert.Equal(t, !test.disabled, r.ReadFallbackRequired())
 			acquired, err := r.Checkout(context.Background(), session.LinkRequest{ForReadQuery: test.eligible, ForReadFallback: test.eligible})
 			require.NoError(t, err)
 			assert.Equal(t, test.standby, acquired.Meta.Rerouted)
@@ -106,7 +112,7 @@ func TestStandbyFallbackMetricsAndReasons(t *testing.T) {
 		}},
 		{name: "acquisition failure", reason: "acquire_failed", acquireErr: errors.New("unavailable")},
 		{name: "link setup failure", reason: "link_setup_failed", setupError: true},
-		{name: "leader recovered", reason: "leader_healthy", recovery: true},
+		{name: "leader recovered", reason: "eligible", recovery: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			metrics := &recordingMetrics{}

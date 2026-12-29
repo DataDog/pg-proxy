@@ -26,8 +26,8 @@ type readFallbackTestBackend struct {
 
 func (b *readFallbackTestBackend) ReadFallbackRequired() bool { return b.required.Load() }
 
-func TestReadFallbackClassifiesOnlyDuringOutage(t *testing.T) {
-	for _, unhealthy := range []bool{false, true} {
+func TestReadFallbackClassifiesWhenEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
 		for _, test := range []struct {
 			name    string
 			message pgproto3.FrontendMessage
@@ -51,13 +51,13 @@ func TestReadFallbackClassifiesOnlyDuringOutage(t *testing.T) {
 			{name: "unnamed write bind", message: &pgproto3.Bind{}, stmtSQL: "DELETE FROM users"},
 			{name: "named describe", message: &pgproto3.Describe{ObjectType: 'S', Name: "client_stmt"}, stmtSQL: "SELECT 1", read: true},
 		} {
-			t.Run(test.name+map[bool]string{false: "/healthy", true: "/outage"}[unhealthy], func(t *testing.T) {
+			t.Run(test.name+map[bool]string{false: "/disabled", true: "/enabled"}[enabled], func(t *testing.T) {
 				var requests []LinkRequest
 				b := &readFallbackTestBackend{namedBackend: &namedBackend{name: "primary", acquire: func(_ context.Context, request LinkRequest) (link.Link, error) {
 					requests = append(requests, request)
 					return &testLink{}, nil
 				}}}
-				b.required.Store(unhealthy)
+				b.required.Store(enabled)
 				metrics := &recordingSessionMetrics{}
 				s := New(Config{Context: context.Background(), Client: &testClient{}, Backend: struct{ Backend }{b}, Metrics: metrics})
 				t.Cleanup(func() { s.Close(nil) })
@@ -71,21 +71,21 @@ func TestReadFallbackClassifiesOnlyDuringOutage(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, s.handleProxyMsgToPg(action))
 				require.Len(t, requests, 1)
-				assert.Equal(t, unhealthy && test.read, requests[0].ForReadFallback)
-				assert.Equal(t, unhealthy && test.read, requests[0].ForReadQuery)
+				assert.Equal(t, enabled && test.read, requests[0].ForReadFallback)
+				assert.Equal(t, enabled && test.read, requests[0].ForReadQuery)
 				parses := 0
 				for _, m := range metrics.distributions {
 					if m.name == MetricQueryParseLatency {
 						parses++
 					}
 				}
-				assert.Equal(t, map[bool]int{false: 0, true: 1}[unhealthy], parses)
+				assert.Equal(t, map[bool]int{false: 0, true: 1}[enabled], parses)
 			})
 		}
 	}
 }
 
-func TestReadFallbackKeepsTransactionPinnedThroughRecovery(t *testing.T) {
+func TestReadFallbackKeepsTransactionPinnedWhenDisabled(t *testing.T) {
 	client, clientBackend, clientConn := newFrontendBackendPair()
 	frontend, postgres, _ := newFrontendBackendPair()
 	requests := make(chan LinkRequest, 4)
@@ -118,7 +118,7 @@ func TestReadFallbackKeepsTransactionPinnedThroughRecovery(t *testing.T) {
 	b.required.Store(false)
 	runQuery("SELECT 1", 'T')
 	runQuery("COMMIT", 'I')
-	require.Empty(t, requests, "recovery must not migrate an in-flight transaction")
+	require.Empty(t, requests, "disabling standby routing must not migrate an in-flight transaction")
 	runQuery("SELECT 2", 'I')
 	require.False(t, (<-requests).ForReadFallback, "next checkout returns to the leader")
 }

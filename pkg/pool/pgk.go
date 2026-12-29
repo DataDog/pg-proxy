@@ -16,7 +16,7 @@ import (
 // PGKPoolConfig configures a dynamically discovered direct pool.
 type PGKPoolConfig struct {
 	Direct *DirectRuntime
-	// SyncStandby optionally enables read fallback while no leader is healthy.
+	// SyncStandby optionally routes eligible reads to a synchronous standby.
 	SyncStandby *SyncStandbyConfig
 	// Discover returns retained addresses after the discovery source has applied
 	// its policy for transient lookup failures. HealthState supplies that policy
@@ -63,7 +63,6 @@ type PGKPool struct {
 	standbyMu      sync.Mutex
 	syncStandby    *SyncStandbyConfig
 	cachedPrimary  SQLHealthCheckResult
-	leaderHealthy  bool
 	standbyPool    Pool
 	standbyAddress string
 	standbyClosed  bool
@@ -209,7 +208,7 @@ func (p *PGKPool) ClosePools() {
 	}
 }
 
-// SyncStandbyConfig enables experimental read fallback on a primary PGK pool.
+// SyncStandbyConfig enables experimental synchronous standby reads on a primary PGK pool.
 type SyncStandbyConfig struct {
 	Health func() HealthStateSnapshot
 	// NewPool returns a fresh pool pointer for this address and the primary's
@@ -242,7 +241,7 @@ func (p *PGKPool) StandbySource() StandbySource {
 	return p
 }
 
-// StandbyHealth caches the unique healthy leader's SQL observation for an outage.
+// StandbyHealth refreshes the primary baseline while healthy and retains it through outages.
 func (p *PGKPool) StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult) {
 	p.standbyMu.Lock()
 	defer p.standbyMu.Unlock()
@@ -261,8 +260,7 @@ func (p *PGKPool) StandbyHealth() (HealthStateSnapshot, SQLHealthCheckResult) {
 			}
 		}
 	}
-	p.leaderHealthy = healthy > 0
-	if p.leaderHealthy {
+	if healthy > 0 {
 		// Recovery may change membership and WAL history; replace the cached baseline.
 		p.cachedPrimary = SQLHealthCheckResult{}
 		if healthy == 1 {
@@ -280,7 +278,7 @@ func (p *PGKPool) StandbyPool(address string) Pool {
 		p.retireStandbyLocked()
 		return nil
 	}
-	if p.leaderHealthy || address == "" {
+	if address == "" {
 		return nil
 	}
 	if p.standbyPool != nil && p.standbyAddress == address {

@@ -33,7 +33,7 @@ import (
 	"github.com/DataDog/pg-proxy/pkg/session"
 )
 
-func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
+func TestSyncStandbyContinuousReadsAndPromotion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	primary, err := itest.StartPostgres(ctx, itest.WithContainerOptions(testcontainers.WithExposedPorts("5432/tcp", "5433/tcp")))
@@ -136,7 +136,13 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	require.NoError(t, err)
 	runtime := New(Config{Primary: &pool.FallbackPool{Direct: pgk, Primary: pool.NewPGXPool(physicalPrimary, pool.PGXHooks{})}})
 	t.Cleanup(runtime.Close)
-	require.False(t, runtime.ReadFallbackRequired())
+	require.True(t, runtime.ReadFallbackRequired(), "classify reads while the primary is healthy")
+	readRequest := session.LinkRequest{ForReadQuery: true, ForReadFallback: true}
+	lagging, err := runtime.Checkout(ctx, readRequest)
+	require.NoError(t, err)
+	require.False(t, lagging.Meta.Rerouted, "a lagging standby leaves reads on the healthy primary")
+	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, lagging.Link, "SHOW in_hot_standby"))
+	require.NoError(t, lagging.Link.Release())
 	mu.Lock()
 	snapshot.Health[leader.IP] = pool.InstanceHealth{}
 	mu.Unlock()
@@ -152,6 +158,7 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond)
 	mu.Lock()
 	snapshot.Health[standby.IP] = pool.InstanceHealth{SQLResult: standby}
+	snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
 	mu.Unlock()
 	require.True(t, runtime.ReadFallbackRequired())
 	writeCheckout, err := runtime.Checkout(ctx, session.LinkRequest{})
@@ -160,18 +167,21 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, writeCheckout.Link, "SHOW in_hot_standby"))
 	require.NoError(t, writeCheckout.Link.Release())
 
-	readRequest := session.LinkRequest{ForReadQuery: true, ForReadFallback: true}
 	acquired, err := runtime.Checkout(ctx, readRequest)
 	require.NoError(t, err)
-	require.True(t, acquired.Meta.Rerouted)
+	require.True(t, acquired.Meta.Rerouted, "reads use the standby while the primary is healthy")
 	require.Equal(t, [][]string{{"on"}}, queryFallbackLink(t, acquired.Link, "SHOW in_hot_standby"))
 	queryFallbackLink(t, acquired.Link, "BEGIN READ ONLY")
 	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"))
 	mu.Lock()
+	snapshot.Health[leader.IP] = pool.InstanceHealth{}
+	mu.Unlock()
+	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"), "primary unavailability keeps the active transaction alive")
+	mu.Lock()
 	snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
 	mu.Unlock()
 	_ = pgk.Setup()
-	require.False(t, runtime.ReadFallbackRequired())
+	require.True(t, runtime.ReadFallbackRequired())
 	require.Equal(t, [][]string{{"1"}, {"2"}}, queryFallbackLink(t, acquired.Link, "SELECT id FROM fallback_records ORDER BY id"), "recovery keeps the active transaction alive")
 	queryFallbackLink(t, acquired.Link, "COMMIT")
 	require.NoError(t, acquired.Link.Release())
@@ -180,8 +190,8 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	retained.Release()
 	recovered, err := runtime.Checkout(ctx, readRequest)
 	require.NoError(t, err)
-	require.False(t, recovered.Meta.Rerouted)
-	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, recovered.Link, "SHOW in_hot_standby"))
+	require.True(t, recovered.Meta.Rerouted, "primary recovery keeps reads on the standby")
+	require.Equal(t, [][]string{{"on"}}, queryFallbackLink(t, recovered.Link, "SHOW in_hot_standby"))
 	require.NoError(t, recovered.Link.Release())
 
 	mu.Lock()
@@ -190,8 +200,8 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	recoverDuringAcquire.Store(true)
 	racing, err := runtime.Checkout(ctx, readRequest)
 	require.NoError(t, err)
-	require.False(t, racing.Meta.Rerouted, "recovery during physical acquisition returns the connection and uses primary")
-	require.Equal(t, [][]string{{"off"}}, queryFallbackLink(t, racing.Link, "SHOW in_hot_standby"))
+	require.True(t, racing.Meta.Rerouted, "primary recovery during acquisition keeps an eligible standby")
+	require.Equal(t, [][]string{{"on"}}, queryFallbackLink(t, racing.Link, "SHOW in_hot_standby"))
 	require.NoError(t, racing.Link.Release())
 	retained, err = physicalStandby.Acquire(ctx)
 	require.NoError(t, err, "recovery during acquisition keeps the standby pool open")
@@ -247,16 +257,30 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 					}
 				}
 			}
+			mu.Lock()
+			snapshot.Health[standby.IP] = pool.InstanceHealth{}
+			mu.Unlock()
 			cycle(&pgproto3.Parse{Name: test.statement, Query: "SELECT id FROM fallback_records WHERE id = $1", ParameterOIDs: []uint32{23}}, &pgproto3.Sync{})
+			mu.Lock()
+			snapshot.Health[standby.IP] = pool.InstanceHealth{SQLResult: standby}
+			mu.Unlock()
+			read := func() {
+				t.Helper()
+				standbyAcquires, primaryAcquires := physicalStandby.Stat().AcquireCount(), physicalPrimary.Stat().AcquireCount()
+				require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
+				require.Greater(t, physicalStandby.Stat().AcquireCount(), standbyAcquires, "prepared reads acquire from standby")
+				require.Equal(t, primaryAcquires, physicalPrimary.Stat().AcquireCount(), "prepared reads do not acquire from primary")
+			}
+			read()
 			mu.Lock()
 			snapshot.Health[leader.IP] = pool.InstanceHealth{}
 			mu.Unlock()
-			require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
+			read()
 			mu.Lock()
 			snapshot.Health[leader.IP] = pool.InstanceHealth{Healthy: true, SQLResult: leader}
 			mu.Unlock()
 			_ = pgk.Setup()
-			require.Equal(t, []string{"2"}, cycle(&pgproto3.Bind{PreparedStatement: test.statement, Parameters: [][]byte{[]byte("2")}}, &pgproto3.Execute{}, &pgproto3.Sync{}))
+			read()
 		})
 	}
 	retained, err = physicalStandby.Acquire(ctx)
@@ -271,7 +295,9 @@ func TestSyncStandbyCheckoutAndFailback(t *testing.T) {
 	snapshot.Health[standby.IP] = pool.InstanceHealth{Healthy: true, SQLResult: promoted}
 	mu.Unlock()
 	_ = pgk.Setup()
-	require.False(t, runtime.ReadFallbackRequired())
+	require.True(t, runtime.ReadFallbackRequired())
+	selected, _ = runtime.selector.selectSyncStandby()
+	require.Nil(t, selected, "the promoted primary is no longer selected as a standby")
 	var inRecovery bool
 	require.NoError(t, retained.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&inRecovery))
 	require.False(t, inRecovery)

@@ -26,7 +26,7 @@ type PoolSelector struct {
 	randomIntFn func(int) int
 }
 
-// selectSyncStandby chooses an eligible standby only while no leader is healthy.
+// selectSyncStandby chooses an eligible standby independently of leader health.
 func (p *PoolSelector) selectSyncStandby() (pool.Pool, string) {
 	source := pool.StandbySourceFor(p.primary)
 	if source == nil {
@@ -66,11 +66,6 @@ func (p *PoolSelector) acquireSyncStandby(ctx context.Context) (*pgxpool.Conn, p
 }
 
 func syncStandbyAddress(snapshot pool.HealthStateSnapshot, primary pool.SQLHealthCheckResult) (string, string) {
-	for _, health := range snapshot.Health {
-		if health.Healthy {
-			return "", "leader_healthy"
-		}
-	}
 	if !primary.Metadata.Valid || !primary.HealthyPrimary() || primary.Metadata.ServerAddr == "" {
 		return "", "primary_metadata_missing"
 	}

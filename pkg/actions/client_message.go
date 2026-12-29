@@ -43,7 +43,7 @@ type ClientMessageAction struct {
 	// If HandleReadQuery is true, the SessionLink may acquire a connection with either a state
 	// with which read traffic is distributed or a replica pool of a state's cluster
 	HandleReadQuery bool
-	// HandleReadFallback permits a classified read to use outage fallback.
+	// HandleReadFallback permits a classified read to use the synchronous standby.
 	HandleReadFallback bool
 	// If AfterFlushAction is not nil and FlushPostgres is true, it will first flush all buffered messages to PG and then execute this action.
 	// This is useful for sending ReplyMsgsToClient after processing all previously received messages.

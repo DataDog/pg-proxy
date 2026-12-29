@@ -261,7 +261,7 @@ type ClientTransport interface {
 type LinkRequest struct {
 	DynamicRoutingEnabled bool
 	ForReadQuery          bool
-	// ForReadFallback requires an outage-time read classification, independent of dynamic routing.
+	// ForReadFallback permits synchronous standby routing, independent of dynamic routing.
 	ForReadFallback     bool
 	SessionLastWrite    time.Time
 	PassthroughRoleName string
@@ -279,7 +279,7 @@ type LoadShedder interface {
 type Backend interface {
 	Checkout(context.Context, LinkRequest) (AcquiredLink, error)
 	LoadShedder() LoadShedder
-	// ReadFallbackRequired reports whether outage-time read classification is needed.
+	// ReadFallbackRequired reports whether synchronous standby read classification is needed.
 	// Checkout rechecks health and standby eligibility before selecting a connection.
 	ReadFallbackRequired() bool
 }

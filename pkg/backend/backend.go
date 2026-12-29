@@ -207,19 +207,9 @@ func (r *Runtime) CanPerformDynamicRouting(dynamicRoutingEnabled bool) bool {
 	return false
 }
 
-// ReadFallbackRequired enables read classification while no leader is healthy.
+// ReadFallbackRequired enables read classification for synchronous standby routing.
 func (r *Runtime) ReadFallbackRequired() bool {
-	source := pool.StandbySourceFor(r.selector.primary)
-	if source == nil {
-		return false
-	}
-	snapshot, _ := source.StandbyHealth()
-	for _, health := range snapshot.Health {
-		if health.Healthy {
-			return false
-		}
-	}
-	return true
+	return pool.StandbySourceFor(r.selector.primary) != nil
 }
 
 // Checkout implements session.Backend by acquiring a pool connection,
@@ -351,7 +341,6 @@ func (r *Runtime) acquireForCheckout(ctx context.Context, request session.LinkRe
 		if err != nil {
 			return conn, standby, -1, true, err
 		}
-		// Recovery between classification and checkout must return to the leader.
 		conn, replica, err := r.acquireConnection(ctx, false, request.SessionLastWrite)
 		return conn, r.selector.pool(replica), replica, false, err
 	}
