@@ -213,15 +213,17 @@ func (l *Listener[T]) Run() error {
 	// observe cancellation. Closing the socket wakes Accept with an error.
 	stop := context.AfterFunc(l.ctx, func() { _ = l.ln.Close() })
 	defer stop()
-	var starting sync.WaitGroup
+	// Track admitted connections until they register a session or exit startup.
+	var startups sync.WaitGroup
 	for {
 		conn, err := l.ln.Accept()
 		if err != nil {
 			if l.ctx.Err() == nil {
 				return err
 			}
-			// An accepted connection can still register after Accept has stopped.
-			starting.Wait()
+			// A connection past its last cancellation check can still register.
+			startups.Wait()
+			// Drain registered sessions before the caller tears down shared resources.
 			if l.cfg.Hooks.Lifecycle.WaitAll != nil {
 				l.cfg.Hooks.Lifecycle.WaitAll()
 			}
@@ -235,12 +237,12 @@ func (l *Listener[T]) Run() error {
 				continue
 			}
 		}
-		starting.Add(1)
+		startups.Add(1)
 		releaseStartup := sync.OnceFunc(func() {
 			if l.pending != nil {
 				<-l.pending
 			}
-			starting.Done()
+			startups.Done()
 		})
 		configureKeepalive(conn)
 		go l.handleConnWithLoadShedding(conn, releaseStartup)
@@ -355,10 +357,11 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	startupCtx = pgproxy.ContextWithLogger(startupCtx, pgproxy.LoggerFromContext(ctx))
 	session, err := l.handleFirstMessage(ctx, startupCtx, conn, first)
 	if err != nil {
+		// Keep the startup deadline callback armed while writing a terminal error.
 		handleConnError(ctx, conn, err, "first_message_failure")
 		return
 	}
-	// Established sessions use the existing drain watcher below.
+	// Stop the startup callback before clearing deadlines for the established session.
 	finishStartup()
 	cancelStartup()
 	if l.cfg.StartupTimeout > 0 || l.ctx.Err() != nil {
@@ -372,6 +375,7 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	if l.cfg.Hooks.Lifecycle.Register != nil {
 		l.cfg.Hooks.Lifecycle.Register(session)
 	}
+	// Hand off shutdown accounting only after the session has registered.
 	releaseStartup()
 	defer func() {
 		if l.cfg.Hooks.Lifecycle.Delete != nil {
