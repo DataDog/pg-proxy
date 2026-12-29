@@ -357,6 +357,12 @@ func (r *Runtime) acquireConnection(ctx context.Context, replicaReroutingEligibl
 // allow a full pool of stale connections plus one replacement attempt.
 // A pool without an advertised capacity gets one retry.
 func acquireLive(ctx context.Context, p pool.Pool) (*pgxpool.Conn, error) {
+	// Use the method promoted by embedders of FallbackPool as well.
+	if routes, ok := p.(interface {
+		AcquireWith(context.Context, func(context.Context, pool.Pool) (*pgxpool.Conn, error)) (*pgxpool.Conn, error)
+	}); ok {
+		return routes.AcquireWith(ctx, acquireLive)
+	}
 	var retries int32
 	for attempt := int32(0); ; attempt++ {
 		conn, err := p.Acquire(ctx)
@@ -376,17 +382,28 @@ func acquireLive(ctx context.Context, p pool.Pool) (*pgxpool.Conn, error) {
 			return nil, err
 		}
 		if attempt == 0 {
-			retries = 1
-			if cfg := pool.PGXPoolConfig(p); cfg != nil {
-				retries = cfg.MaxConns
-			} else if sized, ok := p.(interface{ MaxConns() int32 }); ok {
-				retries = max(1, sized.MaxConns())
-			}
+			retries = checkoutRetries(p)
 		}
 		if attempt >= retries {
 			return nil, fmt.Errorf("backend disconnected during checkout")
 		}
 	}
+}
+
+// Read the capacity only after a disconnect. Direct and primary pools
+// can have different limits, or may not advertise a limit at all.
+func checkoutRetries(p pool.Pool) int32 {
+	if cfg := pool.PGXPoolConfig(p); cfg != nil {
+		return max(1, cfg.MaxConns)
+	}
+	var source any = p
+	if direct, ok := p.(*pool.DirectOnlyPool); ok {
+		source = direct.Direct
+	}
+	if sized, ok := source.(interface{ MaxConns() int32 }); ok {
+		return max(1, sized.MaxConns())
+	}
+	return 1
 }
 
 func (r *Runtime) decrementSessionsWaiting() {

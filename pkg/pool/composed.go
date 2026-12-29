@@ -105,16 +105,28 @@ type FallbackPool struct {
 
 // Acquire tries the direct pool before the primary pool.
 func (p *FallbackPool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	return p.AcquireWith(ctx, func(ctx context.Context, candidate Pool) (*pgxpool.Conn, error) {
+		return candidate.Acquire(ctx)
+	})
+}
+
+// AcquireWith applies the checkout policy independently to each route. A
+// rejected direct checkout must reach the fallback decision before returning
+// to the caller, even if the underlying pool reported success.
+func (p *FallbackPool) AcquireWith(ctx context.Context, acquire func(context.Context, Pool) (*pgxpool.Conn, error)) (*pgxpool.Conn, error) {
 	if p.Direct != nil {
-		conn, err := p.Direct.AcquireConnection(ctx)
+		conn, err := acquire(ctx, &DirectOnlyPool{Direct: p.Direct})
 		if err == nil {
 			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if p.Hooks.DirectAcquireFailed != nil {
 			p.Hooks.DirectAcquireFailed(err)
 		}
 	}
-	return p.Primary.Acquire(ctx)
+	return acquire(ctx, p.Primary)
 }
 
 // ExportStats exports both underlying pools.
