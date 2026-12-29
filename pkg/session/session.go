@@ -1337,7 +1337,9 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 		s.clearPubSubPortals()
 	}
 
+	var restoreUnnamedStmt func()
 	if action.InvalidateUnnamedPreparedStmt {
+		restoreUnnamedStmt = s.unnamedStmtRestorer(action)
 		s.invalidateUnnamedStmt()
 	}
 
@@ -1356,6 +1358,9 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 	}
 
 	if err := s.handleProxyMsgToPg(action); err != nil {
+		if _, rejected := errors.AsType[*checkoutRejection](err); rejected && restoreUnnamedStmt != nil {
+			restoreUnnamedStmt()
+		}
 		return err
 	}
 
@@ -1665,6 +1670,35 @@ func (s *Session) handleEnsureUnnamedPreparedStmt(action ClientMessageAction) {
 	s.pStmtState.EnqueuePendingStmt(s.unnamedStmt, true)
 	s.unnamedPendingGens = append(s.unnamedPendingGens, s.unnamedGen)
 	s.unnamedStmtOnLink = true
+}
+
+// unnamedStmtRestorer returns a function that undoes the invalidateUnnamedStmt
+// about to run for a simple Query that still needs a link, or nil for any
+// other message. Postgres drops the unnamed statement when it starts a simple
+// Query, but a Query whose checkout is rejected reaches no Postgres, so no
+// server has dropped the statement for it. The session must still know it,
+// or a later Bind would be sent without the Parse that re-creates it on
+// another link. Nothing is in flight while no link is held, so putting the
+// generation back is safe.
+func (s *Session) unnamedStmtRestorer(action ClientMessageAction) func() {
+	if _, simpleQuery := action.ProxyMsgToPg.(*pgproto3.Query); !simpleQuery || s.link.held() {
+		return nil
+	}
+	stmt, gen := s.unnamedStmt, s.unnamedGen
+	pubsubOp, hasPubsubOp := s.pubsubStmts[""]
+	var types []uint32
+	if s.paramTypes != nil {
+		types = append(types, s.paramTypes.unnamed...)
+	}
+	return func() {
+		s.unnamedStmt, s.unnamedGen = stmt, gen
+		if hasPubsubOp {
+			s.pubsubStmts[""] = pubsubOp
+		}
+		if s.paramTypes != nil {
+			s.paramTypes.unnamed = append(s.paramTypes.unnamed[:0], types...)
+		}
+	}
 }
 
 // invalidateUnnamedStmt forgets the client's unnamed prepared statement and

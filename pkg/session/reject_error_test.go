@@ -392,21 +392,24 @@ func TestSessionRejectErrorRollsBackStagedListen(t *testing.T) {
 	}
 }
 
-// TestSessionRejectErrorDropsUnnamedStatement: PostgreSQL drops the unnamed
-// statement when it receives a simple Query or an unnamed Parse, before it
-// parses, so a failed one leaves none. A rejected one must leave none either:
-// a later Bind must not make the proxy re-create the old statement on the new
-// link, where its SQL would run instead of the client getting 26000.
-func TestSessionRejectErrorDropsUnnamedStatement(t *testing.T) {
+// TestSessionRejectErrorAndTheUnnamedStatement: PostgreSQL drops the unnamed
+// statement when it receives an unnamed Parse, before it parses, so a failed
+// one leaves none, and a rejected one must leave none either: a later Bind
+// must not make the proxy re-create the old statement on the new link. A
+// rejected simple Query is the other way round. It reached no PostgreSQL, so
+// the statement is still held where it was created, and the proxy must still
+// re-create it for a Bind that another link serves.
+func TestSessionRejectErrorAndTheUnnamedStatement(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		send func(c *pgproto3.Frontend)
+		kept bool
 	}{
-		{"simple query", func(c *pgproto3.Frontend) { c.Send(&pgproto3.Query{String: "SELECT 2"}) }},
+		{"simple query", func(c *pgproto3.Frontend) { c.Send(&pgproto3.Query{String: "SELECT 2"}) }, true},
 		{"unnamed parse", func(c *pgproto3.Frontend) {
 			c.Send(&pgproto3.Parse{Query: "SELECT 2"})
 			c.Send(&pgproto3.Sync{})
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var backend *rejectingBackend
@@ -463,13 +466,25 @@ func TestSessionRejectErrorDropsUnnamedStatement(t *testing.T) {
 			untilReady()
 			require.Equal(t, int32(1), backend.rejections.Load())
 
-			// A Bind without a new Parse, served by another link: the old statement
-			// is not re-created there.
+			// A Bind without a new Parse, served by another link.
 			backend.rejectWith(nil)
 			client.Send(&pgproto3.Bind{})
 			client.Send(&pgproto3.Execute{})
 			client.Send(&pgproto3.Sync{})
 			require.NoError(t, client.Flush())
+			if tc.kept {
+				assert.Equal(t, []string{"SELECT 1"}, untilSync(postgres2), "the statement was not re-created on the new link")
+				postgres2.Send(&pgproto3.ParseComplete{})
+				postgres2.Send(&pgproto3.BindComplete{})
+				postgres2.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+				postgres2.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				require.NoError(t, postgres2.Flush())
+				msg, err = client.Receive()
+				require.NoError(t, err)
+				require.IsType(t, &pgproto3.BindComplete{}, msg)
+				untilReady()
+				return
+			}
 			assert.Empty(t, untilSync(postgres2), "the statement dropped by the rejected message was re-created")
 			postgres2.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InvalidSQLStatementName, Message: `unnamed prepared statement does not exist`})
 			postgres2.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
