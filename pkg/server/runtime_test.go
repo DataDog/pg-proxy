@@ -6,6 +6,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -77,6 +78,29 @@ func TestRuntimeResolveStartup(t *testing.T) {
 	_, err = runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb"})
 	assert.ErrorIs(t, err, listener.ErrBackendNotReady)
 	assert.EqualError(t, err, `backend cluster for this logical database has no ready connection pool: logical database "testdb" is mapped to cluster "primary", which has no entry in the states map`)
+}
+
+func TestRuntimeResolveStartupByServerName(t *testing.T) {
+	runtime, _ := newRuntimeForTest()
+	runtime.cfg.LogicalDatabaseName = func(request listener.StartupRequest) string {
+		if name, ok := strings.CutSuffix(request.ServerName, ".db.example.com"); ok {
+			return name
+		}
+		return request.Database
+	}
+
+	resolved, err := runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "postgres", ServerName: "testdb.db.example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "testdb", resolved.LogicalDatabase)
+	assert.Equal(t, "primary", resolved.Data.BackendCluster())
+
+	resolved, err = runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb"})
+	require.NoError(t, err)
+	assert.Equal(t, "testdb", resolved.LogicalDatabase, "requests without a matching name fall back to the database")
+
+	_, err = runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb", ServerName: "missing.db.example.com"})
+	assert.ErrorIs(t, err, listener.ErrLogicalDatabaseNotConfigured)
+	assert.EqualError(t, err, "logical database is not configured in this pg-proxy: missing")
 }
 
 func TestRuntimeReadStatesPreserveAvailableWeights(t *testing.T) {

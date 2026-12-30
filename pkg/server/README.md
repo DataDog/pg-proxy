@@ -30,6 +30,11 @@ startup. Its values replace the backend's. The callback must not retain the map.
 Tests cover real startup/cancel packets, registry cleanup, shutdown waiting,
 startup resolution, read routing, and session extensions.
 
+Startup resolution looks up the requested database name by default. Set
+`RuntimeConfig.LogicalDatabaseName` to choose the name from the whole
+`listener.StartupRequest` instead, for example from `ServerName`, the host name
+a TLS client sent with SNI, to route `app_db.db.example.com` to `app_db`.
+
 Authentication uses the existing `Config.Authenticate` callback. Verify credentials
 and check access to `resolved.LogicalDatabase` before returning a nonempty
 `listener.AuthenticationResult.Service`. The listener checks cancellation and

@@ -219,6 +219,58 @@ func TestListenerTLS(t *testing.T) {
 	}
 }
 
+func TestStartupRequestServerName(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		serverName string
+		plaintext  bool
+		want       string
+	}{
+		{name: "TLS with SNI", serverName: "app-db.example.com", want: "app-db.example.com"},
+		{name: "TLS without SNI", want: ""},
+		{name: "plaintext", plaintext: true, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverTLS, _ := testTLSConfigs(t)
+			engine, _, _, err := newTestListener(t.Context())
+			require.NoError(t, err)
+			defer engine.Close()
+			engine.cfg.TLSConfig = serverTLS
+			got := make(chan string, 1)
+			resolve := engine.cfg.Hooks.ResolveStartup
+			engine.cfg.Hooks.ResolveStartup = func(ctx context.Context, request StartupRequest) (StartupResult[struct{}], error) {
+				got <- request.ServerName
+				return resolve(ctx, request)
+			}
+
+			conn := testListenerConn(t, engine)
+			if !tc.plaintext {
+				requestSSL(t, conn, 'S')
+				// This checks the name the server receives; the test certificate does not cover it.
+				secured := tls.Client(conn, &tls.Config{ServerName: tc.serverName, InsecureSkipVerify: true}) //nolint:gosec // test-only certificate
+				require.NoError(t, secured.HandshakeContext(t.Context()))
+				conn = secured
+			}
+			frontend := pgproto3.NewFrontend(conn, conn)
+			frontend.Send(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersionNumber, Parameters: map[string]string{"user": "testuser", "database": "testdb"}})
+			require.NoError(t, frontend.Flush())
+			select {
+			case name := <-got:
+				assert.Equal(t, tc.want, name)
+			case <-time.After(5 * time.Second):
+				t.Fatal("ResolveStartup was not called")
+			}
+			frontend.Send(&pgproto3.Terminate{})
+			require.NoError(t, frontend.Flush())
+		})
+	}
+}
+
+func TestTLSServerNameIgnoresIncompleteHandshake(t *testing.T) {
+	assert.Empty(t, tlsServerName(tls.Server(newBufferConn(nil), &tls.Config{})))
+	assert.Empty(t, tlsServerName(newBufferConn(nil)))
+}
+
 func TestListenerTLSHandshakeFailure(t *testing.T) {
 	for _, mode := range []string{"untrusted certificate", "wrong hostname", "certificate callback failure", "plaintext after SSL acceptance"} {
 		t.Run(mode, func(t *testing.T) {
