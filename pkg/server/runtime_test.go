@@ -101,6 +101,10 @@ func TestRuntimeResolveStartupByServerName(t *testing.T) {
 	_, err = runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb", ServerName: "missing.db.example.com"})
 	assert.ErrorIs(t, err, listener.ErrLogicalDatabaseNotConfigured)
 	assert.EqualError(t, err, "logical database is not configured in this pg-proxy: missing")
+
+	runtime.cfg.LogicalDatabaseName = func(listener.StartupRequest) string { return "" }
+	_, err = runtime.ResolveStartup(t.Context(), listener.StartupRequest{Database: "testdb"})
+	assert.ErrorIs(t, err, listener.ErrLogicalDatabaseNotConfigured, "an empty name is rejected before the inventory lookup")
 }
 
 func TestRuntimeReadStatesPreserveAvailableWeights(t *testing.T) {

@@ -534,7 +534,7 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	}
 	tags := []string{
 		"user:" + user,
-		"database:" + database,
+		"database:" + resolved.LogicalDatabase,
 		"client_service_account:" + auth.Service,
 		fmt.Sprintf("passthrough_user:%t", options.PassthroughUser),
 	}

@@ -108,6 +108,9 @@ func (r *Runtime) ResolveStartup(ctx context.Context, request listener.StartupRe
 	name := request.Database
 	if r.cfg.LogicalDatabaseName != nil {
 		name = r.cfg.LogicalDatabaseName(request)
+		if name == "" {
+			return listener.StartupResult[ResolvedStartup]{}, fmt.Errorf("%w: LogicalDatabaseName returned an empty name", listener.ErrLogicalDatabaseNotConfigured)
+		}
 	}
 	logicalDB, ok := r.cfg.Inventory.GetLogicalDatabase(name)
 	if !ok {
