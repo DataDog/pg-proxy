@@ -20,19 +20,19 @@ func TestHealthStateSnapshotCopiesHealthAndUnprobedAddresses(t *testing.T) {
 	state.ReplaceRoutingSnapshot(map[string]bool{primary: true}, []string{primary, unprobed})
 
 	snapshot := state.Snapshot()
-	require.Equal(t, map[string]bool{primary: true}, snapshot.Health)
+	require.Equal(t, map[string]InstanceHealth{primary: {Healthy: true}}, snapshot.Health)
 	require.ElementsMatch(t, []string{primary, unprobed}, snapshot.Resolved)
 
 	// Modifying either copy must not mutate the source state.
-	snapshot.Health[primary] = false
+	snapshot.Health[primary] = InstanceHealth{}
 	snapshot.Resolved[0] = "changed"
 	current := state.Snapshot()
-	require.Equal(t, map[string]bool{primary: true}, current.Health)
+	require.Equal(t, map[string]InstanceHealth{primary: {Healthy: true}}, current.Health)
 	require.ElementsMatch(t, []string{primary, unprobed}, current.Resolved)
 
 	// Replacing the source state must not mutate a previously returned snapshot.
 	state.ReplaceRoutingSnapshot(map[string]bool{unprobed: true}, []string{unprobed})
-	require.Equal(t, map[string]bool{primary: true}, current.Health)
+	require.Equal(t, map[string]InstanceHealth{primary: {Healthy: true}}, current.Health)
 	require.ElementsMatch(t, []string{primary, unprobed}, current.Resolved)
 }
 
@@ -63,7 +63,7 @@ func TestHealthStateSnapshotRemainsConsistentDuringUpdates(t *testing.T) {
 	for range 1000 {
 		snapshot := state.Snapshot()
 		require.Len(t, snapshot.Resolved, 1)
-		require.Equal(t, map[string]bool{snapshot.Resolved[0]: true}, snapshot.Health)
+		require.Equal(t, map[string]InstanceHealth{snapshot.Resolved[0]: {Healthy: true}}, snapshot.Health)
 	}
 }
 
@@ -281,4 +281,30 @@ func TestHealthStateReplaceRoutingSnapshotRefreshesLastKnownHealthy(t *testing.T
 	)
 
 	assert.ElementsMatch(t, []string{replacementAddress}, state.RefreshResolved(nil, 1, nil))
+}
+
+func TestHealthStatePreservesSQLResultAcrossRoutingUpdates(t *testing.T) {
+	const primary, standby = "192.0.2.1", "192.0.2.2"
+	state := NewHealthState()
+	state.ReplaceRoutingSnapshot(map[string]bool{primary: true, standby: false}, []string{primary, standby})
+	result := SQLHealthCheckResult{
+		IP: standby, InRecovery: true,
+		Metadata: SQLHealthCheckMetadata{Valid: true, ServerAddr: standby, PrimarySlotName: "standby_1"},
+	}
+	state.setSQLResults(map[string]SQLHealthCheckResult{standby: result})
+	state.ReplaceRoutingSnapshot(map[string]bool{primary: true}, []string{primary, standby})
+	snapshot := state.Snapshot()
+	require.Equal(t, InstanceHealth{SQLResult: result}, snapshot.Health[standby], "retained SQL metadata survives a health-only publication")
+	require.False(t, state.IsHealthy(standby), "SQL metadata alone must not make a standby routable")
+	changed := snapshot.Health[standby]
+	changed.SQLResult.Metadata.PrimarySlotName = "changed"
+	snapshot.Health[standby] = changed
+	require.Equal(t, result, state.Snapshot().Health[standby].SQLResult)
+
+	state.setSQLResults(nil)
+	require.Zero(t, state.Snapshot().Health[standby].SQLResult)
+	require.True(t, state.IsHealthy(primary), "clearing metadata preserves routing availability")
+	state.setSQLResults(map[string]SQLHealthCheckResult{standby: result})
+	state.ReplaceRoutingSnapshot(map[string]bool{primary: true}, []string{primary})
+	require.NotContains(t, state.Snapshot().Health, standby, "removing an address drops its metadata")
 }

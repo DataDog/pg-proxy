@@ -12,6 +12,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -33,6 +35,25 @@ type SQLHealthProber interface {
 	Probe(ctx context.Context, ip, connString string, tags []string) (bool, error)
 }
 
+// SQLHealthResultProber extends role-only probing with transaction metadata.
+type SQLHealthResultProber interface {
+	SQLHealthProber
+	ProbeResult(ctx context.Context, ip, connString string, tags []string) SQLHealthCheckResult
+}
+
+// SQLHealthCheckMetadata contains settings read alongside the instance's recovery state.
+// Empty settings are valid values; Valid reports whether the transaction succeeded.
+type SQLHealthCheckMetadata struct {
+	Valid                   bool
+	SynchronousStandbyNames string
+	ServerAddr              string // Empty for a Unix-domain socket connection.
+	PrimarySlotName         string
+	SynchronousCommit       string
+	// WALPosition is a byte offset: primary flush position or standby replay position.
+	WALPosition      uint64
+	WALPositionValid bool
+}
+
 // SQLHealthCheckStage identifies one stage of a SQL health probe.
 type SQLHealthCheckStage string
 
@@ -44,6 +65,7 @@ type SQLHealthCheckResult struct {
 	CompletedAt time.Time
 	IP          string
 	InRecovery  bool
+	Metadata    SQLHealthCheckMetadata
 	Err         error
 	Stage       SQLHealthCheckStage
 }
@@ -51,6 +73,15 @@ type SQLHealthCheckResult struct {
 // HealthyPrimary reports whether the probe conclusively observed a writable primary.
 func (r SQLHealthCheckResult) HealthyPrimary() bool {
 	return r.Err == nil && !r.InRecovery
+}
+
+// HasReplayedPrimaryWAL reports whether a standby has replayed a primary's sampled flush position.
+// Callers must validate WAL history and synchronous membership separately.
+func (r SQLHealthCheckResult) HasReplayedPrimaryWAL(primary SQLHealthCheckResult) bool {
+	return primary.HealthyPrimary() && r.Err == nil && r.InRecovery &&
+		primary.Metadata.Valid && r.Metadata.Valid &&
+		primary.Metadata.WALPositionValid && r.Metadata.WALPositionValid &&
+		r.Metadata.WALPosition >= primary.Metadata.WALPosition
 }
 
 // SQLHealthCheckOutcome is one complete concurrent cluster snapshot.
@@ -187,11 +218,18 @@ type registrySQLHealthProber struct {
 }
 
 func (p registrySQLHealthProber) Probe(ctx context.Context, ip, connString string, tags []string) (bool, error) {
+	result := p.ProbeResult(ctx, ip, connString, tags)
+	return result.InRecovery, result.Err
+}
+
+func (p registrySQLHealthProber) ProbeResult(ctx context.Context, ip, connString string, tags []string) SQLHealthCheckResult {
+	result := SQLHealthCheckResult{}
 	poolLookupStart := time.Now()
 	pool, err := p.pools.GetOrAdd(ip, connString)
 	p.reportStage(SQLHealthCheckPoolLookupStage, time.Since(poolLookupStart), tags, err)
 	if err != nil {
-		return false, &sqlHealthProbeError{stage: SQLHealthCheckPoolLookupStage, err: err}
+		result.Err = &sqlHealthProbeError{stage: SQLHealthCheckPoolLookupStage, err: err}
+		return result
 	}
 
 	acquireCtx, cancelAcquire := context.WithTimeout(ctx, SQLHealthCheckAcquireTimeout)
@@ -200,21 +238,37 @@ func (p registrySQLHealthProber) Probe(ctx context.Context, ip, connString strin
 	p.reportStage(SQLHealthCheckAcquireStage, time.Since(acquireStart), tags, err)
 	if err != nil {
 		cancelAcquire()
-		return false, &sqlHealthProbeError{stage: SQLHealthCheckAcquireStage, err: err}
+		result.Err = &sqlHealthProbeError{stage: SQLHealthCheckAcquireStage, err: err}
+		return result
 	}
 	cancelAcquire()
 	defer conn.Release()
 
 	queryCtx, cancelQuery := context.WithTimeout(ctx, SQLHealthCheckQueryTimeout)
 	defer cancelQuery()
-	var inRecovery bool
 	queryStart := time.Now()
-	err = conn.QueryRow(queryCtx, SQLHealthCheckQuery).Scan(&inRecovery)
+	err = pgx.BeginTxFunc(queryCtx, conn, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var serverAddr *string
+		var walPosition *uint64
+		err := tx.QueryRow(queryCtx, SQLHealthCheckQuery).Scan(
+			&result.InRecovery, &result.Metadata.SynchronousStandbyNames, &serverAddr,
+			&result.Metadata.PrimarySlotName, &result.Metadata.SynchronousCommit, &walPosition,
+		)
+		if serverAddr != nil {
+			result.Metadata.ServerAddr = *serverAddr
+		}
+		if walPosition != nil {
+			result.Metadata.WALPosition = *walPosition
+			result.Metadata.WALPositionValid = true
+		}
+		return err
+	})
 	p.reportStage(SQLHealthCheckQueryStage, time.Since(queryStart), tags, err)
 	if err != nil {
-		return false, &sqlHealthProbeError{stage: SQLHealthCheckQueryStage, err: err}
+		return SQLHealthCheckResult{Err: &sqlHealthProbeError{stage: SQLHealthCheckQueryStage, err: err}}
 	}
-	return inRecovery, nil
+	result.Metadata.Valid = true
+	return result
 }
 
 func (p registrySQLHealthProber) reportStage(stage SQLHealthCheckStage, elapsed time.Duration, tags []string, err error) {
@@ -333,11 +387,14 @@ func (c *SQLHealthChecker) checkIP(
 	}()
 	start := time.Now()
 	metricTags := append(slices.Clone(tags), "ip:"+ip)
-	var inRecovery bool
+	var result SQLHealthCheckResult
 	attempt := func() error {
-		var err error
-		inRecovery, err = c.prober.Probe(ctx, ip, connString, metricTags)
-		return err
+		if prober, ok := c.prober.(SQLHealthResultProber); ok {
+			result = prober.ProbeResult(ctx, ip, connString, metricTags)
+		} else {
+			result.InRecovery, result.Err = c.prober.Probe(ctx, ip, connString, metricTags)
+		}
+		return result.Err
 	}
 	var err error
 	if c.runWithRetry == nil {
@@ -345,13 +402,13 @@ func (c *SQLHealthChecker) checkIP(
 	} else {
 		err = c.runWithRetry(ctx, metricTags, attempt)
 	}
-	result := SQLHealthCheckResult{
-		StartedAt:   start,
-		CompletedAt: time.Now(),
-		IP:          ip,
-		InRecovery:  inRecovery,
-		Err:         err,
-		Stage:       sqlHealthCheckResultStage(err),
+	result.StartedAt = start
+	result.CompletedAt = time.Now()
+	result.IP = ip
+	result.Err = err
+	result.Stage = sqlHealthCheckResultStage(err)
+	if err != nil {
+		result.Metadata = SQLHealthCheckMetadata{}
 	}
 	if c.hooks.ProbeFinished != nil {
 		c.hooks.ProbeFinished(result, patroniHealthy, time.Since(start), metricTags)
