@@ -46,6 +46,11 @@ type StartupRequest struct {
 	Database   string
 	Parameters map[string]string
 	Options    SessionOptions
+	// ServerName is the host name the client sent with TLS Server Name
+	// Indication (SNI). It is empty for plaintext connections and for TLS
+	// clients that sent none, such as clients connecting by IP address.
+	// ResolveStartup can use it to choose a logical database by host name.
+	ServerName string
 }
 
 // StartupResult is app-resolved startup data. T remains app-owned and typed.
@@ -489,7 +494,7 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	if err := startupCtx.Err(); err != nil {
 		return nil, startupErrorAt("authenticate", err)
 	}
-	request := StartupRequest{User: user, Database: database, Parameters: msg.Parameters, Options: options}
+	request := StartupRequest{User: user, Database: database, Parameters: msg.Parameters, Options: options, ServerName: tlsServerName(conn)}
 	resolved, err := l.cfg.Hooks.ResolveStartup(startupCtx, request)
 	if err != nil {
 		return nil, startupErrorAt("resolve_startup", err)
@@ -529,7 +534,7 @@ func (l *Listener[T]) handleStartup(ctx, startupCtx context.Context, conn net.Co
 	}
 	tags := []string{
 		"user:" + user,
-		"database:" + database,
+		"database:" + resolved.LogicalDatabase,
 		"client_service_account:" + auth.Service,
 		fmt.Sprintf("passthrough_user:%t", options.PassthroughUser),
 	}
@@ -697,6 +702,20 @@ func handleSessionLimitExceeded(conn net.Conn, err error) error {
 // Unclassified failures retain 08006: an authentication hook may have failed
 // because of a dependency outage rather than rejected credentials. Neither the
 // response nor the log may include arbitrary hook errors or client payloads.
+// tlsServerName returns the SNI host name of a completed TLS handshake. Any
+// connection from TLSConnUpgrader that exposes ConnectionState is supported.
+func tlsServerName(conn net.Conn) string {
+	tlsConn, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
+	if !ok {
+		return ""
+	}
+	state := tlsConn.ConnectionState()
+	if !state.HandshakeComplete {
+		return ""
+	}
+	return state.ServerName
+}
+
 func handleConnError(ctx context.Context, conn net.Conn, err error, placement string) {
 	if !shouldReportError(err) {
 		return

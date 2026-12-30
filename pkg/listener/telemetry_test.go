@@ -144,3 +144,31 @@ func TestListenerLogsUseBootstrappedHandler(t *testing.T) {
 	assert.Contains(t, text, `level=WARN msg="running session for connection from remote failed: ordinary failure"`)
 	assert.Contains(t, text, `level=ERROR msg="running session for connection from remote failed: PostgreSQL FATAL failure"`)
 }
+
+func TestListenerMetricsTagResolvedLogicalDatabase(t *testing.T) {
+	metrics := &listenerRecordingMetrics{}
+	restore := pgproxy.Bootstrap(pgproxy.Dependencies{Metrics: metrics})
+	t.Cleanup(restore)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engine, _, _, err := newTestListener(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engine.Close() })
+	resolve := engine.cfg.Hooks.ResolveStartup
+	engine.cfg.Hooks.ResolveStartup = func(ctx context.Context, request StartupRequest) (StartupResult[struct{}], error) {
+		result, err := resolve(ctx, StartupRequest{User: request.User, Database: "testdb", Parameters: request.Parameters, Options: request.Options})
+		return result, err
+	}
+
+	startup, err := (&pgproto3.StartupMessage{
+		ProtocolVersion: pgproto3.ProtocolVersionNumber,
+		Parameters:      map[string]string{"user": "successful", "database": "postgres"},
+	}).Encode(nil)
+	require.NoError(t, err)
+	engine.handleConn(newBufferConn(startup), func() {})
+
+	require.Len(t, metrics.counts, 1)
+	assert.Contains(t, metrics.counts[0].tags, "database:testdb", "the tag names the resolved logical database, not the requested one")
+	assert.NotContains(t, metrics.counts[0].tags, "database:postgres")
+}

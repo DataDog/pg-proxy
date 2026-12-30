@@ -64,7 +64,11 @@ func newSessionObserver(factory SessionObserverFactory, info SessionInfo) (obser
 // RuntimeConfig supplies routing inventory and application session integrations.
 type RuntimeConfig struct {
 	Inventory Inventory
-	Settings  topology.RuntimeConfig
+	// LogicalDatabaseName optionally chooses the logical database to look up for
+	// a startup request, for example from its TLS ServerName. It returns the
+	// name to look up. Nil uses the requested database name.
+	LogicalDatabaseName func(listener.StartupRequest) string
+	Settings            topology.RuntimeConfig
 	// ParameterStatuses optionally updates a private copy of backend parameters in place.
 	// The callback must not retain the map.
 	ParameterStatuses func(map[string]string)
@@ -101,16 +105,23 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 
 // ResolveStartup resolves the logical database and copies backend startup parameters.
 func (r *Runtime) ResolveStartup(ctx context.Context, request listener.StartupRequest) (listener.StartupResult[ResolvedStartup], error) {
-	logicalDB, ok := r.cfg.Inventory.GetLogicalDatabase(request.Database)
+	name := request.Database
+	if r.cfg.LogicalDatabaseName != nil {
+		name = r.cfg.LogicalDatabaseName(request)
+		if name == "" {
+			return listener.StartupResult[ResolvedStartup]{}, fmt.Errorf("%w: LogicalDatabaseName returned an empty name", listener.ErrLogicalDatabaseNotConfigured)
+		}
+	}
+	logicalDB, ok := r.cfg.Inventory.GetLogicalDatabase(name)
 	if !ok {
-		return listener.StartupResult[ResolvedStartup]{}, fmt.Errorf("%w: %s", listener.ErrLogicalDatabaseNotConfigured, request.Database)
+		return listener.StartupResult[ResolvedStartup]{}, fmt.Errorf("%w: %s", listener.ErrLogicalDatabaseNotConfigured, name)
 	}
 	backend, ok := r.cfg.Inventory.GetBackend(logicalDB.Cluster)
 	if !ok {
 		pgproxy.LoggerFromContext(ctx).Info("startup backend unavailable", "backend_cluster", fmt.Sprintf("%.256s", logicalDB.Cluster))
 		return listener.StartupResult[ResolvedStartup]{}, fmt.Errorf(
 			"%w: logical database %q is mapped to cluster %q, which has no entry in the states map",
-			listener.ErrBackendNotReady, request.Database, logicalDB.Cluster,
+			listener.ErrBackendNotReady, name, logicalDB.Cluster,
 		)
 	}
 	parameters := make(map[string]string)
@@ -121,7 +132,7 @@ func (r *Runtime) ResolveStartup(ctx context.Context, request listener.StartupRe
 		r.cfg.ParameterStatuses(parameters)
 	}
 	return listener.StartupResult[ResolvedStartup]{
-		LogicalDatabase:   request.Database,
+		LogicalDatabase:   name,
 		ParameterStatuses: parameters,
 		Data:              ResolvedStartup{logicalDatabase: logicalDB, backend: backend},
 	}, nil

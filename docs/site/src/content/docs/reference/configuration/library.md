@@ -48,6 +48,7 @@ These dependencies are process-wide. `Bootstrap` returns a restore function for 
 | `server.RuntimeConfig` field | Purpose |
 | --- | --- |
 | `Inventory` | Required lookup of logical databases and backend state. |
+| `LogicalDatabaseName` | Optional function that picks the logical database name from a `listener.StartupRequest`, for example from its TLS `ServerName`. Defaults to the client's `database` startup parameter. |
 | `Settings` | `topology.RuntimeConfig`, including `PostgresMessageBufferSize` and `ClientDisconnectTimer`. |
 | `ParameterStatuses` | Optional callback to update a private copy of backend parameters. The callback must not retain the map. |
 | `Observers` | Optional slice of `server.SessionObserverFactory` builders that attach read-only `session.Observer` instances to each authenticated session. |
