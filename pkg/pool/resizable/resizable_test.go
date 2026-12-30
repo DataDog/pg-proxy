@@ -231,8 +231,8 @@ func TestResizeLogsLimitChangeAndReset(t *testing.T) {
 	resizable, err := New(context.Background(), testConfig(t, 10), 2)
 	require.NoError(t, err)
 	t.Cleanup(resizable.Close)
-	require.True(t, resizable.gate.tryReserve())
-	require.True(t, resizable.gate.tryReserve())
+	testSocket(t, resizable.gate)
+	testSocket(t, resizable.gate)
 
 	require.NoError(t, resizable.Resize(1))
 	logs := output.String()
@@ -328,15 +328,12 @@ func TestReconciliationRetiresLateIdleConnections(t *testing.T) {
 		t.Run(publication, func(t *testing.T) {
 			gate, err := newResizableGate(2)
 			require.NoError(t, err)
-			require.True(t, gate.tryReserve())
-			require.True(t, gate.tryReserve())
-			config := testConfig(t, 2)
-			installHooks(config, gate)
+			sockets := []*budgetConn{testSocket(t, gate), testSocket(t, gate)}
 			if publication == "after_release" {
 				// Both hooks decided to keep under the old limit. Puddle has
 				// not published either resource idle yet.
-				require.True(t, config.AfterRelease(nil))
-				require.True(t, config.AfterRelease(nil))
+				require.False(t, sockets[0].retire(false))
+				require.False(t, sockets[1].retire(false))
 			}
 			require.NoError(t, gate.resize(1))
 
@@ -351,9 +348,8 @@ func TestReconciliationRetiresLateIdleConnections(t *testing.T) {
 					}
 					return
 				}
-				// Releasing the newly idle resources reruns the actual hook.
-				for i := 0; i < 2; i++ {
-					if !config.AfterRelease(nil) {
+				for _, socket := range sockets {
+					if socket.retire(false) {
 						retired <- struct{}{}
 					}
 				}
@@ -377,7 +373,7 @@ func TestReconciliationRetiresLateIdleConnections(t *testing.T) {
 			assert.EqualValues(t, 2, gate.getTotalOpenConns())
 			assert.Never(t, func() bool { return len(retired) > 0 },
 				3*retirementRetryInterval, time.Millisecond)
-			gate.retiringConnClosed()
+			require.NoError(t, sockets[0].Close())
 			assert.EqualValues(t, 1, gate.getTotalOpenConns())
 		})
 	}
@@ -386,18 +382,16 @@ func TestReconciliationRetiresLateIdleConnections(t *testing.T) {
 func TestReconciliationWaitsForAlreadySelectedClosures(t *testing.T) {
 	gate, err := newResizableGate(4)
 	require.NoError(t, err)
-	for i := 0; i < 4; i++ {
-		require.True(t, gate.tryReserve())
-	}
+	sockets := []*budgetConn{testSocket(t, gate), testSocket(t, gate), testSocket(t, gate), testSocket(t, gate)}
 	require.NoError(t, gate.resize(2))
-	require.True(t, gate.tryRetireExcessConnection())
-	require.True(t, gate.tryRetireExcessConnection())
+	require.True(t, sockets[0].retire(false))
+	require.True(t, sockets[1].retire(false))
 
 	var sweeps atomic.Int32
 	r := startTestReconciler(t, gate, func() {
 		sweeps.Add(1)
-		for i := 0; i < 4; i++ {
-			gate.tryRetireExcessConnection()
+		for _, socket := range sockets {
+			socket.retire(false)
 		}
 	})
 	r.requestReconciliation()
@@ -411,15 +405,15 @@ func TestReconciliationWaitsForAlreadySelectedClosures(t *testing.T) {
 	r.requestReconciliation()
 	assert.Eventually(t, func() bool { return gate.getNumConnsRetiring() == 3 },
 		time.Second, time.Millisecond)
-	require.False(t, gate.tryRetireExcessConnection())
+	require.False(t, sockets[3].retire(false))
 	assert.EqualValues(t, 4, gate.getTotalOpenConns())
 }
 
 func TestReconciliationUsesLatestLimit(t *testing.T) {
 	gate, err := newResizableGate(2)
 	require.NoError(t, err)
-	require.True(t, gate.tryReserve())
-	require.True(t, gate.tryReserve())
+	socket := testSocket(t, gate)
+	testSocket(t, gate)
 	require.NoError(t, gate.resize(1))
 	var sweeps atomic.Int32
 	firstSweep := make(chan struct{})
@@ -429,7 +423,7 @@ func TestReconciliationUsesLatestLimit(t *testing.T) {
 			close(firstSweep)
 			<-resumeSweep
 		}
-		gate.tryRetireExcessConnection()
+		socket.retire(false)
 	})
 	// Unblock the sweep even if the test fails.
 	t.Cleanup(func() {
@@ -461,8 +455,8 @@ func TestCloseStopsReconciliationWithExcessConnections(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
 	// Simulate outstanding constructors with no idle resources to sweep.
-	require.True(t, r.gate.tryReserve())
-	require.True(t, r.gate.tryReserve())
+	testSocket(t, r.gate)
+	testSocket(t, r.gate)
 	require.NoError(t, r.Resize(1))
 	require.NoError(t, r.Resize(1)) // Same-limit requests are also safe.
 	closed := make(chan struct{})
@@ -505,7 +499,7 @@ func TestSaturatedAcquireSkipsConstruction(t *testing.T) {
 	gate, err := newResizableGate(20)
 	require.NoError(t, err)
 	for i := 0; i < 20; i++ {
-		require.True(t, gate.tryReserve())
+		require.NoError(t, gate.reserve())
 	}
 	var attempts atomic.Int32
 	results := make(chan error, 200)
@@ -547,7 +541,7 @@ func TestSaturatedAcquireResumesWhenAvailable(t *testing.T) {
 		t.Run(event, func(t *testing.T) {
 			gate, err := newResizableGate(1)
 			require.NoError(t, err)
-			require.True(t, gate.tryReserve())
+			require.NoError(t, gate.reserve())
 			checks, attempts := 0, 0
 			idle := false
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -565,7 +559,7 @@ func TestSaturatedAcquireResumesWhenAvailable(t *testing.T) {
 					case "grow":
 						require.NoError(t, gate.resize(2))
 					case "closed_connection":
-						gate.connClosed()
+						(&budgetConn{gate: gate}).refund()
 					}
 				}
 				return idle
@@ -584,7 +578,7 @@ func TestSaturatedAcquireReturnsAfterPoolClose(t *testing.T) {
 	r, err := New(context.Background(), testConfig(t, 2), 1)
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
-	require.True(t, r.gate.tryReserve()) // Simulate occupied physical capacity.
+	require.NoError(t, r.gate.reserve()) // Simulate occupied physical capacity.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	r.Close()
@@ -618,14 +612,17 @@ func TestDialConfigSkipsPoolAccountingAndPreservesBeforeConnect(t *testing.T) {
 	assert.Equal(t, "dynamic-token", connCfg.Password)
 	assert.Zero(t, r.TotalConnectionsOpen())
 
-	// Even when the pool is at its virtual limit, DialConfig.BeforeConnect must succeed without leaking slots.
-	require.True(t, r.gate.tryReserve())
-	t.Cleanup(r.gate.connConstructionFailed)
-	require.ErrorIs(t, r.Config().BeforeConnect(t.Context(), r.Config().ConnConfig.Copy()), errVirtualConnectionLimit)
+	// Even when the pool is at its virtual limit, DialConfig.BeforeConnect
+	// must succeed without leaking slots. The wrapped dialer rejects pool
+	// dials; BeforeConnect itself runs the caller hook.
+	require.NoError(t, r.gate.reserve())
+	t.Cleanup(func() { (&budgetConn{gate: r.gate}).refund() })
+	require.ErrorIs(t, r.gate.reserve(), errVirtualConnectionLimit)
+	require.NoError(t, r.Config().BeforeConnect(t.Context(), r.Config().ConnConfig.Copy()))
 
 	connCfg2 := dialCfg.ConnConfig.Copy()
 	require.NoError(t, dialCfg.BeforeConnect(t.Context(), connCfg2))
-	assert.Equal(t, 2, called)
+	assert.Equal(t, 3, called)
 	assert.Equal(t, "dynamic-token", connCfg2.Password)
 	assert.EqualValues(t, 1, r.TotalConnectionsOpen())
 }

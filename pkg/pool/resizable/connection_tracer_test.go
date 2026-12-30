@@ -7,36 +7,17 @@ package resizable
 
 import (
 	"context"
-	"errors"
+	"net"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-func TestConnectionTracerReleasesFailedReservationOnce(t *testing.T) {
-	releases := 0
-	tracer := newConnectionTracer(nil, func() { releases++ })
-	failure := pgx.TraceConnectEndData{Err: errors.New("connect failed")}
-
-	tracer.TraceConnectEnd(context.Background(), failure)
-	tracer.TraceConnectEnd(context.Background(), failure)
-
-	assert.Equal(t, 1, releases)
-}
-
-func TestConnectionTracerKeepsSuccessfulReservation(t *testing.T) {
-	releases := 0
-	tracer := newConnectionTracer(nil, func() { releases++ })
-
-	tracer.TraceConnectEnd(context.Background(), pgx.TraceConnectEndData{})
-
-	assert.Zero(t, releases)
-}
 
 func TestConnectionTracerDelegatesSupportedInterfaces(t *testing.T) {
 	underlying := &recordingTracer{}
-	tracer := newConnectionTracer(underlying, func() {})
+	tracer := newConnectionTracer(underlying, testGate(t, 1))
 	ctx := context.Background()
 
 	tracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{})
@@ -48,13 +29,13 @@ func TestConnectionTracerDelegatesSupportedInterfaces(t *testing.T) {
 	tracer.TraceCopyFromEnd(ctx, nil, pgx.TraceCopyFromEndData{})
 	tracer.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{})
 	tracer.TracePrepareEnd(ctx, nil, pgx.TracePrepareEndData{})
-	tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{})
+	tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: testConfig(t, 1).ConnConfig})
 	tracer.TraceConnectEnd(ctx, pgx.TraceConnectEndData{})
 
 	assert.Equal(t, []string{
 		"query-start", "query-end",
 		"batch-start", "batch-query", "batch-end",
-		"copy-start", "copy-end",
+		"copy-from-start", "copy-from-end",
 		"prepare-start", "prepare-end",
 		"connect-start", "connect-end",
 	}, underlying.calls)
@@ -62,17 +43,55 @@ func TestConnectionTracerDelegatesSupportedInterfaces(t *testing.T) {
 
 func TestConnectionTracerSupportsNilAndQueryOnlyTracers(t *testing.T) {
 	ctx := context.Background()
-	tracer := newConnectionTracer(nil, func() {})
+	gate := testGate(t, 1)
+	tracer := newConnectionTracer(nil, gate)
 	assert.Equal(t, ctx, tracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{}))
 	assert.Equal(t, ctx, tracer.TraceCopyFromStart(ctx, nil, pgx.TraceCopyFromStartData{}))
 	assert.Equal(t, ctx, tracer.TracePrepareStart(ctx, nil, pgx.TracePrepareStartData{}))
-	assert.Equal(t, ctx, tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{}))
+	// The first dial is wrapped and tagged; a later connect on the same tracer
+	// stays detached, as when a config is copied from a checked-out connection.
+	first := tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: testConfig(t, 1).ConnConfig})
+	assert.IsType(t, &connectAttempt{}, first.Value(connectKey{}))
+	second := tracer.TraceConnectStart(ctx, pgx.TraceConnectStartData{ConnConfig: testConfig(t, 1).ConnConfig})
+	assert.Nil(t, second.Value(connectKey{}))
 
 	query := &queryOnlyTracer{}
-	tracer = newConnectionTracer(query, func() {})
+	tracer = newConnectionTracer(query, gate)
 	tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
 	tracer.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 	assert.True(t, query.called)
+}
+
+func TestConnectionTracerDetachesStandaloneDials(t *testing.T) {
+	gate := testGate(t, 1)
+	cfg := testConfig(t, 2)
+	var dialed int
+	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		dialed++
+		c, peer := net.Pipe()
+		t.Cleanup(func() { _ = peer.Close() })
+		return c, nil
+	}
+	installHooks(cfg, gate)
+	c := cfg.ConnConfig.Copy()
+	require.NoError(t, cfg.BeforeConnect(t.Context(), c))
+	poolCtx := c.Tracer.(pgx.ConnectTracer).TraceConnectStart(t.Context(), pgx.TraceConnectStartData{ConnConfig: c})
+	poolConn, err := c.DialFunc(poolCtx, "tcp", "localhost")
+	require.NoError(t, err)
+	require.IsType(t, &budgetConn{}, poolConn)
+	require.EqualValues(t, 1, gate.getTotalOpenConns())
+
+	// A config copied from that checked-out connection keeps the wrapped dialer
+	// and this tracer; its standalone dial must not charge the source pool.
+	copied := c.Copy()
+	standalone := c.Tracer.(pgx.ConnectTracer).TraceConnectStart(t.Context(), pgx.TraceConnectStartData{ConnConfig: copied})
+	assert.Nil(t, standalone.Value(connectKey{}))
+	conn, err := copied.DialFunc(standalone, "tcp", "localhost")
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, dialed)
+	assert.EqualValues(t, 1, gate.getTotalOpenConns(), "standalone dial must not charge the source pool")
+	require.ErrorIs(t, gate.reserve(), errVirtualConnectionLimit)
+	_ = conn
 }
 
 type queryOnlyTracer struct{ called bool }
@@ -105,11 +124,11 @@ func (t *recordingTracer) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBat
 	t.record("batch-end")
 }
 func (t *recordingTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceCopyFromStartData) context.Context {
-	t.record("copy-start")
+	t.record("copy-from-start")
 	return ctx
 }
 func (t *recordingTracer) TraceCopyFromEnd(context.Context, *pgx.Conn, pgx.TraceCopyFromEndData) {
-	t.record("copy-end")
+	t.record("copy-from-end")
 }
 func (t *recordingTracer) TracePrepareStart(ctx context.Context, _ *pgx.Conn, _ pgx.TracePrepareStartData) context.Context {
 	t.record("prepare-start")

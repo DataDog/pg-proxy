@@ -99,11 +99,11 @@ func acquireWithGate(
 			return nil, err
 		}
 		signal := gate.getAvailabilitySignal()
-		// Do not invoke pgx's constructor merely to have BeforeConnect reject it.
+		// Do not invoke pgx's constructor merely to have the dialer reject it.
 		// Availability is a hint: competing acquisitions can still win the race.
 		if gate.hasCapacity() || idleAvailable() {
 			conn, err := acquire(ctx)
-			if !errors.Is(err, errVirtualConnectionLimit) {
+			if !onlyVirtualLimit(err) {
 				return conn, err
 			}
 		}
@@ -111,6 +111,25 @@ func acquireWithGate(
 			return nil, err
 		}
 	}
+}
+
+// pgconn joins per-address failures. A capacity miss must not mask another
+// address's dial, TLS, or authentication error.
+func onlyVirtualLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyVirtualLimit(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	return errors.Is(err, errVirtualConnectionLimit)
 }
 
 // Resize accepts a new virtual connection limit without waiting for physical

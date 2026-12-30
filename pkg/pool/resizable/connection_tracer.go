@@ -7,31 +7,39 @@ package resizable
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 )
 
 // connectionTracer preserves every pgx tracing interface exposed by an
-// existing tracer and releases a reserved gate slot when connection setup
-// fails. pgx has no connection-failure lifecycle hook, so ConnectTracer is needed
-// to account for failures after BeforeConnect reserves capacity.
+// existing tracer and tags the dial context of one pgx.ConnectConfig call.
+// pgconn also uses the dialer for out-of-band cancellation sockets.
 type connectionTracer struct {
+	gate     *resizableGate
 	query    pgx.QueryTracer
 	batch    pgx.BatchTracer
 	copyFrom pgx.CopyFromTracer
 	prepare  pgx.PrepareTracer
 	connect  pgx.ConnectTracer
-
-	onConnectFailure func()
-	releaseOnce      sync.Once
+	// wrapped is set once this tracer has wrapped a dial. A config copied from
+	// a checked-out connection (Conn.Config()) carries the tracer of a
+	// finished pool dial, so its standalone connects stay detached from the
+	// gate and pass through the stale wrapped dialer and hooks uncounted.
+	wrapped atomic.Bool
 }
 
-func newConnectionTracer(underlying pgx.QueryTracer, onConnectFailure func()) *connectionTracer {
-	tracer := &connectionTracer{
-		query:            underlying,
-		onConnectFailure: onConnectFailure,
-	}
+type connectKey struct{}
+
+// Each ConnectConfig call tries fallback addresses sequentially. Its dialer
+// may also be called concurrently by a cancellation handler.
+type connectAttempt struct {
+	socket      *budgetConn
+	established atomic.Bool
+}
+
+func newConnectionTracer(underlying pgx.QueryTracer, gate *resizableGate) *connectionTracer {
+	tracer := &connectionTracer{query: underlying, gate: gate}
 	tracer.batch, _ = underlying.(pgx.BatchTracer)
 	tracer.copyFrom, _ = underlying.(pgx.CopyFromTracer)
 	tracer.prepare, _ = underlying.(pgx.PrepareTracer)
@@ -99,15 +107,20 @@ func (t *connectionTracer) TracePrepareEnd(ctx context.Context, conn *pgx.Conn, 
 
 func (t *connectionTracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnectStartData) context.Context {
 	if t.connect != nil {
-		return t.connect.TraceConnectStart(ctx, data)
+		ctx = t.connect.TraceConnectStart(ctx, data)
 	}
-	return ctx
+	if t.wrapped.Swap(true) {
+		// Copied config: standalone dials must not charge or gate on the
+		// source pool. The copy's stale dialer and hook wrappers pass through
+		// because this context carries no connect attempt.
+		return ctx
+	}
+	attempt := new(connectAttempt)
+	t.gate.wrapDials(data.ConnConfig, attempt)
+	return context.WithValue(ctx, connectKey{}, attempt)
 }
 
 func (t *connectionTracer) TraceConnectEnd(ctx context.Context, data pgx.TraceConnectEndData) {
-	if data.Err != nil {
-		defer t.releaseOnce.Do(t.onConnectFailure)
-	}
 	if t.connect != nil {
 		t.connect.TraceConnectEnd(ctx, data)
 	}
