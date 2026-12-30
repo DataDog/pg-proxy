@@ -53,7 +53,7 @@ func TestReadSharedConfigFiles(t *testing.T) {
 	}
 	t.Setenv("PG_PROXY_BACKEND_URL", "invalid-and-must-be-ignored")
 	for extension, contents := range map[string]string{
-		"json": `{"databases":[{"name":"primary","host":"localhost","dbName":"postgres","username":"postgres","password":"test-password","maxConns":2,"connectionOptions":{"statement_timeout":"5s"}}],"clusters":{"orders":{"primary":"primary"}},"logicalDatabases":{"client-db":{"cluster":"orders"}},"proxy":{"listenerAddress":"127.0.0.1:0","postgresMsgBufferSize":4096,"clientDisconnectTimer":true}}`,
+		"json": `{"databases":[{"name":"primary","host":"localhost","dbName":"postgres","username":"postgres","password":"test-password","maxConns":2,"connectionOptions":{"statement_timeout":"5s"}}],"clusters":{"orders":{"primary":"primary"}},"logicalDatabases":{"client-db":{"cluster":"orders"}},"proxy":{"listenerAddress":"127.0.0.1:0","postgresMsgBufferSize":4096,"clientDisconnectTimer":true,"clientMessageLimit":65536}}`,
 		"yaml": `databases:
 - name: primary
   host: localhost
@@ -70,6 +70,7 @@ proxy:
   listener_address: '127.0.0.1:0'
   postgres_msg_buffer_size: 4096
   client_disconnect_timer: true
+  client_message_limit: 65536
 `,
 	} {
 		t.Run(extension, func(t *testing.T) {
@@ -85,6 +86,7 @@ proxy:
 			require.Equal(t, "orders", cfg.logicalDatabases["client-db"].Cluster)
 			require.Equal(t, "primary", cfg.clusters["orders"].Primary)
 			require.Equal(t, "127.0.0.1:0", cfg.listenAddress)
+			require.Equal(t, 65536, cfg.clientMessageLimit)
 			require.Equal(t, 4096, cfg.messageBufferSize)
 			require.True(t, cfg.clientDisconnectTimer)
 			require.Equal(t, "test-password", cfg.databases["primary"].ConnConfig.Password)
@@ -698,5 +700,21 @@ func TestListenNotifyConfig(t *testing.T) {
 				require.Equal(t, tc.globalBytes, cfg.listenNotifyMaxQueueBytes)
 			})
 		}
+	}
+}
+
+func TestClientMessageLimitConfig(t *testing.T) {
+	for _, limit := range []int{-1, 0, 65536} {
+		shared := ossConfig()
+		shared.Proxy.ClientMessageLimit = limit
+		raw, err := json.Marshal(shared)
+		require.NoError(t, err)
+		cfg, err := parseConfig([]string{"-config", writeConfig(t, "json", string(raw))})
+		if limit < 0 {
+			require.ErrorContains(t, err, "client_message_limit")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, limit, cfg.clientMessageLimit)
 	}
 }

@@ -82,6 +82,23 @@ func (s *Session) resetDrainReadDeadline() {
 	}
 }
 
+// pgx uses the same size error for requests and replies; keep its origin.
+type clientMessageLimitError struct{ cause error }
+
+func (e *clientMessageLimitError) Error() string { return e.cause.Error() }
+func (e *clientMessageLimitError) Unwrap() error { return e.cause }
+
+func (s *Session) readClientMessage() (pgproto3.FrontendMessage, error) {
+	msg, err := s.clientConn.Receive()
+	if err != nil {
+		var oversized *pgproto3.ExceededMaxBodyLenErr
+		if errors.As(err, &oversized) {
+			return msg, &clientMessageLimitError{cause: err}
+		}
+	}
+	return msg, err
+}
+
 // receiveMessage reads the next client message, transparently absorbing the read
 // deadline timeouts used for graceful drain. Its callers only ever read while they
 // already hold in-flight work — a backend checkout (handleTransaction) or a
@@ -95,7 +112,7 @@ func (s *Session) resetDrainReadDeadline() {
 // Run()/drain() wind the session down, so it handles the timeout itself.
 func (s *Session) receiveMessage() (pgproto3.FrontendMessage, error) {
 	for {
-		msg, err := s.clientConn.Receive()
+		msg, err := s.readClientMessage()
 		// Only absorb the drain read timeout when we hold the underlying net.Conn
 		// and can actually re-arm the deadline. Otherwise resetDrainReadDeadline is
 		// a no-op, the (past) deadline stays in effect, and this loop would busy-spin
@@ -927,7 +944,7 @@ func (s *Session) drainUntilSync() error {
 }
 
 func (s *Session) receiveAndHandleMessage() error {
-	msg, err := s.clientConn.Receive()
+	msg, err := s.readClientMessage()
 	if err != nil {
 		if s.pubsubEvicted.Load() != 0 {
 			s.close(io.EOF)
@@ -2115,6 +2132,12 @@ func (s *Session) close(err error) {
 	if !suppressCloseError {
 		s.recordCloseError(err)
 		s.clientWriteMu.Lock()
+		var oversized *clientMessageLimitError
+		if errors.As(err, &oversized) && s.clientNetConn != nil {
+			// The unread body prevents recovery; a client still uploading it may
+			// never read our error, so bound the terminal write before disconnecting.
+			_ = s.clientNetConn.SetWriteDeadline(time.Now().Add(time.Second))
+		}
 		s.clientConn.Send(closeErrorResponse(err))
 		_ = s.clientConn.Flush()
 		s.clientWriteMu.Unlock()
@@ -2134,6 +2157,15 @@ func (s *Session) recordBackendDestroyedOnClientDisconnect(path string) {
 }
 
 func closeErrorResponse(err error) *pgproto3.ErrorResponse {
+	var oversized *clientMessageLimitError
+	if errors.As(err, &oversized) {
+		return &pgproto3.ErrorResponse{
+			Severity: "FATAL",
+			Code:     pgerrcode.ProgramLimitExceeded,
+			Message:  "client message exceeds configured size limit",
+			Detail:   oversized.Error(),
+		}
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && query.IsSwitchoverSignature(pgErr.Code, pgErr.Message) {
 		return &pgproto3.ErrorResponse{

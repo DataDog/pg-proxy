@@ -137,6 +137,9 @@ type ProxySettings struct {
 // The pg-proxy executable loads the certificate and key at startup.
 type Proxy struct {
 	ProxySettings `yaml:",inline" mapstructure:",squash"`
+	// ClientMessageLimit caps each post-authentication message body in bytes.
+	// Zero disables the limit; negative values are invalid.
+	ClientMessageLimit int `json:"clientMessageLimit,omitempty" yaml:"client_message_limit,omitempty"`
 	// PasswordAuthEnabled selects standalone SCRAM authentication independently of
 	// JWTAuthEnabled. Applications using ProxySettings keep their own selection.
 	PasswordAuthEnabled bool   `json:"passwordAuthEnabled,omitempty" yaml:"password_auth_enabled,omitempty"`
