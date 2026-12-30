@@ -212,29 +212,37 @@ func (l *Listener[T]) Run() error {
 	// observe cancellation. Closing the socket wakes Accept with an error.
 	stop := context.AfterFunc(l.ctx, func() { _ = l.ln.Close() })
 	defer stop()
+	// Track admitted connections until they register a session or exit startup.
+	var startups sync.WaitGroup
 	for {
 		conn, err := l.ln.Accept()
 		if err != nil {
 			if l.ctx.Err() == nil {
 				return err
 			}
-			// The listener is now closed but some sessions might still be running.
-			// We need to wait for them here, as the process will halt after exiting this function.
+			// A connection past its last cancellation check can still register.
+			startups.Wait()
+			// Drain registered sessions before the caller tears down shared resources.
 			if l.cfg.Hooks.Lifecycle.WaitAll != nil {
 				l.cfg.Hooks.Lifecycle.WaitAll()
 			}
 			return nil
 		}
-		releaseStartup := func() {}
 		if l.pending != nil {
 			select {
 			case l.pending <- struct{}{}:
-				releaseStartup = sync.OnceFunc(func() { <-l.pending })
 			default:
 				_ = conn.Close()
 				continue
 			}
 		}
+		startups.Add(1)
+		releaseStartup := sync.OnceFunc(func() {
+			if l.pending != nil {
+				<-l.pending
+			}
+			startups.Done()
+		})
 		configureKeepalive(conn)
 		go l.handleConnWithLoadShedding(conn, releaseStartup)
 	}
@@ -283,18 +291,22 @@ func (l *Listener[T]) handleConnWithLoadShedding(conn net.Conn, releaseStartup f
 	}
 	if err := l.cfg.Hooks.LoadShedder.Run(l.ctx, func() { l.handleConn(conn, releaseStartup) }); err != nil {
 		// Send an error response to a connection rejected by the load shedder.
-		handleLoadSheddingRejection(conn)
+		handleLoadSheddingRejection(l.ctx, conn)
 	}
 }
 
 // handleConn accepts a network connection and adds it to the listener for tracking.
 func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	ctx := pgproxy.ContextWithLogger(l.ctx, pgproxy.LoggerFromContext(l.ctx).With("connection_id", crypto_rand.Text()))
-	// Startup can block in TLS negotiation or an authentication exchange before
-	// there is a session/drain watcher. Interrupt reads on shutdown while keeping
-	// writes available for the existing terminal-error and session-drain paths;
-	// capturing it separately avoids racing with the TLS wrapper assignment.
+	// Close the underlying socket on shutdown without waiting for TLS or PostgreSQL writes.
 	startupConn := conn
+	startupClosed := make(chan struct{})
+	stopStartup := context.AfterFunc(l.ctx, func() {
+		_ = startupConn.Close()
+		close(startupClosed)
+	})
+	defer stopStartup()
+
 	startupCtx := ctx
 	cancelStartup := func() {}
 	if l.cfg.StartupTimeout > 0 {
@@ -307,18 +319,7 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 		}
 	}
 	defer cancelStartup()
-	startupStopped := make(chan struct{})
-	stopStartup := context.AfterFunc(startupCtx, func() {
-		_ = startupConn.SetReadDeadline(time.Now())
-		close(startupStopped)
-	})
-	finishStartup := sync.OnceFunc(func() {
-		if !stopStartup() {
-			<-startupStopped
-		}
-	})
-	defer finishStartup()
-	processed, first, err := l.attemptTLSUpgrade(conn)
+	processed, first, err := l.attemptTLSUpgrade(startupCtx, conn)
 	// If it is non-nil, processed is the connection that should be used for the rest
 	// of the session. It may be unchanged or TLS-wrapped. Override conn before
 	// deferring Close so the correct connection is closed on exit.
@@ -340,18 +341,19 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	}
 	startupCtx = pgproxy.ContextWithLogger(startupCtx, pgproxy.LoggerFromContext(ctx))
 	session, err := l.handleFirstMessage(ctx, startupCtx, conn, first)
-	finishStartup()
-	cancelStartup()
-	if err == nil && l.cfg.StartupTimeout > 0 {
-		_ = conn.SetDeadline(time.Time{})
-	}
-	// Established sessions use the existing drain watcher below.
 	if err != nil {
 		handleConnError(ctx, conn, err, "first_message_failure")
 		return
 	}
+	// If shutdown already started closing the socket, finish before handing it off.
+	if !stopStartup() {
+		<-startupClosed
+	}
+	cancelStartup()
+	if l.cfg.StartupTimeout > 0 {
+		_ = conn.SetDeadline(time.Time{})
+	}
 
-	releaseStartup()
 	pgproxy.Logger().Debug("Opened connection", "remote", conn.RemoteAddr().String(), "user", session.User(), "database", session.Database())
 	tags := append(session.MetricTags(), "outcome:successful",
 		fmt.Sprintf("with_dynamic_routing:%t", session.DynamicRoutingEnabled()))
@@ -359,6 +361,8 @@ func (l *Listener[T]) handleConn(conn net.Conn, releaseStartup func()) {
 	if l.cfg.Hooks.Lifecycle.Register != nil {
 		l.cfg.Hooks.Lifecycle.Register(session)
 	}
+	// Hand off shutdown accounting only after the session has registered.
+	releaseStartup()
 	defer func() {
 		if l.cfg.Hooks.Lifecycle.Delete != nil {
 			l.cfg.Hooks.Lifecycle.Delete(session)
@@ -413,7 +417,7 @@ func (l *Listener[T]) startDrainWatcher(sessionDone <-chan struct{}, conn net.Co
 //
 // This happens outside handleFirstMessage because errors bubble to handleConn,
 // which must know which connection to use for the client error response.
-func (l *Listener[T]) attemptTLSUpgrade(conn net.Conn) (net.Conn, pgproto3.FrontendMessage, error) {
+func (l *Listener[T]) attemptTLSUpgrade(ctx context.Context, conn net.Conn) (net.Conn, pgproto3.FrontendMessage, error) {
 	pgproxy.Logger().Debug("Accepted connection", "remote", conn.RemoteAddr())
 	// Backend because the proxy is the PostgreSQL backend for this client.
 	client := pgproto3.NewBackend(conn, conn)
@@ -432,13 +436,15 @@ func (l *Listener[T]) attemptTLSUpgrade(conn net.Conn) (net.Conn, pgproto3.Front
 		if _, err = conn.Write([]byte("S")); err != nil {
 			return nil, nil, fmt.Errorf("error sending SSL supported request: %w", err)
 		}
-		upgrade := l.cfg.TLSConnUpgrader
-		if upgrade == nil {
-			// cannot use tls.Server directly because of type mismatch,
-			// as it returns *tls.Conn instead of net.Conn
-			upgrade = func(conn net.Conn, cfg *tls.Config) net.Conn { return tls.Server(conn, cfg) }
+		if l.cfg.TLSConnUpgrader != nil {
+			conn = l.cfg.TLSConnUpgrader(conn, l.cfg.TLSConfig)
+		} else {
+			secure := tls.Server(conn, l.cfg.TLSConfig)
+			if err := secure.HandshakeContext(ctx); err != nil {
+				return secure, nil, fmt.Errorf("error receiving post-ssl startup message: %w", err)
+			}
+			conn = secure
 		}
-		conn = upgrade(conn, l.cfg.TLSConfig)
 		client = pgproto3.NewBackend(conn, conn)
 	}
 	first, err = client.ReceiveStartupMessage()
@@ -647,8 +653,10 @@ func (l *Listener[T]) handleCancel(msg *pgproto3.CancelRequest) error {
 // before being accepted. It peeks at the first startup message: if the client
 // sent an SSLRequest it replies with "N" (a raw ErrorResponse before TLS would
 // be unreadable); otherwise it sends a proper ErrorResponse.
-func handleLoadSheddingRejection(conn net.Conn) {
-	ctx := pgproxy.ContextWithLogger(context.Background(), pgproxy.Logger().With("connection_id", crypto_rand.Text()))
+func handleLoadSheddingRejection(ctx context.Context, conn net.Conn) {
+	ctx = pgproxy.ContextWithLogger(ctx, pgproxy.LoggerFromContext(ctx).With("connection_id", crypto_rand.Text()))
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	defer conn.Close()
 	err := errLoadShedding
 	// Bound reads AND writes so a shed connection that never sends startup bytes
@@ -698,7 +706,7 @@ func handleSessionLimitExceeded(conn net.Conn, err error) error {
 // because of a dependency outage rather than rejected credentials. Neither the
 // response nor the log may include arbitrary hook errors or client payloads.
 func handleConnError(ctx context.Context, conn net.Conn, err error, placement string) {
-	if !shouldReportError(err) {
+	if ctx.Err() != nil || !shouldReportError(err) {
 		return
 	}
 	stage, reason, message, diagnostic := startupFailureDetails(err, placement)
