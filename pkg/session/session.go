@@ -633,7 +633,7 @@ func (s *Session) HandleAction(action actions.ClientMessageAction) error {
 // session, not from a link or a hook that may run on another goroutine.
 func (s *Session) Close(err error)               { s.close(err) }
 func (s *Session) QueryLoadShedder() LoadShedder { return s.queryLoadShedder() }
-func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping() }
+func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping(nil) }
 func (s *Session) RecordNewPreparedStatement(action actions.ClientMessageAction) (bool, error) {
 	return s.handleRecordNewPreparedStmt(action)
 }
@@ -822,7 +822,7 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 				}
 				_ = s.clientNetConn.SetReadDeadline(time.Time{})
 				if s.pendingBackend.Load() != nil || s.pendingReadStates.Load() != nil {
-					s.handleStateRemapping()
+					s.handleStateRemapping(nil)
 					if s.pubsubClosedOnRemap {
 						return io.EOF
 					}
@@ -839,7 +839,7 @@ func (s *Session) handleTransaction(initialMsg pgproto3.FrontendMessage) error {
 			s.close(io.EOF)
 			return fmt.Errorf("session evicted by listen/notify broker: %w", io.EOF)
 		}
-		if s.handleStateRemapping() {
+		if s.skipRemappedMessage(msg) {
 			if s.pubsubClosedOnRemap {
 				return io.EOF
 			}
@@ -942,7 +942,7 @@ func (s *Session) receiveAndHandleMessage() error {
 					_ = s.clientNetConn.SetReadDeadline(time.Time{})
 				}
 				if s.pendingBackend.Load() != nil || s.pendingReadStates.Load() != nil {
-					s.handleStateRemapping()
+					s.handleStateRemapping(nil)
 					if s.pubsubClosedOnRemap {
 						return io.EOF
 					}
@@ -969,7 +969,7 @@ func (s *Session) receiveAndHandleMessage() error {
 	s.recordClientMessageBodyLength(msg)
 
 	// The session may have been reset while waiting for a message.
-	if shouldSkipMessage := s.handleStateRemapping(); shouldSkipMessage {
+	if s.skipRemappedMessage(msg) {
 		if s.pubsubClosedOnRemap {
 			return io.EOF
 		}
@@ -983,6 +983,12 @@ func (s *Session) receiveAndHandleMessage() error {
 	// pings on a held link, empty queries and ";" are NOT bypassed.
 	if intercepted, err := s.interceptBypassingMessage(msg); intercepted {
 		return err
+	}
+
+	// After a remap interrupted a pipeline, even its Sync is local. Don't
+	// admit the tail as a new checkout or let load shedding reject it.
+	if s.discardUntilSync && !s.link.held() {
+		return s.handleOneMessage(msg)
 	}
 
 	// Start client monitoring if a liveness probe is configured (set by the listener
@@ -1055,7 +1061,8 @@ const drainMessage = "Pg-proxy session has been terminated. Reconnect to continu
 // and closes the client connection.
 func (s *Session) drain() error {
 	for {
-		if s.Idle() {
+		// A remap can release the link before the interrupted call reaches Sync.
+		if s.Idle() && !s.discardUntilSync {
 			s.closePubSub()
 			if s.pubsubFatalSent.CompareAndSwap(false, true) {
 				s.clientWriteMu.Lock()
@@ -1082,13 +1089,19 @@ func (s *Session) drain() error {
 	}
 }
 
+// skipRemappedMessage applies pending remaps at either receive boundary.
+// During recovery the current message still needs dispatch: it may be the
+// Sync that ends the interrupted pipeline, or Terminate.
+func (s *Session) skipRemappedMessage(msg pgproto3.FrontendMessage) bool {
+	return s.handleStateRemapping(msg) && (s.pubsubClosedOnRemap || !s.discardUntilSync)
+}
+
 // handleStateRemapping applies any pending warden config updates queued via
 // RemapReadStates / RemapBackend before the next client message. The read-cluster
 // remap is link-safe (only affects future acquisitions). A primary-cluster
 // remap with a busy link force-releases the link (aborting any open tx) and
-// sends the client a fresh ReadyForQuery; returns true in that case to signal
-// the caller to skip the current message.
-func (s *Session) handleStateRemapping() bool {
+// returns true.
+func (s *Session) handleStateRemapping(msg pgproto3.FrontendMessage) bool {
 	if s.pendingBackend.Load() == nil && s.pendingReadStates.Load() == nil {
 		// Nothing to do here, business as usual
 		return false
@@ -1114,23 +1127,37 @@ func (s *Session) handleStateRemapping() bool {
 		// if the link wasn't busy we can just pretend nothing happened and process the received message
 		return false
 	}
-	// The link is currently busy, so we have to forcefully kill it.
-	// This will close the underlying connection to PG as well so no
-	// need to explicitly abort the ongoing transaction.
-	s.releaseCurrentLink(false)
 
-	// We need to handle in-flight transactions
+	// Pending Parses belong to this checkout. Discard the interrupted
+	// pipeline through Sync so its tail can't execute on the replacement
+	// outside the aborted transaction. A Flush can leave no replies
+	// outstanding without ending the pipeline.
+	_, flush := msg.(*pgproto3.Flush)
+	if flush || isExtendedQueryMessage(msg) || s.link.NextExpectation() != query.NoReply {
+		s.setDiscardUntilSync(true)
+	}
+	s.invalidatePendingStmts(false)
+	s.releaseCurrentLink(false)
 
 	pgproxy.Logger().Warn("session link remapped during transaction", "session_id", s.pid)
 
 	// Inform the client about the reset
 	rollbackError := buildTransactionRollbackErrorResponse()
-	readyForQuery := buildReadyForQueryIdleMessage()
+	s.obsVals.traceState.FinishRootTrace(pgconn.ErrorResponseToPgError(rollbackError))
 	s.notifyBackendMessage(rollbackError)
-	s.notifyBackendMessage(readyForQuery)
+	readyForQuery := buildReadyForQueryIdleMessage()
+	if s.paramTypes != nil {
+		// No more ParameterDescriptions can arrive for the aborted checkout.
+		s.observeBackendMessage(readyForQuery)
+	}
+	if !s.discardUntilSync {
+		s.notifyBackendMessage(readyForQuery)
+	}
 	s.clientWriteMu.Lock()
 	s.clientConn.Send(rollbackError)
-	s.clientConn.Send(readyForQuery)
+	if !s.discardUntilSync {
+		s.clientConn.Send(readyForQuery)
+	}
 	var flushErr error
 	if len(s.observers) == 0 {
 		_ = s.clientConn.Flush()
@@ -1142,12 +1169,6 @@ func (s *Session) handleStateRemapping() bool {
 		s.notifyClientFlushSucceeded()
 	}
 
-	// TODO: this abort does not drain an in-flight extended-query pipeline
-	// nor reset checkout-scoped state (pending prepared statements, root trace). After this
-	// ReadyForQuery, a pipeline tail (Bind/Execute/Sync) can be admitted as a new
-	// checkout out of protocol order, and can be independently load-shed. This is a
-	// pre-existing gap, not introduced by the connection-checkout RIF change.
-	// Skip processing the message
 	return true
 }
 
@@ -1229,6 +1250,12 @@ func (s *Session) handleAction(action ClientMessageAction) error {
 
 	if action.InvalidateUnnamedPreparedStmt {
 		s.invalidateUnnamedStmt()
+	}
+
+	if action.ProxyMsgToPg == nil && action.RecordNewPreparedStmt != nil {
+		if err := s.pStmtState.AddConfirmedNamedStmt(action.RecordNewPreparedStmt); err != nil {
+			return err
+		}
 	}
 
 	if len(action.ReplyMsgsToClient) > 0 {
@@ -1336,8 +1363,7 @@ func (s *Session) startMirrorWorker(tags []string) {
 	}
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
 	// Confirmed-only is enough: this runs only while no link is held, and the release path
-	// invalidates pending stmts just before clearing the link. The backend-remap abort does
-	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
+	// invalidates pending stmts just before clearing the link, including on a backend remap.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())
 	go s.mirrorWorker.Run()
 }

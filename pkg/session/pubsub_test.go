@@ -692,6 +692,29 @@ func TestSessionRemapBackendDisconnectsListeningSession(t *testing.T) {
 	}, time.Second, 5*time.Millisecond)
 }
 
+func TestSessionRemapDisconnectsListenerEvenWhileDiscarding(t *testing.T) {
+	fc := newFakeBrokerConn()
+	broker := listennotify.NewBroker(listennotify.Config{
+		Dial: func(context.Context) (listennotify.Conn, error) { return fc, nil },
+	})
+	defer broker.Close()
+
+	h := newCycleHarness(t, false)
+	c := h.newClient(func(cfg *Config) { cfg.Backend = &pubsubTestBackend{broker: broker} })
+	defer c.session.Close(nil)
+
+	c.conn.in = encodeMessages(t, &pgproto3.Query{String: "LISTEN ch"})
+	require.NoError(t, c.session.ReceiveAndHandleMessage())
+	require.NoError(t, c.session.HandleAction(ClientMessageAction{DiscardUntilSync: true}))
+	require.True(t, c.session.DiscardUntilSync())
+
+	// Sync must not be handled locally after the remap closed the listener.
+	c.session.RemapBackend(h.backend)
+	c.conn.in = encodeMessages(t, &pgproto3.Sync{})
+	require.ErrorIs(t, c.session.ReceiveAndHandleMessage(), io.EOF)
+	require.True(t, c.session.pubsubFatalSent.Load())
+}
+
 func TestSessionPubSubGuardrailsReturnErrorWithoutClosingSession(t *testing.T) {
 	fc := newFakeBrokerConn()
 	broker := listennotify.NewBroker(listennotify.Config{
