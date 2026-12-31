@@ -19,16 +19,18 @@ import (
 // The application must start and stop the Datadog tracer.
 type Tracer struct{}
 
-func options() []tracer.StartSpanOption {
-	return []tracer.StartSpanOption{tracer.Tag(ext.SpanKind, ext.SpanKindServer), tracer.Tag(ext.DBSystem, "postgres")}
-}
+var (
+	serverKindTag = tracer.Tag(ext.SpanKind, ext.SpanKindServer)
+	postgresTag   = tracer.Tag(ext.DBSystem, "postgres")
+)
 
 func (Tracer) StartRoot(operation, sql string) (pgproxy.Span, bool) {
 	return startRoot(operation, sql)
 }
 
 func startRoot(operation, sql string) (span, bool) {
-	opts := append(options(), tracer.Tag(ext.DBStatement, sql))
+	options := [4]tracer.StartSpanOption{serverKindTag, postgresTag, tracer.Tag(ext.DBStatement, sql)}
+	opts := options[:3]
 	propagated := false
 	if sql != "" {
 		carrier := tracer.SQLCommentCarrier{Query: sql}
@@ -55,7 +57,9 @@ func (Tracer) WarnNamedPreparedStatement(name, sql, service string) {
 type span struct{ span *tracer.Span }
 
 func (s span) StartChild(operation string) pgproxy.Span {
-	return span{s.span.StartChild(operation, options()...)}
+	// StartChild appends the parent option to the caller-owned slice.
+	options := [3]tracer.StartSpanOption{serverKindTag, postgresTag}
+	return span{s.span.StartChild(operation, options[:2]...)}
 }
 func (s span) SetTag(key string, value any) { s.span.SetTag(key, value) }
 func (s span) Finish(err error) {
