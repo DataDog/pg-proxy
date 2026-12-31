@@ -278,6 +278,38 @@ func TestSubscribe_BroadcastsUpdatesToEverySubscriber(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.2"}, poolHealth.Snapshot().Resolved)
 }
 
+type roleProber struct{}
+
+func (roleProber) Lookup(string, []string) []string {
+	return []string{"192.0.2.1", "192.0.2.2"}
+}
+
+func (roleProber) Probe(ip, _, _ string, isReadReplica bool, _ []string) (bool, string, error) {
+	if isReadReplica {
+		return ip == "192.0.2.2", "", nil
+	}
+	return ip == "192.0.2.1", "", nil
+}
+
+func TestSubscribe_SameHostDifferentRoles(t *testing.T) {
+	for _, replicaFirst := range []bool{false, true} {
+		w := NewHealthWorker(HealthWorkerConfig{Prober: roleProber{}, AbsenceThreshold: maxFailedHostLookups})
+		first := w.Subscribe("db.example.com", replicaFirst, "app_db", nil, nil)
+		second := w.Subscribe("db.example.com", !replicaFirst, "app_db", nil, nil)
+		a := receivePoolHealth(t, first)
+		b := receivePoolHealth(t, second)
+		assert.Equal(t, map[string]bool{"192.0.2.1": !replicaFirst, "192.0.2.2": replicaFirst}, a.Snapshot().Health)
+		assert.Equal(t, map[string]bool{"192.0.2.1": replicaFirst, "192.0.2.2": !replicaFirst}, b.Snapshot().Health)
+
+		w.Unsubscribe(first)
+		assert.Len(t, w.hosts, 1)
+		w.Refresh()
+		assert.Same(t, b, receivePoolHealth(t, second))
+		w.Unsubscribe(second)
+		assert.Empty(t, w.hosts)
+	}
+}
+
 func TestSubscribe_DifferentHosts_SeparatePoolHealths(t *testing.T) {
 	p := newMockProber(
 		map[string][]string{
