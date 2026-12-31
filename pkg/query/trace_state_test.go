@@ -99,6 +99,39 @@ type samplingSpan struct {
 
 func (s samplingSpan) Sampled() bool { return s.sampled }
 
+func TestFinishTraceMessageTag(t *testing.T) {
+	t.Run("no-op span skips formatting", func(t *testing.T) {
+		root, _ := pgproxy.NoopTracer{}.StartRoot("root", "")
+		child := root.StartChild("child")
+		state := &TraceState{rootTrace: root}
+		query, ready := &pgproto3.Query{}, &pgproto3.ReadyForQuery{}
+		allocs := testing.AllocsPerRun(100, func() {
+			state.trace = child
+			state.AddMessage(query)
+			state.AddMessage(ready)
+			state.FinishTrace()
+		})
+		require.Zero(t, allocs)
+		require.Nil(t, state.Trace())
+		require.Empty(t, state.getMessages())
+	})
+
+	t.Run("custom span retains messages even if unsampled", func(t *testing.T) {
+		child := &operationTestSpan{}
+		state := &TraceState{
+			rootTrace: samplingSpan{sampled: false},
+			trace:     samplingSpan{Span: child, sampled: false},
+		}
+		state.AddMessage(&pgproto3.Query{})
+		state.AddMessage(&pgproto3.ReadyForQuery{})
+		err := errors.New("query failed")
+		state.FinishTrace(err)
+		require.Equal(t, "*pgproto3.Query, *pgproto3.ReadyForQuery", child.tags["messages"])
+		require.ErrorIs(t, child.finishErr, err)
+		require.Empty(t, state.getMessages())
+	})
+}
+
 func TestTraceStateSampled(t *testing.T) {
 	testCases := []struct {
 		name string

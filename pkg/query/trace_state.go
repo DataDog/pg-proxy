@@ -365,12 +365,16 @@ func (t *TraceState) FinishRootTrace(errs ...error) {
 	t.usingFullPropagation = false
 }
 
+// NoopTracer returns the same empty value for roots and children. Only skip
+// formatting for that value. Custom spans can use tags even when unsampled.
+var noopSpan, _ = pgproxy.NoopTracer{}.StartRoot("", "")
+
 func finishSpan(span pgproxy.Span, messages []string, errs ...error) pgproxy.Span {
 	if span == nil {
 		return nil
 	}
 
-	if len(messages) > 0 {
+	if len(messages) > 0 && span != noopSpan {
 		span.SetTag("messages", strings.Join(messages, ", "))
 	}
 
