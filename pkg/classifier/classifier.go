@@ -6,6 +6,8 @@
 package classifier
 
 import (
+	"reflect"
+
 	pg_query "github.com/pganalyze/pg_query_go/v6"
 )
 
@@ -72,31 +74,7 @@ func isReadQuery(node *pg_query.Node) bool {
 	case *pg_query.Node_TransactionStmt:
 		return isBeginReadOnlyTx(n.TransactionStmt)
 	case *pg_query.Node_SelectStmt:
-		sel := n.SelectStmt
-		if sel == nil {
-			return false
-		}
-		// Locking clauses look like SELECT ... FOR ...
-		if len(sel.GetLockingClause()) > 0 {
-			return false
-		}
-
-		// WITH <CTE(s)> SELECT ... may contain CTEs that modify data.
-		if with := sel.GetWithClause(); with != nil {
-			for _, cte := range with.GetCtes() {
-				if !isReadQuery(cte.GetCommonTableExpr().GetCtequery()) {
-					return false
-				}
-			}
-		}
-
-		// It is difficult to discern whether an arbitrary function modifies data.
-		if funcCall := getFuncCall(sel); funcCall != nil {
-			return isKnownReadOnlyFunction(funcCall)
-		}
-
-		// SELECT ... INTO ... writes to a table.
-		return sel.GetIntoClause() == nil
+		return n.SelectStmt != nil && isReadOnlyTree(n.SelectStmt)
 	case *pg_query.Node_VariableShowStmt:
 		return true
 	default:
@@ -105,22 +83,56 @@ func isReadQuery(node *pg_query.Node) bool {
 	}
 }
 
-func getFuncCall(selectStmt *pg_query.SelectStmt) *pg_query.FuncCall {
-	if selectStmt == nil {
-		return nil
+// isReadOnlyTree checks the entire parsed SELECT, including set operations,
+// subqueries and expressions. pg_query uses both direct message pointers and
+// Node wrappers, so visiting only Nodes would miss branches such as Larg.
+func isReadOnlyTree(message any) bool {
+	switch n := message.(type) {
+	case *pg_query.Node:
+		return isReadOnlyTree(n.GetNode())
+	case *pg_query.Node_AConst, *pg_query.Node_ColumnRef, *pg_query.Node_ParamRef,
+		*pg_query.Node_RangeVar, *pg_query.Node_String_:
+		// Literals and names can't contain expressions.
+		return true
+	case *pg_query.SelectStmt:
+		if n.GetIntoClause() != nil || len(n.GetLockingClause()) != 0 {
+			return false
+		}
+	case *pg_query.CommonTableExpr:
+		if n.GetCtequery().GetSelectStmt() == nil {
+			return false
+		}
+	case *pg_query.FuncCall:
+		if !isKnownReadOnlyFunction(n) {
+			return false
+		}
 	}
 
-	for _, target := range selectStmt.GetTargetList() {
-		res := target.GetResTarget()
-		if res == nil || res.GetVal() == nil {
+	// Follow populated child messages in the generated structs without
+	// allocating protobuf reflection wrappers for every node and list.
+	msg := reflect.Indirect(reflect.ValueOf(message))
+	if msg.Kind() != reflect.Struct {
+		return true
+	}
+	for i := range msg.NumField() {
+		field := msg.Field(i)
+		if !field.CanInterface() { // Private protobuf state.
 			continue
 		}
-		if funcCall := res.GetVal().GetFuncCall(); funcCall != nil {
-			return funcCall
+		switch field.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if !field.IsNil() && !isReadOnlyTree(field.Interface()) {
+				return false
+			}
+		case reflect.Slice:
+			for j := range field.Len() {
+				if !isReadOnlyTree(field.Index(j).Interface()) {
+					return false
+				}
+			}
 		}
 	}
-
-	return nil
+	return true
 }
 
 func isKnownReadOnlyFunction(funcCall *pg_query.FuncCall) bool {

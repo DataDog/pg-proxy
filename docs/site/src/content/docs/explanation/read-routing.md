@@ -76,7 +76,7 @@ The SQL classifier identifies work eligible for read routing. These examples des
 | `SELECT count(*) FROM items` | Yes |
 | `SELECT * FROM items FOR UPDATE` | No |
 | `SELECT * INTO copy_of_items FROM items` | No |
-| `SELECT count(*) INTO item_count FROM items` | Yes (known issue: on a writable server, this creates table `item_count`; see below) |
+| `SELECT count(*) INTO item_count FROM items` | No |
 | `BEGIN` | No |
 | `START TRANSACTION READ ONLY` | No |
 | `INSERT`, `UPDATE`, `DELETE`, or `EXPLAIN` | No |
@@ -105,15 +105,11 @@ The classifier recognizes these function names for read routing:
 
 Names must match the list, including any schema qualifier. For example, `SELECT count(*) FROM items` is eligible, but `SELECT pg_catalog.count(*) FROM items` is not. The list is fixed in the classifier; it is not a YAML setting, and the proxy does not look up whether a function is read-only in PostgreSQL.
 
-The check looks only at the first item in the `SELECT` list that is itself a function call (and the first such item in each common-table expression's `SELECT` list). If that name is not in the list, the statement is not eligible. Functions anywhere else are not checked, so these statements are classified as reads:
+The classifier checks every function call in the parse tree, including calls inside arguments, other expressions, and subqueries. For example, neither `SELECT count(*), my_writer() FROM items` nor `SELECT * FROM items WHERE my_writer()` is eligible. Even a harmless function outside the list makes the statement ineligible.
 
-- `SELECT count(*), my_writer() FROM items`: a second function in the `SELECT` list.
-- `SELECT * FROM items WHERE my_writer()` or `SELECT * FROM my_writer()`: a function in another clause.
-- `SELECT 1 + my_writer()`: a function inside an expression.
-- `SELECT count(*) INTO item_count FROM items`: the function check runs before the `INTO` check.
-- `SELECT my_writer() UNION SELECT 1`: a function in a set operation.
+The same checks apply to both sides of `UNION`, `INTERSECT`, and `EXCEPT`. A locking clause, `SELECT INTO`, or a data-modifying common-table expression anywhere in the tree rules out read routing. For example, `SELECT * FROM (SELECT * FROM items FOR UPDATE) AS locked` is not eligible.
 
-Where such a statement runs decides what happens, and that is not predictable:
+The proxy checks names, not function bodies. If a function with a recognized name writes data, the result still depends on where the statement runs:
 
 - On a hot-standby replica, a write such as `INSERT`, `UPDATE`, `DELETE`, or `SELECT INTO` fails with SQLSTATE `25006` (read-only transaction). When PostgreSQL reports messages in English, the proxy appends "(a PostgreSQL leader switchover may be in progress; retry shortly)" to the error message. That advice is wrong here: a retry can reach a primary and run the write.
 - On a primary, the write succeeds. Read-routed work can run on a primary: about 10% of eligible reads go to the selected cluster's primary (all of them when that cluster has no replicas), a read falls back to the primary when no replica connection is available within 50 ms (subject to the fallback rate limit described below), and a read cluster's `primary` is writable unless you point it at a physical replica.
