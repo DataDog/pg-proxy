@@ -525,6 +525,64 @@ func TestSessionTransactionalListenCommitAndRollback(t *testing.T) {
 	require.Equal(t, "after-commit", msg.(*pgproto3.NotificationResponse).Payload)
 }
 
+type partialNotificationConn struct {
+	*scriptableClientConn
+	started chan struct{}
+	stop    <-chan struct{}
+}
+
+func (c *partialNotificationConn) Write(p []byte) (int, error) {
+	if len(p) > 4 && p[0] == 'A' {
+		n, err := c.scriptableClientConn.Write(p[:4])
+		close(c.started)
+		<-c.stop
+		if err != nil {
+			return n, err
+		}
+		return n, io.ErrShortWrite
+	}
+	return c.scriptableClientConn.Write(p)
+}
+
+func TestSessionPartialNotificationWriteDuringStop(t *testing.T) {
+	for _, action := range []string{"drain", "remap", "eviction"} {
+		t.Run(action, func(t *testing.T) {
+			fc := newFakeBrokerConn()
+			broker := listennotify.NewBroker(listennotify.Config{
+				Dial: func(context.Context) (listennotify.Conn, error) { return fc, nil },
+			})
+			defer broker.Close()
+
+			conn := &partialNotificationConn{scriptableClientConn: newScriptableClientConn(), started: make(chan struct{})}
+			s := New(Config{Context: t.Context(), Client: pgproto3.NewBackend(conn, conn), ClientConn: conn})
+			sub := s.ensurePubSubSubscriber(broker)
+			defer s.stopPubSubSubscriber()
+			conn.stop = sub.stopCh
+			require.NoError(t, broker.Subscribe(t.Context(), sub, "ch"))
+			fc.push(&pgproto3.NotificationResponse{Channel: "ch"}, nil)
+			select {
+			case <-conn.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("notification write did not start")
+			}
+
+			// The write fails after stop begins, while teardown waits for the writer.
+			switch action {
+			case "drain":
+				require.NoError(t, s.drain())
+			case "remap":
+				s.disconnectPubSubOnRemap()
+			case "eviction":
+				sub.Evict(listennotify.EvictQueueOverflow)
+				require.ErrorIs(t, s.finishPubSubEviction(), io.EOF)
+			}
+			require.Equal(t, []byte{'A', 0, 0, 0}, conn.writeBuf.Bytes(), "no FATAL after a partial notification")
+			require.True(t, conn.closed)
+			require.True(t, s.clientDisconnected.Load())
+		})
+	}
+}
+
 func TestSessionDrainIdleListenerSendsFatalAndUnsubscribes(t *testing.T) {
 	fc := newFakeBrokerConn()
 	broker := listennotify.NewBroker(listennotify.Config{
