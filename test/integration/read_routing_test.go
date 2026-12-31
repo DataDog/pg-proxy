@@ -97,6 +97,10 @@ func TestReadRouting(t *testing.T) {
 				} else {
 					require.Positive(t, nodes["replica"], "some %v reads should go to the replica: %v", mode, nodes)
 				}
+
+				var node string
+				require.NoError(t, conn.QueryRow(ctx, "SELECT node FROM (SELECT node FROM marker FOR UPDATE) AS locked", mode).Scan(&node))
+				require.Equal(t, "primary", node, "%v locking subquery should stay on the primary", mode)
 			}
 
 			for range queries {
