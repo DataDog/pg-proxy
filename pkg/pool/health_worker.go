@@ -122,7 +122,7 @@ type HealthProber interface {
 }
 
 // HealthWorkerHooks reports subscription counts and refresh activity.
-// Callbacks may run concurrently across hosts. Evicted must not read the snapshot.
+// Callbacks may run concurrently across hosts and roles. Evicted must not read the snapshot.
 type HealthWorkerHooks struct {
 	Subscriptions      func(count int, tags []string)
 	CheckStarted       func(tags []string)
@@ -271,12 +271,17 @@ func NewHealthWorker(cfg HealthWorkerConfig) *HealthWorker {
 		hooks:            cfg.Hooks,
 		sqlHooks:         cfg.SQLHooks,
 		newSQLChecker:    cfg.NewSQLChecker,
-		hosts:            make(map[string]*PoolHealth),
+		hosts:            make(map[healthHostKey]*PoolHealth),
 		subscriptions:    make(map[HealthUpdates]*healthSubscription),
 	}
 }
 
-// HealthWorker shares health checks and snapshots among pools targeting the same host.
+type healthHostKey struct {
+	host          string
+	isReadReplica bool
+}
+
+// HealthWorker shares health checks and snapshots among pools targeting the same host and role.
 type HealthWorker struct {
 	interval         time.Duration
 	sqlInterval      time.Duration
@@ -287,11 +292,11 @@ type HealthWorker struct {
 	newSQLChecker    func(context.Context) *SQLHealthChecker
 
 	mu            sync.Mutex
-	hosts         map[string]*PoolHealth
+	hosts         map[healthHostKey]*PoolHealth
 	subscriptions map[HealthUpdates]*healthSubscription
 }
 
-// PoolHealth is a shared snapshot for a subscribed host.
+// PoolHealth is a shared snapshot for a subscribed host and role.
 type PoolHealth struct {
 	host          string
 	isReadReplica bool
@@ -702,8 +707,9 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 		routingEvaluation = sql.RoutingEnabled(context.Background())
 	}
 
+	key := healthHostKey{host: host, isReadReplica: isReadReplica}
 	w.mu.Lock()
-	poolHealth, existed := w.hosts[host]
+	poolHealth, existed := w.hosts[key]
 	if !existed {
 		healthTags := slices.Clone(tags)
 		if hostTag := "postgres_host:" + host; !slices.Contains(healthTags, hostTag) {
@@ -722,7 +728,7 @@ func (w *HealthWorker) Subscribe(host string, isReadReplica bool, dbName string,
 			ready:               make(chan struct{}),
 			subscriptionTargets: make(map[HealthUpdates]*sqlHealthTarget),
 		}
-		w.hosts[host] = poolHealth
+		w.hosts[key] = poolHealth
 	}
 	var target *sqlHealthTarget
 	var refreshRouting bool
@@ -824,8 +830,9 @@ func (w *HealthWorker) Unsubscribe(subscription HealthUpdates) {
 	delete(poolHealth.subscribers, subscription)
 	poolHealth.refcount--
 	if poolHealth.refcount <= 0 {
-		if current, ok := w.hosts[poolHealth.host]; ok && current == poolHealth {
-			delete(w.hosts, poolHealth.host)
+		key := healthHostKey{host: poolHealth.host, isReadReplica: poolHealth.isReadReplica}
+		if w.hosts[key] == poolHealth {
+			delete(w.hosts, key)
 		}
 	}
 	subscriptionCount := poolHealth.refcount
