@@ -417,10 +417,6 @@ func (sub *sessionSubscriber) writeLoop() {
 				sub.handleEviction()
 				return
 			}
-			if sub.stopping.Load() {
-				sub.maybeHandleEvictionOnStop()
-				return
-			}
 			// Client write failed or timed out mid-frame: suppress FATAL on a
 			// potentially torn wire and close silently.
 			sub.session.pubsubFatalSent.Store(true)
