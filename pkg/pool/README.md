@@ -11,10 +11,10 @@ policy, retries, and telemetry callbacks.
 2. `CloudPool` refreshes a fixed server list. `PGKPool` refreshes the retained
    addresses supplied by discovery. Both use `DirectRuntime`.
 3. `HealthWorker` shares a snapshot and parallel probes among subscribers to
-   the same host. The first subscription refreshes inline; later subscriptions
-   reuse it. `HealthState` owns DNS-miss retention. `PGKPool` does not count those
-   misses again: it removes an absent instance unless it belongs to the last known
-   healthy set. That set survives a period when no instance is healthy.
+   the same host and role. The first subscription refreshes inline; later
+   ones reuse it. `HealthState` owns DNS-miss retention. `PGKPool` does not
+   count those misses again: it removes an absent instance unless it belongs to
+   the last known healthy set. That set survives a period when no instance is healthy.
 4. `ReplicaPool` owns one shared pgx pool and a health snapshot. A newly seen
    address triggers pool replacement; the previous pool closes asynchronously.
 5. `PGXPool`, `FallbackPool`, and `DirectOnlyPool` preserve the existing checkout,

@@ -278,6 +278,38 @@ func TestSubscribe_BroadcastsUpdatesToEverySubscriber(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.2"}, poolHealth.Snapshot().Resolved)
 }
 
+type roleProber struct{}
+
+func (roleProber) Lookup(string, []string) []string {
+	return []string{"192.0.2.1", "192.0.2.2"}
+}
+
+func (roleProber) Probe(ip, _, _ string, isReadReplica bool, _ []string) (bool, string, error) {
+	if isReadReplica {
+		return ip == "192.0.2.2", "", nil
+	}
+	return ip == "192.0.2.1", "", nil
+}
+
+func TestSubscribe_SameHostDifferentRoles(t *testing.T) {
+	for _, replicaFirst := range []bool{false, true} {
+		w := NewHealthWorker(HealthWorkerConfig{Prober: roleProber{}, AbsenceThreshold: maxFailedHostLookups})
+		first := w.Subscribe("db.example.com", replicaFirst, "app_db", nil, nil)
+		second := w.Subscribe("db.example.com", !replicaFirst, "app_db", nil, nil)
+		a := receivePoolHealth(t, first)
+		b := receivePoolHealth(t, second)
+		assert.Equal(t, map[string]bool{"192.0.2.1": !replicaFirst, "192.0.2.2": replicaFirst}, a.Snapshot().Health)
+		assert.Equal(t, map[string]bool{"192.0.2.1": replicaFirst, "192.0.2.2": !replicaFirst}, b.Snapshot().Health)
+
+		w.Unsubscribe(first)
+		assert.Len(t, w.hosts, 1)
+		w.Refresh()
+		assert.Same(t, b, receivePoolHealth(t, second))
+		w.Unsubscribe(second)
+		assert.Empty(t, w.hosts)
+	}
+}
+
 func TestSubscribe_DifferentHosts_SeparatePoolHealths(t *testing.T) {
 	p := newMockProber(
 		map[string][]string{
@@ -531,7 +563,7 @@ func TestUnsubscribe_RefcountAboveZero_KeepsPoolHealth(t *testing.T) {
 	w.Unsubscribe(u1)
 
 	w.mu.Lock()
-	_, present := w.hosts[s.host]
+	_, present := w.hosts[healthHostKey{host: s.host}]
 	w.mu.Unlock()
 	assert.True(t, present, "poolHealth still in map while refcount > 0")
 
@@ -549,7 +581,7 @@ func TestUnsubscribe_RefcountZero_RemovesPoolHealth(t *testing.T) {
 	w.Unsubscribe(updates)
 
 	w.mu.Lock()
-	_, present := w.hosts[s.host]
+	_, present := w.hosts[healthHostKey{host: s.host}]
 	w.mu.Unlock()
 	assert.False(t, present, "poolHealth removed from map at refcount 0")
 	_, ok := <-updates
@@ -2116,7 +2148,7 @@ func TestHealthWorkerPreservesSubscriptionMetadataAndHooks(t *testing.T) {
 	tags[0] = "changed"
 	secondUpdates := w.Subscribe("primary.local", true, "second", []string{"db:second"}, nil)
 	second := receivePoolHealth(t, secondUpdates)
-	assert.Same(t, first, second, "host alone is the subscription key")
+	assert.Same(t, first, second, "same host and role share a snapshot")
 	assert.Equal(t, 1, p.probeCalls, "only the first subscriber refreshes inline")
 	assert.Equal(t, []string{"start", "finish"}, events)
 
@@ -2141,7 +2173,7 @@ func TestUnsubscribeOldSnapshotDoesNotRemoveReplacement(t *testing.T) {
 	currentUpdates := w.Subscribe("primary.local", false, "mydb", nil, nil)
 	current := receivePoolHealth(t, currentUpdates)
 	w.Unsubscribe(oldUpdates)
-	assert.Same(t, current, w.hosts["primary.local"])
+	assert.Same(t, current, w.hosts[healthHostKey{host: "primary.local"}])
 	assert.NotSame(t, old, current)
 }
 
